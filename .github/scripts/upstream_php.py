@@ -14,7 +14,7 @@ import urllib.request
 # A prerelease is watched on its -rc tag (see config.UpstreamPHPTag);
 # swap it for the plain one on release day.
 VERSIONS = {'8.1': '8.1', '8.2': '8.2', '8.3': '8.3', '8.4': '8.4', '8.5': '8.5', '8.6': '8.6'}
-ARCHES = ('amd64', 'arm64')
+ARCHES = ('amd64',)  # Oracle Instant Client 21.18 base images are amd64-only.
 ACCEPT = ','.join('application/vnd.' + t for t in (
     'oci.image.index.v1+json', 'docker.distribution.manifest.list.v2+json',
     'oci.image.manifest.v1+json', 'docker.distribution.manifest.v2+json'))

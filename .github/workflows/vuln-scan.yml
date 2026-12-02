@@ -51,7 +51,7 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               workflow_id: 'base-images.yml',
-              ref: 'main',
+              ref: context.payload.repository.default_branch,
               inputs: {
                 force_rebuild: 'true',
                 versions: '${{ steps.scan.outputs.stale }}'
