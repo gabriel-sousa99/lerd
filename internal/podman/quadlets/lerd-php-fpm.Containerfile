@@ -329,7 +329,7 @@ ENV ORACLE_HOME=/opt/oracle/instantclient \
 # server and each Alpine release carries different majors, so take the newest
 # the index lists; picking by index keeps a failed download from downgrading.
 RUN apk update -q \
-    && pg=$(for v in 18 17 16 15 14; do apk search -qe postgresql${v}-client | grep -q . && echo $v && break; done) \
+    && pg=$(for v in 18 17 16 15 14; do apk search -qe postgresql${v}-client | grep -q . && echo $v && break; done; :) \
     && { if [ -n "$pg" ]; then apk add --no-cache "postgresql${pg}-client"; else apk add --no-cache postgresql-client; fi; } \
     && rm -rf /var/cache/apk/*
 
