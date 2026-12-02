@@ -182,6 +182,10 @@ func TestPlanSetupStepsOmitsSecureWithoutManagedDNS(t *testing.T) {
 	isolateSetupPlan(t)
 	dir := t.TempDir()
 
+	writePlanFixture(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "lerd"), map[string]string{
+		"config.yaml": "dns:\n    enabled: true\n    tld: test\n",
+	})
+
 	if !hasLabel(planLabels(t, dir, true), "lerd secure") {
 		t.Fatal("managed DNS should offer lerd secure")
 	}

@@ -50,7 +50,7 @@
   # What the steps learn and the answers they act on. A table, so the functions
   # below change it in place instead of reaching for $script: scope, which `irm
   # | iex` would make the caller's own session.
-  $S = @{ LinuxUser = ''; Password = $null; UserExists = $false; LerdInstalled = $false; DNSLocalhost = $false; ManageNode = $true; OptionsPending = $false }
+  $S = @{ LinuxUser = ''; Password = $null; UserExists = $false; LerdInstalled = $false; DNSLocalhost = $true; ManageNode = $true; OptionsPending = $false }
   # Choices wait here until applied, so a run cut off after install.sh still applies them.
   $OptionsFile = Join-Path $env:LOCALAPPDATA 'lerd\setup-options.json'
 
@@ -328,12 +328,12 @@
   function AskOptions {
     Write-Host ''
     Write-Host '  Local domains:'
-    Write-Host '    1) https://<name>.test with trusted certificates (recommended)'
-    Write-Host '    2) http://<name>.localhost over plain HTTP, with no DNS or certificates'
+    Write-Host '    1) https://<name>.test with trusted certificates'
+    Write-Host '    2) http://<name>.localhost without managed DNS (default)'
     while ($true) {
-      $a = (Read-Host '  ?   Choose [1]').Trim()
-      if ($a -in '', '1') { $S.DNSLocalhost = $false; break }
-      if ($a -eq '2') { $S.DNSLocalhost = $true; break }
+      $a = (Read-Host '  ?   Choose [2]').Trim()
+      if ($a -eq '1') { $S.DNSLocalhost = $false; break }
+      if ($a -in '', '2') { $S.DNSLocalhost = $true; break }
     }
     Write-Host ''
     Write-Host '  lerd can install Node.js per project and put node, npm and npx shims on PATH.'
@@ -617,10 +617,9 @@ namespace LerdSetup {
   # commands, before wsl:setup reads the DNS mode to decide on the .test rule.
   function ApplyOptions {
     if (-not $S.OptionsPending) { return }
-    if ($S.DNSLocalhost) {
-      Step 'Applying your options...'
-      Run 'Applying your options' (WSLExe) (AsUser '~/.local/bin/lerd dns:disable')
-    }
+    $dnsAction = if ($S.DNSLocalhost) { 'dns:disable' } else { 'dns:enable' }
+    Step 'Applying your options...'
+    Run 'Applying your DNS option' (WSLExe) (AsUser "~/.local/bin/lerd $dnsAction")
     if (-not $S.ManageNode) {
       Step 'Applying your options...'
       Run 'Applying your options' (WSLExe) (AsUser '~/.local/bin/lerd node:unmanage')
@@ -632,17 +631,16 @@ namespace LerdSetup {
   # front rather than behind, as wsl:setup's hidden certutil's can. Declining is
   # not a failure: the sites work, with a browser warning.
   function TrustCA {
-    if ($S.OptionsPending -and $S.DNSLocalhost) { return }
     $crt = Join-Path $env:TEMP 'lerd-rootCA.crt'
-    # No CA means .localhost mode, which has no certificates to trust.
-    $r = Capture (WSLExe) (AsUser "cp `"`$(~/.local/share/lerd/bin/mkcert -CAROOT)/rootCA.pem`" `"`$(wslpath $(Sh $crt))`"")
+    $copyCA = 'cp -- "${CAROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/mkcert}/rootCA.pem" "$(wslpath ' + (Sh $crt) + ')"'
+    $r = Capture (WSLExe) (AsUser $copyCA)
     if ($r.Code -ne 0) { return }
     try {
       $c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $crt
       if (Test-Path "Cert:\CurrentUser\Root\$($c.Thumbprint)") { return }
       Step "Trusting lerd's certificate in Windows..."
       Write-Host "  Windows will now ask whether to install lerd's certificate authority."
-      Write-Host '  Choose Yes, so your browsers trust your https://<name>.test sites.'
+      Write-Host '  Choose Yes, so your browsers trust your HTTPS sites.'
       $p = Start-Process "$env:SystemRoot\System32\certutil.exe" -Wait -PassThru -WindowStyle Hidden -ArgumentList '-addstore', '-user', '-f', 'Root', (Quote $crt)
       if ($p.ExitCode -ne 0) {
         Warn 'The certificate was not installed, so browsers will warn on your https sites. Run lerd wsl:setup inside WSL to be asked again.'

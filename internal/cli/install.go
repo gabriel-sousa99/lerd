@@ -1788,7 +1788,7 @@ func parseDNSMode(flag string) (enabled bool, ok bool) {
 // remembered: the --dns flag always wins, an update honours the saved choice
 // silently, and any run over an existing config honours the saved choice without
 // re-prompting. Only a genuine first install (no config file yet) asks, and it
-// defaults to managed. After that the mode is flipped with dns:enable /
+// defaults to localhost. After that the mode is flipped with dns:enable /
 // dns:disable, not by re-running the installer. When needPrompt is true the
 // caller runs the prompt and overrides want with the answer.
 func dnsManageDecision(fromUpdate, configExisted bool, flag *bool, savedEnabled bool) (want, needPrompt bool) {
@@ -1832,8 +1832,8 @@ func resolveDNSChoice(fromUpdate, configExisted bool, dnsFlag string) (want, hav
 	want, needPrompt := dnsManageDecision(fromUpdate, configExisted, flagDNS, prevEnabled)
 	if needPrompt {
 		want = confirmInstallPromptDefault(
-			"Let lerd manage DNS for local sites (No: use *.localhost, no lerd-dns, no HTTPS)?",
-			true,
+			"Let lerd manage DNS for .test sites instead of using *.localhost?",
+			want,
 		)
 	}
 	return want, true, prevEnabled, prevTLD

@@ -3,7 +3,6 @@ package cli
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
@@ -259,11 +258,27 @@ func TestSetWorktreeDBIsolated_fetchesTheFamilyPreset(t *testing.T) {
 
 func TestDropWorktreeDB_fetchesTheFamilyPreset(t *testing.T) {
 	fetched := writeFamilyOnlyService(t)
-	err := dropWorktreeDB(config.WorktreeDBEntry{Site: "acme", Branch: "feature", Service: "acmedb-app", DBName: "acme_feature"})
+	bin := t.TempDir()
+	marker := filepath.Join(bin, "drop-ran")
+	stub := `#!/bin/sh
+case "$*" in
+  *' list-dbs') printf 'acme_feature\n' ;;
+  *' drop acme_feature') touch "$LERD_TEST_DROP_MARKER" ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "podman"), []byte(stub), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("LERD_TEST_DROP_MARKER", marker)
+	if err := dropWorktreeDB(config.WorktreeDBEntry{Site: "acme", Branch: "feature", Service: "acmedb-app", DBName: "acme_feature"}); err != nil {
+		t.Fatal(err)
+	}
 	if len(*fetched) != 1 || (*fetched)[0] != "acmedb" {
 		t.Fatalf("fetched %v, want [acmedb]", *fetched)
 	}
-	if err != nil && strings.Contains(err.Error(), "declares no way") {
-		t.Fatalf("the fetched preset's drop must be used, got %v", err)
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("the fetched preset did not run its drop action: %v", err)
 	}
 }

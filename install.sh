@@ -147,13 +147,9 @@ distro_family() {
 # ── Prerequisite checks ──────────────────────────────────────────────────────
 MISSING_PKGS=()
 
-# DNS mode chosen by the user before prerequisites are checked. "managed" runs
-# lerd's DNS server and local CA so sites resolve at https://<name>.test with trusted
-# certs; "localhost" skips all of that and serves http://<name>.localhost over
-# plain HTTP. The choice is passed straight to `lerd install --dns` so the
-# prompt isn't shown twice, and it lets us skip the HTTPS-only packages
-# (certutil / nss-tools) when the user only wants .localhost.
-DNS_MODE="managed"
+# Choose managed .test domains or the fork's default loopback domains.
+# Pass the first-install choice to lerd so it does not prompt again.
+DNS_MODE="localhost"
 
 # saved_dns_mode echoes the DNS mode already recorded in the config, or nothing
 # when there is no config to read. Scoped to the dns block so an enabled: key
@@ -182,18 +178,15 @@ should_pass_dns_mode() {
 ask_dns_mode() {
   local _ans=""
   header "DNS mode"
-  echo "  lerd can manage local DNS so sites resolve at https://<name>.test with"
-  echo "  trusted certificates, or stay out of the way and serve them at"
-  echo "  http://<name>.localhost over plain HTTP. The .localhost mode needs no"
-  echo "  DNS server, no local CA, and no extra packages."
+  echo "  Use *.localhost domains or let lerd manage DNS for *.test."
   echo ""
-  echo -en "  ${BOLD}?${RESET}  Let lerd manage DNS for .test sites with HTTPS? [Y/n] "
+  echo -en "  ${BOLD}?${RESET}  Let lerd manage DNS for .test sites? [y/N] "
   read -r _ans 2>/dev/null </dev/tty || true
-  if [[ "$_ans" =~ ^[Nn]$ ]]; then
-    DNS_MODE="localhost"
-    info "Using *.localhost over HTTP, no certificates or extra packages required"
-  else
+  if [[ "$_ans" =~ ^([Yy]|[Yy][Ee][Ss])$ ]]; then
     DNS_MODE="managed"
+  else
+    DNS_MODE="localhost"
+    info "Using *.localhost"
   fi
 }
 
@@ -706,7 +699,7 @@ cmd_install() {
       ask_php_runtime
     fi
   else
-    DNS_MODE="${saved_mode:-managed}"
+    DNS_MODE="${saved_mode:-localhost}"
   fi
   check_prerequisites
 
@@ -1020,9 +1013,9 @@ main() {
     --update|-u|update)     cmd_update ;;
     --uninstall|uninstall)  cmd_uninstall ;;
     --check|check)
-      # Non-interactive: report the full requirement set (managed DNS), so the
-      # check never blocks on a prompt. Picking .localhost at real install time
-      # is what skips the HTTPS-only packages.
+      # Check the saved DNS mode or the default for a fresh install.
+      local saved_mode; saved_mode="$(saved_dns_mode)"
+      DNS_MODE="${saved_mode:-localhost}"
       MISSING_PKGS=()
       check_prerequisites
       ;;
