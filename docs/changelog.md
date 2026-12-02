@@ -7,6 +7,10 @@ Lerd uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [1.40.0-oracle.1] - 2026-12-02
+
+- Integra o commit `45017594` do upstream. O título da aba do navegador acompanha painéis de serviços, documentação, profiler e plugins e volta ao título anterior ao fechar o painel. A seção Proxies preserva seu título.
+
 ## [1.40.0-oracle.0] - 2026-12-02
 
 Esta versão da Oracle Edition integra a versão estável 1.39.3 e a branch principal do upstream até o commit `412dfed4`, posterior à prévia 1.40.0-beta.3.
