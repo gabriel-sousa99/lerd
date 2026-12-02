@@ -128,6 +128,7 @@ const DOCS = [
       { text: 'Environment Setup', link: '/features/env-setup' },
       { text: 'Git Worktrees', link: '/features/git-worktrees' },
       { text: 'FrankenPHP runtime', link: '/features/frankenphp' },
+      { text: 'Fullstack frontend proxy', link: '/features/proxy-fullstack-frontend' },
       { text: 'Native runtime', link: '/features/native-runtime' },
     ],
   },

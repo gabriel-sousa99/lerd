@@ -88,13 +88,17 @@ func prepareServiceData(svc *config.CustomService, copyData func(*config.CustomS
 }
 
 func validateDataSeed(dir string, required []string) error {
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return fmt.Errorf("resolving data directory: %w", err)
+	}
 	for _, name := range required {
 		p := filepath.Join(dir, name)
 		resolved, err := filepath.EvalSymlinks(p)
 		if err != nil {
 			return fmt.Errorf("missing required data file %s: %w", name, err)
 		}
-		rel, err := filepath.Rel(dir, resolved)
+		rel, err := filepath.Rel(root, resolved)
 		if err != nil || !filepath.IsLocal(rel) {
 			return fmt.Errorf("data file %s points outside the data directory", name)
 		}

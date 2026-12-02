@@ -19,13 +19,17 @@ func TestDumpBridge_LoadsTwiceWithoutFataling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DumpBridgePHP: %v", err)
 	}
+	impl, err := DumpBridgeImplPHP()
+	if err != nil {
+		t.Fatalf("DumpBridgeImplPHP: %v", err)
+	}
 	collector, err := DevtoolsCollectorPHP()
 	if err != nil {
 		t.Fatalf("DevtoolsCollectorPHP: %v", err)
 	}
 	dir := t.TempDir()
 	bridgePath := filepath.Join(dir, "dump-bridge.php")
-	for name, body := range map[string]string{"dump-bridge.php": bridge, "devtools-collector.php": collector, "enabled.flag": "1\n"} {
+	for name, body := range map[string]string{"dump-bridge.php": bridge, "dump-bridge-impl.php": impl, "devtools-collector.php": collector, "enabled.flag": "1\n"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -59,10 +63,14 @@ func TestDumpBridge_MissingProvidedEnvLeavesNoError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DumpBridgePHP: %v", err)
 	}
+	impl, err := DumpBridgeImplPHP()
+	if err != nil {
+		t.Fatalf("DumpBridgeImplPHP: %v", err)
+	}
 	dir := t.TempDir()
 	bridgePath := filepath.Join(dir, "dump-bridge.php")
 	script := filepath.Join(dir, "app.php")
-	for path, body := range map[string]string{bridgePath: bridge, script: "<?php var_export(error_get_last());"} {
+	for path, body := range map[string]string{bridgePath: bridge, filepath.Join(dir, "dump-bridge-impl.php"): impl, script: "<?php var_export(error_get_last());"} {
 		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}

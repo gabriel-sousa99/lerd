@@ -27,7 +27,11 @@ func writeSeedFiles(t *testing.T, dir string) {
 }
 
 func TestPrepareServiceDataPublishesCompleteSeedOnlyOnce(t *testing.T) {
-	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	dataHome := filepath.Join(t.TempDir(), "data-home")
+	if err := os.Symlink(t.TempDir(), dataHome); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_DATA_HOME", dataHome)
 	svc := seedTestService()
 	calls := 0
 	copyData := func(_ *config.CustomService, dest string) error { calls++; writeSeedFiles(t, dest); return nil }

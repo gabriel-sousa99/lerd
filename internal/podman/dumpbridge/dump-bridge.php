@@ -12,4 +12,8 @@ if (PHP_VERSION_ID < 70200) {
     return;
 }
 
-@include dirname(__FILE__) . '/dump-bridge-impl.php';
+$lerdBridgeImpl = dirname(__FILE__) . '/dump-bridge-impl.php';
+if (is_file($lerdBridgeImpl)) {
+    include $lerdBridgeImpl;
+}
+unset($lerdBridgeImpl);
