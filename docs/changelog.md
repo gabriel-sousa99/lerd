@@ -569,7 +569,9 @@ local e torna explícita a escolha entre o container local e um servidor externo
 
 ---
 
-## [1.35.0-oracle.0] — 2026-10-01 — merge upstream v1.34.3 → v1.35.0
+## [1.35.0-oracle.0] — 2026-10-01
+
+merge upstream v1.34.3 → v1.35.0.
 
 Fork (Oracle Edition). Integra 166 commits do upstream (`lerd-env/lerd`), de
 v1.34.3 a v1.35.0, a última release estável; as betas da 1.36 ficam de fora. Nenhuma
@@ -676,7 +678,9 @@ comportamento fora do serviço de DNS.
 
 ---
 
-## [1.34.3-oracle.0] — 2026-09-08 — merge upstream v1.33.1 → v1.34.3
+## [1.34.3-oracle.0] — 2026-09-08
+
+merge upstream v1.33.1 → v1.34.3.
 
 Fork (Oracle Edition). Integra 284 commits do upstream (`lerd-env/lerd`), de
 v1.33.1 a v1.34.3. Nenhuma feature nova do fork nesta versão: as que existiam
@@ -938,7 +942,9 @@ The fixed list covers bugs that shipped in 1.33.1 or earlier. Regressions introd
 - The Omarchy bar widget has a page of its own, covering what lerd Glance reads, the two buttons that can change anything, and where it stops, so nobody has to open the plugin's repository to find out whether it talks to anything but the local dashboard.
 - Why an Xdebug session stops inside lerd's dump bridge. lerd mounts an `auto_prepend_file` into every PHP version it builds, so it is the first file a request runs, and an IDE told to stop on the first line of every script stops there rather than in the application, in a file that exists only inside the container. The page names the setting in PhpStorm and its VS Code equivalent, along with the two under External connections that are on by default and both match the bridge, and points at on-demand debugging for the half of this that is `start_with_request` connecting every request before anyone asked to debug one.
 - The reference gaps 1.33.1 left. Everything merged since shipped documentation with it, but the tray toggle, the nginx command family and the PHP 8.6 tier never reached the pages a reader looks things up in, and eight links pointed at anchors that do not exist. The reference AI assistants read names the 8.6 tier, `lerd cpx`, the store's package layer and the tray toggle, and tells assistants what the doctor and the tool list actually do now, since it still described three host-side site_doctor fixes and still called doctor an environment check.
-## [1.33.1-oracle.1] — 2026-08-25 — proxy operations dashboard
+## [1.33.1-oracle.1] — 2026-08-25
+
+proxy operations dashboard.
 
 Fork (Oracle Edition). Esta versão transforma a tela de proxies em uma superfície
 operacional completa, alinhada às páginas de Sites e Serviços, sem alterar o
@@ -982,7 +988,9 @@ comportamento dos proxies já configurados.
 
 ---
 
-## [1.33.1-oracle.0] — 2026-08-25 — merge upstream v1.31.0 → v1.33.1
+## [1.33.1-oracle.0] — 2026-08-25
+
+merge upstream v1.31.0 → v1.33.1.
 
 Fork (Oracle Edition). Integra 266 commits do upstream (`lerd-env/lerd`), de
 v1.31.0 a v1.33.1. Nenhuma feature nova do fork nesta versão: as que existiam
@@ -1208,7 +1216,9 @@ A review of everything since 1.31.0 sits behind this release as well, and as usu
 ---
 
 ## [1.31.0] - 2026-07-29
-## [1.31.0-oracle.0] — 2026-08-03 — merge upstream v1.30.1 → v1.31.0
+## [1.31.0-oracle.0] — 2026-08-03
+
+merge upstream v1.30.1 → v1.31.0.
 
 Fork (Oracle Edition). Integra 58 commits do upstream (`lerd-env/lerd`), de
 v1.30.1 a v1.31.0. Todas as features do fork foram preservadas; o resumo abaixo
@@ -1461,7 +1471,9 @@ todas encontradas ao verificar a release `1.30.1-oracle.0`.
 
 ---
 
-## [1.30.1-oracle.0] — 2026-07-26 — merge upstream v1.24.1 → v1.30.1
+## [1.30.1-oracle.0] — 2026-07-26
+
+merge upstream v1.24.1 → v1.30.1.
 
 Fork (Oracle Edition). Integra 663 commits do upstream (`lerd-env/lerd`), de
 v1.24.1 a v1.30.1. Todas as features do fork foram preservadas; o resumo abaixo
