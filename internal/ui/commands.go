@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,12 +12,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/logcolor"
+	"github.com/gabriel-sousa99/lerd/internal/plugins"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/sitetpl"
 )
@@ -165,24 +168,100 @@ func resolveSiteCommands(site *config.Site, branch string) []config.FrameworkCom
 	}
 	fw, _ := config.GetFrameworkForDir(site.Framework, path)
 	proj, _ := config.LoadProjectConfig(path)
-	merged := sitetpl.ExpandCommands(config.ResolveCommands(fw, proj, path), sitetpl.ForPath(path))
+	cmds := sitetpl.ExpandCommands(config.ResolveCommands(fw, proj, path), sitetpl.ForPath(path))
+	cmds = append(cmds, scanLaravelCustomCommands(path)...)
+	cmds = append(cmds, pluginSiteCommands()...)
+	return slices.DeleteFunc(cmds, func(cmd config.FrameworkCommand) bool { return IsDestructiveCommand(cmd.Command) })
+}
 
-	// Append Laravel-side user-defined artisan commands. Skipped quietly
-	// when the project isn't Laravel.
-	merged = append(merged, scanLaravelCustomCommands(path)...)
-
-	// Strip destructive commands. Done LAST so the filter catches both
-	// framework defaults (already filtered upstream in framework.go via
-	// the migrate:fresh removal) and any project overrides that
-	// reintroduced them.
-	filtered := merged[:0]
-	for _, c := range merged {
-		if IsDestructiveCommand(c.Command) {
-			continue
+// pluginSiteCommands lists every installed plugin's site commands, named
+// <plugin>:<command> so they cannot shadow a framework command.
+func pluginSiteCommands() []config.FrameworkCommand {
+	list, _ := plugins.Load()
+	var out []config.FrameworkCommand
+	for _, p := range list {
+		for _, c := range p.SiteCommands {
+			out = append(out, config.FrameworkCommand{
+				Name:        p.Name + ":" + c.Name,
+				Label:       c.Label,
+				Description: c.Description,
+				Confirm:     c.Confirm,
+				Command:     filepath.Join(p.Dir, c.Run),
+				Plugin:      p.Name,
+			})
 		}
-		filtered = append(filtered, c)
 	}
-	return filtered
+	return out
+}
+
+// runPluginCommand streams a plugin site command like any other, under the same
+// per-site run lock. A plugin is installed by the user, so it needs no approval.
+func runPluginCommand(w http.ResponseWriter, r *http.Request, site *config.Site, target *config.FrameworkCommand, branch string) {
+	cwd := site.Path
+	if branch != "" {
+		if cwd = resolveSitePath(site, branch); cwd == "" {
+			writeJSON(w, map[string]any{"error": "unknown worktree branch: " + branch})
+			return
+		}
+	}
+	release, busyWith, ok := tryAcquireRun(siteRunLockKey(site), target.Name)
+	if !ok {
+		w.WriteHeader(http.StatusConflict)
+		writeJSON(w, map[string]any{"error": "another command is already running on this site: " + busyWith})
+		return
+	}
+	defer release()
+	cmd, err := pluginCommandProcess(target, site, branch, cwd)
+	if err != nil {
+		writeJSON(w, map[string]any{"error": err.Error()})
+		return
+	}
+	entry := pluginSiteCommand(target)
+	ctx, cancel := context.WithTimeout(r.Context(), entry.Limit())
+	defer cancel()
+	code := streamRun(w, ctx, cmd, false)
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		plugins.Failed(plugins.Failure{Plugin: target.Plugin, Surface: plugins.SurfaceSiteCommand, What: target.Name, Error: fmt.Sprintf("timed out after %s", entry.Limit())})
+	case ctx.Err() != nil:
+		// The user closed the run, and lerd stopped it.
+	case code != 0 && !entry.Expects(code):
+		plugins.Failed(plugins.Failure{Plugin: target.Plugin, Surface: plugins.SurfaceSiteCommand, What: target.Name, Error: fmt.Sprintf("exited with code %d", code)})
+	}
+}
+
+// pluginSiteCommand is the manifest entry behind a plugin site command, or the
+// defaults when the plugin no longer declares it.
+func pluginSiteCommand(target *config.FrameworkCommand) plugins.SiteCommand {
+	if p, err := plugins.Find(target.Plugin); err == nil {
+		for _, c := range p.SiteCommands {
+			if target.Name == p.Name+":"+c.Name {
+				return c
+			}
+		}
+	}
+	return plugins.SiteCommand{}
+}
+
+// pluginCommandProcess builds the process for a plugin site command, run in cwd
+// with the site handed over the way every plugin surface does it.
+func pluginCommandProcess(target *config.FrameworkCommand, site *config.Site, branch, cwd string) (*exec.Cmd, error) {
+	p, err := plugins.Find(target.Plugin)
+	if err != nil {
+		return nil, err
+	}
+	run, err := filepath.Rel(p.Dir, target.Command)
+	if err != nil {
+		return nil, err
+	}
+	payload := plugins.SitePayload(site)
+	payload["branch"] = branch
+	cmd, err := p.Command(run, plugins.SurfaceSiteCommand, nil, plugins.Env(payload))
+	if err != nil {
+		return nil, err
+	}
+	cmd.Dir = cwd
+	return cmd, nil
 }
 
 // urlRegex matches the first http/https URL in stdout, used when the command
@@ -226,6 +305,10 @@ func handleCommandRun(w http.ResponseWriter, r *http.Request, site *config.Site,
 		writeJSON(w, map[string]any{
 			"error": "destructive command blocked from dashboard execution; run via CLI: lerd php " + name,
 		})
+		return
+	}
+	if target.Plugin != "" {
+		runPluginCommand(w, r, site, target, branch)
 		return
 	}
 
@@ -294,49 +377,60 @@ func handleCommandRun(w http.ResponseWriter, r *http.Request, site *config.Site,
 // duration, and (when captureURL) a URL parsed from the output. Shared by the
 // command runner and the doctor fix runner so both produce an identical stream.
 func streamShellRun(w http.ResponseWriter, ctx context.Context, cwd, shell string, captureURL bool) {
-	send, ok := sseSender(w)
-	if !ok {
-		return
-	}
-
-	cmd := exec.CommandContext(ctx, "sh", "-c", shell)
+	cmd := exec.Command("sh", "-c", shell)
 	cmd.Dir = cwd
 	// Force colour on: the command runs against a pipe, so composer, artisan
 	// and friends would otherwise strip their ANSI escapes and the run modal
 	// would show a wall of grey.
 	cmd.Env = logcolor.Environ(append(os.Environ(), "PATH="+config.PathWithBinDir()))
+	streamRun(w, ctx, cmd, captureURL)
+}
+
+// streamRun runs cmd and streams it as streamShellRun describes, killing it
+// when the client goes away.
+func streamRun(w http.ResponseWriter, ctx context.Context, cmd *exec.Cmd, captureURL bool) int {
+	send, ok := sseSender(w)
+	if !ok {
+		return 0
+	}
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		send("error", "stdout pipe: "+err.Error())
-		return
+		return 0
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		send("error", "stderr pipe: "+err.Error())
-		return
+		return 0
 	}
 
+	// A child the command left running keeps the pipes open, so the stop has to
+	// reach the whole group or the readers below never return.
+	plugins.OwnProcessGroup(cmd)
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		send("error", "start: "+err.Error())
-		return
+		return 0
 	}
+	defer context.AfterFunc(ctx, func() { plugins.KillProcessGroup(cmd) })()
 
-	// capturedMu guards the builder across the two pipe-reader goroutines;
-	// strings.Builder is not safe for concurrent use. The frame writes are
-	// serialized by the sender itself.
-	var capturedMu sync.Mutex
-	var captured strings.Builder
+	// Only the first URL is kept, rather than the output it was found in, so a
+	// command that keeps printing costs no memory. Both pipe readers race for it.
+	var urlMu sync.Mutex
+	var firstURL string
 	streamPipe := func(pipe io.Reader, event string) {
 		s := bufio.NewScanner(pipe)
 		s.Buffer(make([]byte, 64*1024), 1024*1024)
 		for s.Scan() {
 			line := s.Text()
-			capturedMu.Lock()
-			captured.WriteString(line)
-			captured.WriteByte('\n')
-			capturedMu.Unlock()
+			if captureURL {
+				urlMu.Lock()
+				if firstURL == "" {
+					firstURL = urlRegex.FindString(line)
+				}
+				urlMu.Unlock()
+			}
 			send(event, line)
 		}
 	}
@@ -362,7 +456,7 @@ func streamShellRun(w http.ResponseWriter, ctx context.Context, cwd, shell strin
 			exitCode = ee.ExitCode()
 		} else {
 			send("error", "wait: "+err.Error())
-			return
+			return 0
 		}
 	}
 
@@ -370,13 +464,12 @@ func streamShellRun(w http.ResponseWriter, ctx context.Context, cwd, shell strin
 		"exit":       exitCode,
 		"durationMs": time.Since(start).Milliseconds(),
 	}
-	if captureURL {
-		if u := urlRegex.FindString(captured.String()); u != "" {
-			payload["url"] = u
-		}
+	if firstURL != "" {
+		payload["url"] = firstURL
 	}
 	body, _ := json.Marshal(payload)
 	send("done", string(body))
+	return exitCode
 }
 
 // sseSender opens the event stream a run is reported through and returns the

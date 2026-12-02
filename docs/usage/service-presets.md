@@ -19,7 +19,7 @@ lerd service preset <name>         # install a store preset (fetched on demand)
 
 `lerd service search` covers the bundled presets as well as the store, so a service you already run answers to its own name. It shows whether each hit is already `installed`, available `local`ly (bundled or cached), or only in the `store`. Installing a store-only preset fetches its YAML, validates it, and caches it under `~/.local/share/lerd/service-presets/`, after which it behaves exactly like a bundled preset. A cached preset older than 24 hours is refreshed opportunistically on the next install. A store preset of the same name as a bundled one supersedes the built-in only when it validates.
 
-The binary embeds the default presets as a permanent offline fallback, and `lerd install` and `lerd update` re-fetch the store preset backing every installed service into that same cache, so an add-on service (pgAdmin, phpMyAdmin, and the rest that live only in the store) keeps resolving by name, config-mount files included, even when the store is later unreachable. If the store can't be reached during install the previously cached copy is left in place, so an offline install never breaks a service that already resolved.
+The watcher sweeps the same definitions every six hours, so a preset the store changes after you installed the service, a dashboard it gains or a copy rendered for a newer schema, reaches you within the day rather than waiting for your next install. The binary embeds the default presets as a permanent offline fallback, and `lerd install` and `lerd update` re-fetch the store preset backing every installed service into that same cache, so an add-on service (pgAdmin, phpMyAdmin, and the rest that live only in the store) keeps resolving by name, config-mount files included, even when the store is later unreachable. If the store can't be reached during install the previously cached copy is left in place, so an offline install never breaks a service that already resolved.
 
 Point `LERD_SERVICES_BASE_URL` at an alternate base (comma-separated for several) to use a private or local store instead of `lerd-env/services`.
 
@@ -82,19 +82,19 @@ Before starting the service, lerd copies the image's `data_dir` into a temporary
 | `mysql` alternates | `5.7` / `9.7` LTS (canonical 8.4 lives in the default preset) | - | family port `3306` (guard shifts later siblings) |
 | `postgres` alternates | `17` / `18` (canonical 16 lives in the default preset) | - | family port `5432` (guard shifts later siblings) |
 | `postgres-pgvector` | `pgvector/pgvector:pg18` (canonical) / `pg17` / `pg16`, pgvector instead of PostGIS | - | family port `5432` (guard shifts later siblings) |
-| `postgres-timescaledb` | `timescale/timescaledb:latest-pg17` (canonical) / `pg16`, TimescaleDB time-series extension, enabled automatically by `lerd env` / `lerd link` via `site_init` | - | family port `5432` (guard shifts later siblings) |
-| `mariadb` | `12` / `12.3` LTS / `11.8` LTS (default) / `11.4` LTS / `10.11` LTS / `11` (legacy) | - | family port `3306` (guard shifts later siblings) |
-| `mongo` | `docker.io/library/mongo:7` | - | `127.0.0.1:27017` |
+| `postgres-timescaledb` | `timescale/timescaledb:latest-pg17` (canonical) / `pg18` / `pg16`, TimescaleDB time-series extension, enabled automatically by `lerd env` / `lerd link` via `site_init` | - | family port `5432` (guard shifts later siblings) |
+| `mariadb` | `13` / `12` / `12.3` LTS / `11.8` LTS (default) / `11.4` LTS / `10.11` LTS / `11` (legacy) | - | family port `3306` (guard shifts later siblings) |
+| `mongo` | `mongo:7` (canonical) / `8` / `9` | - | family port `27017` (guard shifts later siblings) |
 | `mongo-express` | `docker.io/library/mongo-express:latest` | `mongo` (preset) | `http://localhost:8082` |
 | `selenium` | `docker.io/selenium/standalone-chromium:latest` | - | `http://localhost:7900` (noVNC) |
 | `stripe-mock` | `docker.io/stripemock/stripe-mock:latest` | - | `127.0.0.1:12111` |
 | `memcached` | `docker.io/library/memcached:1.6-alpine` | - | `127.0.0.1:11211` |
 | `valkey` | `docker.io/valkey/valkey:9-alpine` | - | `127.0.0.1:6380` |
-| `rabbitmq` | `docker.io/library/rabbitmq:3-management-alpine` | - | `http://localhost:15672` (mgmt UI, opens in new tab) |
+| `rabbitmq` | `rabbitmq:3-management-alpine` (canonical) / `4-management-alpine` | - | `http://localhost:15672` (mgmt UI, opens in new tab) |
 | `soketi` | `quay.io/soketi/soketi:1.6-16-alpine` | - | `127.0.0.1:6001` |
 | `beanstalkd` | `docker.io/schickling/beanstalkd:latest` | - | `127.0.0.1:11300` |
-| `elasticsearch` | `docker.elastic.co/elasticsearch/elasticsearch:8.13.4` | - | `127.0.0.1:9200` |
-| `opensearch` | `docker.io/opensearchproject/opensearch:2.19.5` | - | `127.0.0.1:9201` |
+| `elasticsearch` | `elasticsearch:8.13.4` (canonical) / `9.5.6` | - | family port `9200` (guard shifts later siblings) |
+| `opensearch` | `opensearch:2.19.5` (canonical) / `3.9.0` | - | family port `9201` (guard shifts later siblings) |
 | `typesense` | `docker.io/typesense/typesense:30.2` | - | `127.0.0.1:8108` |
 | `typesense-dashboard` | `docker.io/bfritscher/typesense-dashboard:latest` | `typesense` (preset) | `http://localhost:8084` |
 | `elasticvue` | `docker.io/cars10/elasticvue:latest` | `elasticsearch` (preset) | `http://localhost:8083` |
@@ -141,7 +141,7 @@ dismissal persists in `localStorage`.
 
 ## Multi-version presets
 
-`mysql`, `postgres` and `mariadb` ship multiple selectable versions. `mysql` and `postgres` mark one version canonical (mysql 8.4 LTS, postgres 16): the canonical version is the default install, recognised as the bare service `mysql` / `postgres` on the canonical host port, and the alternates picker only shows non-canonical versions (it doesn't list 8.4 because that IS the default install). `mariadb` has no canonical version, so there is no bare `mariadb` service: every version, including the default `11.8` LTS, materialises as a distinct custom service named `<family>-<sanitized-tag>` (the default resolves to `mariadb-11-8`). Non-canonical alternates run side-by-side with each other and with the canonical.
+`mysql`, `postgres`, `mariadb` and a number of add-on presets (`mongo`, `elasticsearch`, `opensearch`, `rabbitmq`, `solr`, `clickhouse`, `gotenberg`, `dragonfly`) ship multiple selectable versions. A preset that gains a newer upstream release keeps its existing versions and adds the new one beside them, so an installed service never changes under you. A service installed while its preset still pinned a single image counts as that preset's canonical version, so it keeps its name, its data and its reinstall. `mysql` and `postgres` mark one version canonical (mysql 8.4 LTS, postgres 16): the canonical version is the default install, recognised as the bare service `mysql` / `postgres` on the canonical host port, and the alternates picker only shows non-canonical versions (it doesn't list 8.4 because that IS the default install). `mariadb` has no canonical version, so there is no bare `mariadb` service: every version, including the default `11.8` LTS, materialises as a distinct custom service named `<family>-<sanitized-tag>` (the default resolves to `mariadb-11-8`). Non-canonical alternates run side-by-side with each other and with the canonical.
 
 Host port shows the family default; the first service to claim it keeps it and a
 later same-family sibling is shifted once to the next free port (see below).
@@ -168,7 +168,8 @@ member of a family defaults to the family's canonical host port (`3306` for
 mysql/mariadb, `5432` for postgres). The first service to claim the port keeps
 it; when you install a second same-family service, the port-ownership guard
 shifts it once to the next free port and records that choice, so it stays put
-afterwards. A single database of any family therefore lands on the familiar
+afterwards, unless something else takes that port while the service is down, in
+which case it moves once more rather than fail to start (on Linux; on macOS a recorded port stays put). A single database of any family therefore lands on the familiar
 canonical port. `lerd service port <service> <port>` overrides the assignment,
 and `lerd service expose <service> <other:3306>` adds an extra mapping.
 
@@ -220,7 +221,18 @@ icon: search          # key in the UI icon set
 color: "#00758f"      # brand colour the dashboard tints the mark with
 admin_for:            # the services this preset's UI administers
   - opensearch
+admin_rank: 10        # tie-break when several tools administer the same service
+suggest_for:          # services whose page offers this preset as a companion
+  - mailpit
 ```
+
+`suggest_for` is for a preset that works alongside a service without
+administering it, the way the spamassassin preset scores the mail Mailpit
+catches. The named service's page offers it in the same banner as an admin tool,
+saying it works alongside the service rather than starting it, and only while no
+admin tool is being suggested there. Once it is installed or dismissed the
+banner goes quiet. The key lives in the schema 2 tree of the service store, so a
+binary that predates it never sees it.
 
 `admin_for` is not `depends_on`. `depends_on` orders container startup (and is
 satisfied by the named service or any installed drop-in whose `family` or
@@ -232,6 +244,22 @@ lerd matches `admin_for` against the **preset a service was installed from**, so
 a versioned member like `mariadb-11-8` still resolves to `mariadb`. A service the
 list names gets its admin UI suggested on its service page, and its dashboard
 button opens that UI once it is installed.
+
+The suggestion appears only while nothing administers the service yet. Once any
+tool that names it is installed, the banner goes quiet rather than offering the
+alternatives, which would otherwise be permanent on every database service page.
+
+When more than one installed tool administers the same service, `admin_rank`
+decides: higher wins, and a preset that declares none counts as zero. It settles
+both which tool the service card opens and which one the suggestion banner
+offers. Without it the winner is whichever the dashboard iterates first, which is
+alphabetical order, so a tool covering many engines would displace a specialist
+installed on purpose by name alone.
+
+A tool that administers several engines at once is opened scoped to the engine it
+was opened from, rather than at its own root where it would pick one for itself.
+Only the container name travels in the URL: which driver and credentials go with
+it is the tool's business, so the dashboard carries no table of that.
 
 An unrecognised `category` falls back to `other` and an unrecognised `icon` to a
 generic glyph, so a preset written for a newer lerd degrades rather than breaks.
@@ -379,6 +407,12 @@ runs `lerd link` / `lerd setup`, lerd checks whether the referenced preset
 is installed locally and calls `lerd service preset <name> --version <ver>`
 under the hood if it isn't.
 
+A bare name works too: the trailing numbers are read as the version and the rest
+as the preset, so `- mariadb-12-3` installs mariadb 12.3 on a machine that does
+not have it. It only applies when that preset has the version and would give the
+service that exact name; a service you named yourself is left alone. Releases
+before this one only install a versioned service from the spelled-out form.
+
 Hand-rolled custom services that don't come from a preset still inline their
 full definition into `.lerd.yaml` for portability; see [Custom services](custom-services.md).
 
@@ -387,7 +421,7 @@ full definition into `.lerd.yaml` for portability; see [Custom services](custom-
 A preset's `depends_on` is enforced two ways:
 
 1. **At install time**: installing a preset is rejected until each dependency is satisfied. A `depends_on` entry is met by that service, or by any installed service whose `family` or `env_role` names it, so phpMyAdmin's `mysql` dependency is met by MariaDB (`env_role: mysql`), RedisInsight's `redis` dependency by Valkey, and pgAdmin's `postgres` dependency by `postgres-pgvector`. When several satisfiers exist, lerd prefers the literal name, then a same-family member, then an env_role drop-in. A drop-in only counts when the consumer can bind it: it must declare `discover_family` covering that dependency (or the satisfier's family), or pin the canonical `lerd-<dep>` host in `environment` for lerd to retarget, otherwise a hardcoded host would install green and then fail to connect. When nothing satisfies a dependency the error lists known alternatives from local presets, the consumer's `admin_for`, and the store index (`family` / `env_role`), so MariaDB and Valkey show up on a clean box before those presets have been cached. The Web UI's preset picker disables the **Add** button with the same gating.
-2. **At start/stop time**: `lerd service start`, the Web UI Start/Stop buttons, the TUI service actions, and MCP `service` start/stop/restart all share one `serviceops` path. Start brings a satisfier for each `depends_on` entry up first (literal name when installed, otherwise a family or env_role drop-in), then regenerates `discover_family` and pinned-dependency-host consumers. Stop cascade-stops dependents only when nothing else still **running** satisfies their dependency; otherwise the dependent stays up and those consumers are regenerated. Starting an engine waits until it is ready before that regen, so the consumer is not rewritten with an empty host list. Bulk `lerd start` / install refresh every `discover_family` and pinned-dependency-host consumer once engines are up. Auto-stopping unused services (pause / unlink) uses the soft stop path only and does not set the paused flag, so a later `lerd start` still brings redis and mailpit back.
+2. **At start/stop time**: `lerd service start`, the Web UI Start/Stop buttons, the TUI service actions, and MCP `service` start/stop/restart all share one `serviceops` path. Start brings a satisfier for each `depends_on` entry up first (literal name when installed, otherwise a family or env_role drop-in), then regenerates `discover_family` and pinned-dependency-host consumers. Stop cascade-stops dependents only when nothing else still **running** satisfies their dependency; otherwise the dependent stays up and those consumers are regenerated. Starting an engine waits until it is ready before that regen, so the consumer is not rewritten with an empty host list. Bulk `lerd start` / install refresh every `discover_family` and pinned-dependency-host consumer once engines are up, and so does a service that `lerd link` or `lerd env` starts for a site, so a database declared in a project's `.lerd.yaml` appears in Adminer and pgAdmin as soon as it is up. Auto-stopping unused services (pause / unlink) uses the soft stop path only and does not set the paused flag, so a later `lerd start` still brings redis and mailpit back.
 
 `discover_family` is separate: it expands admin UI host lists at quadlet generation time to every **running** member of the named families, so a stopped database does not appear as a selectable server. CLI / UI / API dependency labels prefer a **running** satisfier when one exists, so phpMyAdmin shows as depending on MariaDB while mysql is installed but stopped.
 
@@ -480,6 +514,13 @@ engine name. The fixed `lerd` admin password is passed through the exec
 environment (`MYSQL_PWD` / `PGPASSWORD`), so commands need no inline credentials
 for MySQL and PostgreSQL; other engines embed theirs the way their client expects.
 
+A service defined inline in a project's `.lerd.yaml` that names a `family:` but
+neither a preset nor its own `introspect:` block takes the entities of the
+preset named after that family, so a `family: mariadb` service creates, drops
+and snapshots databases the way the `mariadb` preset does. A worktree database
+on such a service fetches that preset from the store when it is not cached yet. Those commands
+log in with the fixed `lerd` admin password, so the service has to set it too.
+
 In an action, every `{{name}}` is replaced by the entity name after validation
 against a strict pattern (letters, digits, underscores and dashes only, 64
 characters at most), which is what makes the substitution safe both as a shell
@@ -517,6 +558,8 @@ key whose value is the entity a site owns (`AWS_BUCKET` for buckets), which is
 what links each row to its site in the UI; only sites whose .env references
 this service count, so a project pointed at real AWS never claims a local
 bucket of the same name.
+
+An entity can say where it lives inside the service's own dashboard with `dashboard_link`, written relative to that dashboard and with `{{name}}` standing for the entity: RustFS's buckets use `browser/?bucket={{name}}`. Each card then carries a button that opens the entity itself rather than the dashboard's front page, and the entity rides in the route, so a reload or a shared link opens it again. Left out, the card offers no such button, which is right for a dashboard with no address per entity.
 
 An entity can also name a `driver:` instead of commands, and lerd speaks the
 protocol itself: the list and the actions are served by the client compiled into

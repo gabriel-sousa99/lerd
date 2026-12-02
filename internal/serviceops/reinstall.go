@@ -39,7 +39,7 @@ var (
 	// reinstallStreamingFn lets tests of realReinstallInstall verify the
 	// custom-service path passes spec.presetName (NOT the service name) to
 	// the install streaming function, which is the actual routing fix.
-	reinstallStreamingFn = InstallPresetStreaming
+	reinstallStreamingFn = installPresetOnImage
 	// reinstallFamilyRegenFn drives family-consumer regeneration outside
 	// of InstallPresetByName's internal call: default-preset reinstalls
 	// (where the install path doesn't regen) and the install-failure path
@@ -123,12 +123,7 @@ func ReinstallService(name string, opts ReinstallOptions, emit func(PhaseEvent))
 
 	// Suppress regen-during-remove; we drive it ourselves below to
 	// eliminate the launchctl bootout/bootstrap race on macOS.
-	removeOpts := RemoveOptions{
-		RemoveData:      opts.ResetData,
-		SkipSnapshot:    opts.SkipSnapshot,
-		SnapshotLabel:   reinstallSnapshotLabel,
-		SkipFamilyRegen: true,
-	}
+	removeOpts := reinstallRemoveOptions(opts)
 	if err := RemoveService(name, removeOpts, emit); err != nil {
 		return fmt.Errorf("reinstall: remove step: %w", err)
 	}
@@ -139,6 +134,8 @@ func ReinstallService(name string, opts ReinstallOptions, emit func(PhaseEvent))
 		reinstallFamilyRegenFn(name)
 		return fmt.Errorf("reinstall: install step: %w", err)
 	}
+	// The remove step above marked it as taken away on purpose.
+	_ = config.SetServiceRemoved(name, false)
 
 	// InstallPresetByName regenerates internally for custom services;
 	// default-preset install doesn't, so do it here.
@@ -152,6 +149,7 @@ func ReinstallService(name string, opts ReinstallOptions, emit func(PhaseEvent))
 	if err := reinstallReprovFn(name, emit); err != nil {
 		return fmt.Errorf("reinstall: reprovision step: %w", err)
 	}
+	syncDashboardVhost()
 	return nil
 }
 
@@ -168,16 +166,18 @@ func captureReinstallSpec(name string) (reinstallSpec, error) {
 		if presetName == "" {
 			presetName = name
 		}
-		// Multi-version presets must always carry a PresetVersion. An empty
-		// value here is a YAML corruption: falling through to InstallPresetByName
-		// with version="" would silently resolve to DefaultVersion and move
-		// the user off whatever tag they were running.
-		if preset, perr := config.LoadPreset(presetName); perr == nil && len(preset.Versions) > 0 && existing.PresetVersion == "" {
-			return reinstallSpec{}, fmt.Errorf("service %q has empty preset_version; refusing to reinstall and silently jump to default version", name)
+		// A multi-version preset must resolve to a version: an install from its
+		// single image is the canonical one, anything else left empty would fall
+		// through to DefaultVersion and move the user off the tag they run.
+		version := existing.PresetVersion
+		if preset, perr := config.LoadPreset(presetName); perr == nil && len(preset.Versions) > 0 {
+			if version = preset.InstalledVersion(existing); version == "" {
+				return reinstallSpec{}, fmt.Errorf("service %q has empty preset_version; refusing to reinstall and silently jump to default version", name)
+			}
 		}
 		return reinstallSpec{
 			presetName: presetName,
-			version:    existing.PresetVersion,
+			version:    version,
 			image:      existing.Image,
 		}, nil
 	}
@@ -301,5 +301,20 @@ func realReinstallInstall(name string, spec reinstallSpec, emit func(PhaseEvent)
 		}
 		return &config.CustomService{Name: name}, nil
 	}
-	return reinstallStreamingFn(spec.presetName, spec.version, emit)
+	return reinstallStreamingFn(spec.presetName, spec.version, spec.image, emit)
+}
+
+// reinstallRemoveOptions is how a reinstall asks for its remove. Family regen is
+// suppressed because the reinstall drives it itself after the install, and the
+// cached store preset is kept because the install step is about to read it: a
+// reinstall that pruned it would refetch, and a preset the store is not serving
+// right now would leave the user with no service at all.
+func reinstallRemoveOptions(opts ReinstallOptions) RemoveOptions {
+	return RemoveOptions{
+		RemoveData:      opts.ResetData,
+		SkipSnapshot:    opts.SkipSnapshot,
+		SnapshotLabel:   reinstallSnapshotLabel,
+		SkipFamilyRegen: true,
+		KeepStorePreset: true,
+	}
 }

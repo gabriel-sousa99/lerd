@@ -8,6 +8,7 @@ import (
 
 	"github.com/gabriel-sousa99/lerd/internal/activityping"
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	lerdNode "github.com/gabriel-sousa99/lerd/internal/node"
 )
 
 // recordToolActivity marks the site a tool call targets as active under
@@ -55,11 +56,14 @@ func toolList() []mcpTool {
 		runtimeTool(),
 		workerTool(),
 		execTool(),
+		testTool(),
 		frameworkTool(),
 		diagTool(),
 		logsTool(),
+		requestTool(),
 		worktreeTool(),
 		workspaceTool(),
+		pluginAuthorTool(),
 	}
 }
 
@@ -232,6 +236,10 @@ var groupDispatch = map[string]map[string]handlerFn{
 		"dumps_status":    execDumpsStatus,
 		"dumps_clear":     execDumpsClear,
 		"dumps_toggle":    execDumpsToggle,
+		"dumps_buffer":    execDumpsBuffer,
+		"browser_events":  execBrowserEvents,
+		"browser_toggle":  execBrowserLogsToggle,
+		"browser_presets": execBrowserPresets,
 		"profiler_toggle": execProfilerToggle,
 		"profiler_status": execProfilerStatus,
 		"profiler_clear":  execProfilerClear,
@@ -239,6 +247,11 @@ var groupDispatch = map[string]map[string]handlerFn{
 		"xdebug_on":       func(a map[string]any) (any, *rpcError) { return execXdebugToggle(a, true) },
 		"xdebug_off":      func(a map[string]any) (any, *rpcError) { return execXdebugToggle(a, false) },
 		"xdebug_status":   func(a map[string]any) (any, *rpcError) { return execXdebugStatus() },
+	},
+	"request": {
+		"list":   execRequestTool,
+		"lenses": execRequestTool,
+		"lens":   execRequestTool,
 	},
 	"logs": {
 		"sources": execLogsSources,
@@ -251,6 +264,12 @@ var groupDispatch = map[string]map[string]handlerFn{
 		"delete": execWorkspaceDelete,
 		"assign": execWorkspaceAssign,
 		"move":   execWorkspaceMove,
+	},
+	"plugin": {
+		"guide":   execPluginGuide,
+		"new":     execPluginNew,
+		"list":    execPluginList,
+		"install": execPluginInstall,
 	},
 }
 
@@ -285,8 +304,16 @@ func handleToolCall(params json.RawMessage) (any, *rpcError) {
 		return dispatchWorktree(args)
 	}
 
+	// test does one thing, so it takes no action.
+	if p.Name == "test" {
+		return execTest(args)
+	}
+
 	actions, ok := groupDispatch[p.Name]
 	if !ok {
+		if plugin, tool := findPluginTool(p.Name); tool != nil {
+			return callPluginTool(plugin, tool, args)
+		}
 		return toolErr("unknown tool: " + p.Name), nil
 	}
 	action := strArg(args, "action")
@@ -372,7 +399,7 @@ func serviceTool() mcpTool {
 				"kind":           {Type: "string", Description: "entity_action: entity kind, as `entities` reported it (e.g. buckets)."},
 				"entity":         {Type: "string", Description: "entity_action: the entity to act on."},
 				"entity_action":  {Type: "string", Description: "entity_action: which declared action to run; export/import stream a file and stay on the CLI."},
-				"confirm":        {Type: "boolean", Description: "preset_install/update/migrate/rollback/reinstall: proceed with the disclosed download."},
+				"confirm":        {Type: "boolean", Description: "Proceed with a download an action disclosed."},
 			},
 			Required: []string{"action"},
 		},
@@ -444,7 +471,7 @@ func runtimeTool() mcpTool {
 				"host":      {Type: "integer", Description: "ports_add/remove: host port."},
 				"container": {Type: "integer", Description: "ports_add: container port."},
 				"shared":    {Type: "boolean", Description: "ini_*: target the shared file (all versions)."},
-				"manager":   {Type: "string", Enum: []string{"fnm", "nvm"}, Description: "node_manager: switch the version manager; omit to report the current one."},
+				"manager":   {Type: "string", Enum: lerdNode.Selectable(), Description: "node_manager: target; omit to report the current one."},
 				"content":   {Type: "string", Description: "ini_write: full php.ini contents."},
 				"confirm":   {Type: "boolean", Description: "ext_add: proceed with the disclosed base image download."},
 			},
@@ -456,14 +483,14 @@ func runtimeTool() mcpTool {
 func workerTool() mcpTool {
 	return mcpTool{
 		Name:        "worker",
-		Description: "Manage workers. action: list (CALL FIRST), start, stop, add, remove, health, heal, mode_get, mode_set. Framework workers: queue_*, horizon_*, reverb_*, schedule_*, stripe_* (start/stop, plus stripe_config). Use horizon_* instead of queue_* when laravel/horizon is installed. list reports each worker's tunable options; start takes them back.",
+		Description: "Manage workers. action: list (CALL FIRST), start, stop, add, remove, health, heal, mode_get, mode_set. Framework workers: queue_*, horizon_*, reverb_*, schedule_*, stripe_* (start/stop/config). Use horizon_* instead of queue_* when laravel/horizon is installed. list reports each worker's tunable options; start takes them back.",
 		InputSchema: mcpSchema{
 			Type: "object",
 			Properties: map[string]mcpProp{
 				"action":             {Type: "string", Enum: []string{"list", "start", "stop", "add", "remove", "health", "heal", "mode_get", "mode_set", "queue_start", "queue_stop", "horizon_start", "horizon_stop", "reverb_start", "reverb_stop", "schedule_start", "schedule_stop", "stripe_start", "stripe_stop", "stripe_config"}},
 				"site":               {Type: "string", Description: "Site name (from site list)."},
 				"worker":             {Type: "string", Description: "start/stop: worker name (e.g. messenger, vite)."},
-				"branch":             {Type: "string", Description: "Optional worktree branch (per_worktree workers)."},
+				"branch":             {Type: "string", Description: "Optional worktree branch (its own unit)."},
 				"name":               {Type: "string", Description: "add/remove: worker slug."},
 				"command":            {Type: "string", Description: "add: command run in the FPM container."},
 				"label":              {Type: "string", Description: "add: human-readable label."},
@@ -478,9 +505,10 @@ func workerTool() mcpTool {
 				"unit":               {Type: "string", Description: "heal: full unit name. Omit to heal all."},
 				"mode":               {Type: "string", Enum: []string{"exec", "container"}, Description: "mode_set: macOS worker runtime."},
 				"options":            {Type: "array", Items: stringItems, Description: `start/queue_start: tuning as ["name=value", ...], names from list (e.g. ["queue=emails"]). Saved to .lerd.yaml; omit to keep.`},
-				"api_key":            {Type: "string", Description: "stripe_start: defaults to the .env secret."},
-				"webhook_path":       {Type: "string", Description: "stripe_start/stripe_config: forward path (default /stripe/webhook)."},
-				"secret_env_key":     {Type: "string", Description: "stripe_config: which .env key holds the secret."},
+				"api_key":            {Type: "string", Description: "stripe_start: default .env secret."},
+				"webhook_path":       {Type: "string", Description: "stripe_*: forward path, default /stripe/webhook."},
+				"secret_env_key":     {Type: "string", Description: "stripe_config: .env key of the secret."},
+				"project_name":       {Type: "string", Description: "stripe_config: CLI login."},
 			},
 			Required: []string{"action"},
 		},
@@ -490,18 +518,18 @@ func workerTool() mcpTool {
 func execTool() mcpTool {
 	return mcpTool{
 		Name:        "exec",
-		Description: "Run tooling in the PHP-FPM container. action: artisan (Laravel), console (other frameworks), composer, vendor_bins (list vendor/bin), vendor_run (pest, phpunit, pint…), commands_list, commands_run, command_add, command_remove.",
+		Description: "Run tooling in the PHP container (tests: use test). action: artisan (Laravel), console (other frameworks), composer, vendor_bins (list vendor/bin), vendor_run (pint, phpstan…), commands_list, commands_run, command_add, command_remove.",
 		InputSchema: mcpSchema{
 			Type: "object",
 			Properties: map[string]mcpProp{
 				"action":         {Type: "string", Enum: []string{"artisan", "console", "composer", "vendor_bins", "vendor_run", "commands_list", "commands_run", "command_add", "command_remove"}},
 				"path":           {Type: "string", Description: "Project root. Defaults to cwd."},
 				"args":           {Type: "array", Items: stringItems, Description: `artisan/console/composer: argv, e.g. ["migrate"].`},
-				"bin":            {Type: "string", Description: "vendor_run: binary name (pest, phpunit, pint)."},
+				"bin":            {Type: "string", Description: "vendor_run: binary name."},
 				"site":           {Type: "string", Description: "commands_*/command_*: site name."},
 				"name":           {Type: "string", Description: "commands_run/command_*: command name."},
 				"command":        {Type: "string", Description: "command_add: shell command (sh -c)."},
-				"force":          {Type: "boolean", Description: "commands_run: required for confirm-gated commands and for project-supplied (.lerd.yaml) commands that run on the host; approval is then remembered per site."},
+				"force":          {Type: "boolean", Description: "commands_run: for confirm-gated or project-supplied (.lerd.yaml) host commands; remembered per site."},
 				"label":          {Type: "string", Description: "command_add: dashboard label."},
 				"description":    {Type: "string", Description: "command_add: tooltip."},
 				"output":         {Type: "string", Enum: []string{"silent", "text", "url", "terminal"}, Description: "command_add: output mode."},
@@ -520,28 +548,29 @@ func execTool() mcpTool {
 func frameworkTool() mcpTool {
 	return mcpTool{
 		Name:        "framework",
-		Description: "Framework definitions and scaffolding. action: list, add (bare name installs from store, else authors custom; laravel merges built-in), remove (force=true overrides in-use guard), prune (remove unused), search (store), update (fetch from the store), project_new (scaffold), setup (post-install steps, MANDATORY after env setup).",
+		Description: "Framework definitions and scaffolding. action: list, add (bare name installs from store, else authors custom; laravel merges built-in), remove (force=true skips in-use guard), prune (unused), search (store), update (refetch), project_new (scaffold), setup (post-install steps, MANDATORY after env setup).",
 		InputSchema: mcpSchema{
 			Type: "object",
 			Properties: map[string]mcpProp{
 				"action":              {Type: "string", Enum: []string{"list", "add", "remove", "prune", "search", "update", "project_new", "setup"}},
 				"name":                {Type: "string", Description: "add/remove/update: framework slug."},
 				"force":               {Type: "boolean", Description: "remove: delete even if in use."},
-				"label":               {Type: "string", Description: "add: human-readable name."},
+				"label":               {Type: "string", Description: "add: display name."},
 				"public_dir":          {Type: "string", Description: "add: document root."},
 				"detect_files":        {Type: "array", Items: stringItems, Description: "add: filenames that signal it."},
 				"detect_packages":     {Type: "array", Items: stringItems, Description: "add: composer packages that signal it."},
 				"env_file":            {Type: "string", Description: `add: primary env file (default ".env").`},
 				"env_format":          {Type: "string", Description: "add: dotenv (default) or php-const."},
 				"env_fallback_file":   {Type: "string", Description: "add: secondary env file."},
-				"env_fallback_format": {Type: "string", Description: "add: format for the fallback file."},
+				"env_fallback_format": {Type: "string", Description: "add: fallback file format."},
 				"workers":             {Type: "object", Description: "add: map name → {label, command, restart, check?}."},
-				"setup":               {Type: "array", Items: objectItems, Description: "add: {label, command, default?, check?} entries."},
-				"logs":                {Type: "array", Items: objectItems, Description: `add: {path, format?} entries.`},
-				"version":             {Type: "string", Description: "remove/install/project_new: framework version or major (omit to auto)."},
+				"setup":               {Type: "array", Items: objectItems, Description: "add: {label, command, default?, check?}."},
+				"logs":                {Type: "array", Items: objectItems, Description: `add: {path, format?}.`},
+				"version":             {Type: "string", Description: "remove/project_new: major (omit for auto)."},
 				"query":               {Type: "string", Description: "search: name/label query."},
 				"path":                {Type: "string", Description: "project_new: new project dir. setup: project root."},
 				"framework":           {Type: "string", Description: `project_new: framework (default "laravel").`},
+				"starter":             {Type: "string", Description: "project_new: starter, e.g. filament."},
 				"args":                {Type: "array", Items: stringItems, Description: "project_new: extra scaffold args."},
 			},
 			Required: []string{"action"},
@@ -552,22 +581,25 @@ func frameworkTool() mcpTool {
 func diagTool() mcpTool {
 	return mcpTool{
 		Name:        "diag",
-		Description: "Diagnostics & observability. action: status, doctor (lerd environment, ending with a sweep of every linked site), doctor_fix, site_doctor (app-level checks for a site: env, dependencies, audits, framework specifics), which, check, dns_diagnose, bug_report, analyze_queries (N+1/slow queries), route_timing (response-time table + slow routes), optimize_route (slow routes joined with their N+1/slow queries, plus CPU hotspots when profiling was on), dumps_recent, dumps_status, dumps_clear, dumps_toggle, profiler_toggle, profiler_status, profiler_clear, profiler_report (flat CPU profile of a command), xdebug_on, xdebug_off, xdebug_status. (Reading logs moved to the `logs` tool.)",
+		Description: "Diagnostics & observability. action: status, doctor (lerd environment, ending with a sweep of every linked site), doctor_fix, site_doctor (app-level checks for a site: env, dependencies, audits, framework specifics), which, check, dns_diagnose, bug_report, analyze_queries (N+1/slow queries), route_timing (response-time table + slow routes), optimize_route (slow routes joined with their N+1/slow queries, plus CPU hotspots when profiling was on), dumps_recent, dumps_status, dumps_clear, dumps_toggle, dumps_buffer, browser_events (page views and what broke), browser_toggle, browser_presets, profiler_toggle, profiler_status, profiler_clear, profiler_report (flat CPU profile of a command), xdebug_on, xdebug_off, xdebug_status. (Reading logs moved to the `logs` tool.)",
 		InputSchema: mcpSchema{
 			Type: "object",
 			Properties: map[string]mcpProp{
-				"action":          {Type: "string", Enum: []string{"status", "doctor", "doctor_fix", "site_doctor", "which", "check", "dns_diagnose", "bug_report", "analyze_queries", "route_timing", "optimize_route", "dumps_recent", "dumps_status", "dumps_clear", "dumps_toggle", "profiler_toggle", "profiler_status", "profiler_clear", "profiler_report", "xdebug_on", "xdebug_off", "xdebug_status"}},
+				"action":          {Type: "string", Enum: []string{"status", "doctor", "doctor_fix", "site_doctor", "which", "check", "dns_diagnose", "bug_report", "analyze_queries", "route_timing", "optimize_route", "dumps_recent", "dumps_status", "dumps_clear", "dumps_toggle", "dumps_buffer", "browser_events", "browser_toggle", "browser_presets", "profiler_toggle", "profiler_status", "profiler_clear", "profiler_report", "xdebug_on", "xdebug_off", "xdebug_status"}},
 				"path":            {Type: "string", Description: "Project root (which/check/site_doctor/profiler_report). Defaults to cwd."},
-				"site":            {Type: "string", Description: "dumps/analyze_queries/route_timing/optimize_route/site_doctor/profiler_report: site filter (site name or domain)."},
+				"site":            {Type: "string", Description: "dumps/analyze_queries/route_timing/optimize_route/site_doctor/profiler_report/browser_*: site (name or domain)."},
 				"args":            {Type: "array", Items: stringItems, Description: `profiler_report: argv to run under php and profile, e.g. ["artisan","app:import"].`},
 				"branch":          {Type: "string", Description: "dumps_recent/route_timing/optimize_route: worktree branch filter."},
 				"ctx":             {Type: "string", Enum: []string{"fpm", "cli"}, Description: "dumps_recent: context filter."},
-				"kind":            {Type: "string", Enum: []string{"dump", "query", "job", "view", "mail", "cache", "event", "http"}, Description: "dumps_recent: event kind."},
+				"kind":            {Type: "string", Enum: []string{"dump", "query", "job", "view", "mail", "cache", "event", "http", "log", "exception", "message"}, Description: "dumps_recent: event kind."},
 				"since":           {Type: "string", Description: "dumps_recent: time filter."},
 				"limit":           {Type: "integer", Description: "dumps_recent: max events."},
+				"preset":          {Type: "string", Description: "browser_presets: switch on/off (with enable)."},
+				"types":           {Type: "array", Items: stringItems, Description: "browser_events: error, rejection, console.error, console.warn, network, resource, event, navigation."},
 				"min_repeat":      {Type: "integer", Description: "analyze_queries/optimize_route: N+1 repeat threshold."},
 				"slow_ms":         {Type: "number", Description: "analyze_queries/optimize_route: slow-query threshold."},
-				"enable":          {Type: "boolean", Description: "dumps_toggle/profiler_toggle: on/off."},
+				"enable":          {Type: "boolean", Description: "*_toggle: on/off."},
+				"size":            {Type: "integer", Description: "dumps_buffer: events kept (3000-20000)."},
 				"output":          {Type: "string", Description: "bug_report: output file path."},
 				"log_lines":       {Type: "integer", Description: "bug_report: lines per log (default 200)."},
 				"show_real_names": {Type: "boolean", Description: "bug_report: skip anonymisation."},

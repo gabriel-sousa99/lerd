@@ -13,7 +13,6 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/linker"
 	"github.com/gabriel-sousa99/lerd/internal/serviceops"
 	"github.com/gabriel-sousa99/lerd/internal/siteops"
-	"github.com/gabriel-sousa99/lerd/internal/store"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )
@@ -27,12 +26,6 @@ var linkSkipSetupPrompt bool
 // caller. Set by the init/setup flow so the ".env" step prints before the
 // "linked" summary rather than after it.
 var linkSkipSummary bool
-
-// linkSkipDataImport suppresses the Sail data-import offer. It is kept separate
-// from linkSkipSetupPrompt so routing `lerd link` through the init wizard
-// (which suppresses the setup prompt) still offers to import an existing Sail
-// database. Only the unattended (--all/CI) path sets it.
-var linkSkipDataImport bool
 
 // linkApplied and envApplied track whether the current process has already
 // linked the site and applied its .env. When a link flows straight into setup
@@ -108,14 +101,6 @@ func linkShouldRunWizard(hasConfig, interactive, hasDomainArg, isWorktree bool) 
 	return !hasConfig && interactive && !hasDomainArg && !isWorktree
 }
 
-// linkShouldImportSail reports whether runLink should offer to import an
-// existing Sail project's data. Gated on a live terminal and a dedicated
-// suppression flag (NOT linkSkipSetupPrompt), so a fresh `lerd link` that
-// routes through the init wizard still offers the import.
-func linkShouldImportSail(interactive, skipImport, hasSail bool) bool {
-	return interactive && !skipImport && hasSail
-}
-
 func runLink(args []string) error {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -167,13 +152,7 @@ func runLink(args []string) error {
 		}
 	}
 
-	// Write .node-version from .lerd.yaml if the file is not already present.
-	if proj != nil && proj.NodeVersion != "" {
-		nodeVersionFile := filepath.Join(cwd, ".node-version")
-		if _, statErr := os.Stat(nodeVersionFile); os.IsNotExist(statErr) {
-			_ = os.WriteFile(nodeVersionFile, []byte(proj.NodeVersion+"\n"), 0644)
-		}
-	}
+	writeNodeVersionFile(cwd, proj)
 
 	requested := ""
 	if len(args) > 0 {
@@ -185,6 +164,7 @@ func runLink(args []string) error {
 		return err
 	}
 	if plan.Skip == linker.SkipWorktree {
+		linker.ExcludeLocalOverride(cwd)
 		fmt.Printf("This directory is the %q worktree of site %q.\n", plan.WorktreeBranch, plan.WorktreeParent.Name)
 		fmt.Printf("Worktrees inherit the parent's registration; not linking %s as a separate site.\n", cwd)
 		fmt.Printf("Manage it from the parent (%s) or via `lerd worktree`.\n", plan.WorktreeParent.Path)
@@ -225,7 +205,12 @@ func runLink(args []string) error {
 		return err
 	}
 	site := res.Site
+	// Starting the dev server may have moved it to another port.
+	if s, err := config.FindSite(site.Name); err == nil && site.IsHostProxy() {
+		site = *s
+	}
 	printLinkSummary(site, start, res.WroteIDEDataSource)
+	warnWindowsDrive(cwd)
 
 	if plan.Mode != linker.ModeFPM {
 		return linkApplyProject(cwd, site, proj)
@@ -234,19 +219,6 @@ func runLink(args []string) error {
 	// Warn before the setup prompt below: an ext-* requirement the image cannot
 	// satisfy fails composer install, which is the first thing setup runs.
 	warnMissingExtensions(cwd, site.Name, site.PHPVersion, cfg)
-
-	// Sail detection — offer to import data before setup so lerd's DB is
-	// populated from the existing Sail environment. Gate on Sail actually being
-	// initialized (a compose file), not just the laravel/sail dev dependency
-	// that every fresh Laravel app ships, which would prompt on a new project.
-	if linkShouldImportSail(isInteractive(), linkSkipDataImport, sailInitialized(cwd)) {
-		sailDBName := sailLinkDetectDBName(cwd)
-		if feedback.Confirm("This project uses Laravel Sail. Import database (and S3 files) from Sail into lerd?", false) {
-			if err := runImportSail(false, false, "sail", "password", sailDBName, sailDBName != "", false, false); err != nil {
-				feedback.Warn("sail import: %v", err)
-			}
-		}
-	}
 
 	if hint, suggest := linkNextStep(linkSkipSetupPrompt); suggest {
 		if isInteractive() {
@@ -265,6 +237,22 @@ func runLink(args []string) error {
 
 // printLinkSummary prints the green success line and an aligned details block,
 // deriving every field from the registered site so callers don't repeat them.
+// writeNodeVersionFile writes .node-version from the project config when the
+// file is missing. A pin only .lerd.local.yaml sets stays out of it: the file
+// lands in the working tree, and detection reads the local pin anyway.
+func writeNodeVersionFile(dir string, proj *config.ProjectConfig) {
+	if proj == nil || proj.NodeVersion == "" {
+		return
+	}
+	if local, _ := config.LocalOverrideOwns(dir, "node_version"); local {
+		return
+	}
+	path := filepath.Join(dir, ".node-version")
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		_ = os.WriteFile(path, []byte(proj.NodeVersion+"\n"), 0644)
+	}
+}
+
 func printLinkSummary(site config.Site, start time.Time, wroteDataSource bool) {
 	// Reached on every successful link path, so this is where we record that the
 	// site is linked for this process (even when the summary itself is deferred).
@@ -308,9 +296,9 @@ func printLinkSummary(site config.Site, start time.Time, wroteDataSource bool) {
 
 // summaryEnvReader reads the site's live env file, resolved through the
 // framework's env config so a project in a non-dotenv format is parsed in its
-// own. Deliberately not sailReadRawEnv, which prefers the .env.before_lerd
-// backup the first link has just written, so the summary reported the database
-// lerd had replaced rather than the one it configured (#1144).
+// own. Deliberately not the .env.before_lerd backup the first link has just
+// written, which made the summary report the database lerd had replaced rather
+// than the one it configured (#1144).
 func summaryEnvReader(site config.Site) func(key string) string {
 	envPath := filepath.Join(site.Path, ".env")
 	format := "dotenv"
@@ -448,6 +436,27 @@ func linkApplyProject(cwd string, site config.Site, proj *config.ProjectConfig) 
 	return linkApplyServices(cwd, site, proj)
 }
 
+// namedPresetEntry takes the preset and version from the name of a service this
+// machine does not have, when that preset produces exactly that name. A bare name
+// may be somebody's own service or external server, so anything else is left be.
+func namedPresetEntry(svc config.ProjectService) config.ProjectService {
+	named := svc.FromName()
+	if named == svc || config.CustomServiceExists(svc.Name) {
+		return svc
+	}
+	p, err := ensurePreset(named.Preset)
+	if err != nil {
+		return svc
+	}
+	if resolved, err := p.Resolve(named.PresetVersion); err != nil || resolved.Name != svc.Name {
+		return svc
+	}
+	return named
+}
+
+// linkInstallPreset is a seam so tests install nothing.
+var linkInstallPreset = InstallPresetByName
+
 func linkApplyServices(cwd string, site config.Site, proj *config.ProjectConfig) error {
 	if proj == nil {
 		return nil
@@ -458,6 +467,10 @@ func linkApplyServices(cwd string, site config.Site, proj *config.ProjectConfig)
 		if svc.Name == "sqlite" {
 			continue
 		}
+		if config.ServiceIsRemoved(svc.Name) {
+			fmt.Printf("  Skipped service %s (removed; install it again to use it)\n", svc.Name)
+			continue
+		}
 		// A bare entry whose name is a bundled tool preset (e.g. phpmyadmin from a
 		// detected docker-compose, or an older .lerd.yaml written before this was
 		// normalised) has no Preset/Custom set; resolve it to its preset so it
@@ -465,10 +478,11 @@ func linkApplyServices(cwd string, site config.Site, proj *config.ProjectConfig)
 		if svc.Preset == "" && svc.Custom == nil && config.PresetExists(svc.Name) && !config.IsDefaultPreset(svc.Name) {
 			svc.Preset = svc.Name
 		}
+		svc = namedPresetEntry(svc)
 		if svc.Preset != "" {
 			if _, err := config.LoadCustomService(svc.Name); err != nil {
 				fmt.Printf("  Installing preset %s%s\n", svc.Preset, presetVersionSuffix(svc.PresetVersion))
-				if _, err := InstallPresetByName(svc.Preset, svc.PresetVersion); err != nil {
+				if _, err := linkInstallPreset(svc.Preset, svc.PresetVersion); err != nil {
 					feedback.Warn("installing preset %s: %v", svc.Preset, err)
 					continue
 				}
@@ -532,14 +546,6 @@ func linkApplyServices(cwd string, site config.Site, proj *config.ProjectConfig)
 		}
 	}
 	return nil
-}
-
-// sailLinkDetectDBName reads DB_DATABASE from the project's .env so the link
-// prompt can pass the correct Sail database name directly to runImportSail.
-// Returns "" when .env is absent or DB_DATABASE is not set.
-func sailLinkDetectDBName(cwd string) string {
-	env := sailReadRawEnv(cwd)
-	return env["DB_DATABASE"]
 }
 
 // startWorkersForSite starts the named workers for a site.
@@ -619,11 +625,6 @@ func startWorkersForSite(site *config.Site, workers []string, phpVersion string)
 			feedback.Warn("starting worker %s: %v", w, err)
 		}
 	}
-}
-
-// hasRunningWorkers returns true if any workers are currently active for the site.
-func hasRunningWorkers(site *config.Site) bool {
-	return len(collectRunningWorkers(site)) > 0
 }
 
 // isInteractive returns true if stdin is a terminal.
@@ -722,33 +723,5 @@ func linkNeedsDatabaseChoice(proj *config.ProjectConfig) bool {
 			return false
 		}
 	}
-	return true
-}
-
-// fetchFrameworkFromStore attempts to install a framework definition from the
-// store. Returns true if successful.
-func fetchFrameworkFromStore(name, dir string) bool {
-	client := store.NewClient()
-	version := ""
-	if idx, err := client.FetchIndex(); err == nil {
-		for _, entry := range idx.Frameworks {
-			if entry.Name == name {
-				version = store.ResolveVersion(dir, entry.Detect, entry.Versions, "")
-				break
-			}
-		}
-	}
-	fw, err := client.FetchFramework(name, version)
-	if err != nil {
-		return false
-	}
-	if err := config.SaveStoreFramework(fw); err != nil {
-		return false
-	}
-	v := fw.Version
-	if v == "" {
-		v = "latest"
-	}
-	fmt.Printf("  Installed %s@%s from store\n", name, v)
 	return true
 }

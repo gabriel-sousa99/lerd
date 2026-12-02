@@ -35,7 +35,7 @@ var sitesForSweep = func() []config.Site {
 
 // quickSiteReport is the per-site diagnosis, hooked for the same reason.
 var quickSiteReport = func(path, fwName string) sitedoctor.Response {
-	return sitedoctor.RunQuickForPath(context.Background(), path, fwName)
+	return sitedoctor.RunForPathWith(context.Background(), path, fwName, sitedoctor.Options{Quick: true})
 }
 
 // sweepSites runs the cheap half of the site doctor over every linked site,

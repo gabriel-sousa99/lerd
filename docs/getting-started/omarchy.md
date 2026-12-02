@@ -74,7 +74,7 @@ Your project is live at `https://myapp.test`. That is the whole setup.
 | Arch with a curated package set, Hyprland launched through `uwsm` | nginx, PHP-FPM and services as rootless Podman containers, managed by systemd user units |
 | A terminal, an editor, and language toolchains you install yourself | PHP 7.4 and 8.0 to 8.5, picked per project by `lerd isolate 8.4` or read from `composer.json` |
 | No local web server, no vhost management | An nginx vhost generated on `lerd link`, with [overrides](/usage/nginx-overrides) when a project needs them |
-| No local domain routing | Automatic `.test` domains through a dnsmasq container wired into systemd-resolved, no `/etc/hosts` edits |
+| No local domain routing | Automatic `.test` domains through lerd's built-in DNS server wired into systemd-resolved, no `/etc/hosts` edits |
 | No local TLS | `lerd secure`, a real mkcert certificate trusted by your system and browsers |
 | Docker available if you install it | Rootless Podman, no daemon, no root, no `docker-compose.yml` per project |
 | A themed bar with a plugin system | A [native bar widget](/features/omarchy-glance) showing sites, services, workers, DNS and container memory |
@@ -98,7 +98,7 @@ Two Arch defaults are worth knowing about, because they differ from the Debian a
 sudo pacman -S crun
 ```
 
-**`nss` provides `certutil`.** mkcert needs it to install the CA into Chrome and Firefox, so `lerd secure` produces a certificate the browser accepts with no warning page:
+**`nss` provides `certutil`.** lerd needs it to install the CA into Chrome and Firefox, so `lerd secure` produces a certificate the browser accepts with no warning page:
 
 ```bash
 sudo pacman -S nss
@@ -181,7 +181,7 @@ Once, at install, to point the system resolver at the `.test` domains. Everythin
 Yes, provided `loginctl enable-linger $USER` is set, which the installer handles. The DNS route is re-created by `lerd-dns-link.service` on every boot.
 
 **Does it theme with Omarchy?**
-The bar widget follows the Quattro shell's own styling. The [web dashboard](/features/web-ui) has its own light and dark themes and follows your browser.
+The bar widget follows the Quattro shell's own styling. The [web dashboard](/features/web-ui) has its own light and dark modes and twelve [dashboard themes](/features/dashboard-themes) to choose from.
 
 ## Next steps
 

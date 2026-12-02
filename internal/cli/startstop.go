@@ -19,14 +19,15 @@ import (
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
 	"github.com/gabriel-sousa99/lerd/internal/imagepull"
 	"github.com/gabriel-sousa99/lerd/internal/lifecycle"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
 	phpPkg "github.com/gabriel-sousa99/lerd/internal/php"
+	"github.com/gabriel-sousa99/lerd/internal/plugins"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/proxyops"
 	"github.com/gabriel-sousa99/lerd/internal/serviceops"
 	"github.com/gabriel-sousa99/lerd/internal/services"
 	"github.com/gabriel-sousa99/lerd/internal/shims"
 	lerdSystemd "github.com/gabriel-sousa99/lerd/internal/systemd"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )
@@ -56,11 +57,12 @@ type imageWork struct {
 
 // ensureImages checks all images required by units that are about to start,
 // discloses everything it is about to download, and then builds or pulls any
-// that are missing using the parallel spinner UI.
-func ensureImages() {
+// that are missing using the parallel spinner UI. It returns the units whose
+// image is still missing afterwards.
+func ensureImages() []string {
 	work := pendingImageWork()
 	if len(work) == 0 {
-		return
+		return nil
 	}
 	plan := make(imagepull.Plan, len(work))
 	jobs := make([]BuildJob, len(work))
@@ -69,30 +71,54 @@ func ensureImages() {
 	}
 	plan.Fill().Report(os.Stdout)
 	if imagepull.DryRun() {
-		return
+		return nil
 	}
-	RunParallel(jobs) //nolint:errcheck
+	if RunParallel(jobs) == nil {
+		return nil
+	}
+	return unitsMissingImage(imageUnits(), func(image string) bool {
+		return podman.RunSilent("image", "exists", image) == nil
+	})
+}
+
+// imageUnits lists the units whose image a start has to have.
+func imageUnits() []string {
+	units := append(lifecycle.CoreUnits(), lifecycle.InstalledServiceUnits()...)
+	return append(units, lifecycle.InstalledCustomContainerUnits()...)
+}
+
+// unitImage returns the image unit runs, or "" when it names none.
+func unitImage(unit string) string {
+	image := quadletImage(unit)
+	// On macOS there are no quadlet files, so quadletImage returns "".
+	// Derive the image name from the unit name for PHP-FPM units so that
+	// images are rebuilt after a VM reset without requiring manual intervention.
+	if image == "" && strings.HasPrefix(unit, "lerd-php") && strings.HasSuffix(unit, "-fpm") {
+		short := strings.TrimSuffix(strings.TrimPrefix(unit, "lerd-php"), "-fpm")
+		image = "lerd-php" + short + "-fpm:local"
+	}
+	return image
+}
+
+// unitsMissingImage returns the units whose image exists does not find.
+func unitsMissingImage(units []string, exists func(string) bool) []string {
+	var missing []string
+	for _, unit := range units {
+		if image := unitImage(unit); image != "" && !exists(image) {
+			missing = append(missing, unit)
+		}
+	}
+	return missing
 }
 
 // pendingImageWork lists every image a start would have to build or pull
 // because it is not in the local store.
 func pendingImageWork() []imageWork {
-	units := append(lifecycle.CoreUnits(), lifecycle.InstalledServiceUnits()...)
-	units = append(units, lifecycle.InstalledCustomContainerUnits()...)
 	var work []imageWork
 	seen := map[string]bool{}
 
-	for _, unit := range units {
-		image := quadletImage(unit)
-
-		// On macOS there are no quadlet files, so quadletImage returns "".
-		// Derive the image name from the unit name for PHP-FPM units so that
-		// images are rebuilt after a VM reset without requiring manual intervention.
-		if image == "" && strings.HasPrefix(unit, "lerd-php") && strings.HasSuffix(unit, "-fpm") {
-			short := strings.TrimSuffix(strings.TrimPrefix(unit, "lerd-php"), "-fpm")
-			image = "lerd-php" + short + "-fpm:local"
-		}
-
+	for _, unit := range imageUnits() {
+		image := unitImage(unit)
 		if image == "" || seen[image] {
 			continue
 		}
@@ -105,17 +131,6 @@ func pendingImageWork() []imageWork {
 		img := image
 		reason := "missing, needed by " + strings.TrimPrefix(unit, "lerd-")
 		switch {
-		case img == podman.DNSMasqImage:
-			work = append(work, imageWork{
-				job: BuildJob{
-					Label: "Building dnsmasq",
-					Run: func(w io.Writer) error {
-						return podman.BuildDNSMasqImage(w, dns.ReadUpstreamDNS())
-					},
-				},
-				item: imagepull.Build("dnsmasq image", podman.DNSMasqBaseImage, reason),
-			})
-
 		case strings.HasPrefix(img, "lerd-php") && strings.HasSuffix(img, "-fpm:local"):
 			// Extract version from image name, e.g. lerd-php84-fpm:local → 8.4
 			short := strings.TrimSuffix(strings.TrimPrefix(img, "lerd-php"), "-fpm:local")
@@ -251,6 +266,10 @@ func ensureDefaultPHPInstalled() {
 	if err != nil || cfg == nil || cfg.PHP.DefaultVersion == "" {
 		return
 	}
+	// Under native there is no image to build; startNativeRuntime fetches the default.
+	if !lifecycle.FPMContainersWanted() {
+		return
+	}
 	defaultVer := cfg.PHP.DefaultVersion
 	installed, _ := phpPkg.ListInstalled()
 	for _, v := range installed {
@@ -301,11 +320,11 @@ func CollectPortChecks(units []string) []PortCheck {
 	var checks []PortCheck
 
 	// Nginx ports (configurable).
-	if unitSet["lerd-nginx"] {
+	if unitSet[podman.WebServerUnit] {
 		httpPort, httpsPort := config.NginxPorts()
 		checks = append(checks,
-			PortCheck{strconv.Itoa(httpPort), "nginx HTTP", "lerd-nginx"},
-			PortCheck{strconv.Itoa(httpsPort), "nginx HTTPS", "lerd-nginx"},
+			PortCheck{strconv.Itoa(httpPort), "nginx HTTP", podman.WebServerUnit},
+			PortCheck{strconv.Itoa(httpsPort), "nginx HTTPS", podman.WebServerUnit},
 		)
 	}
 
@@ -375,6 +394,9 @@ func checkPortConflicts(units []string) {
 			conflicts = append(conflicts,
 				fmt.Sprintf("  WARN: port %s (%s) already in use, may fail to start (check: %s)", c.Port, c.Label, FindListenerCmd(c.Port)))
 		}
+	}
+	if other := OtherUserLerd(); other != "" {
+		conflicts = append(conflicts, "  WARN: "+otherUserLerdNote(other))
 	}
 	if len(conflicts) > 0 {
 		fmt.Println("Port conflicts detected:")
@@ -465,6 +487,20 @@ type StartEvent struct {
 // the same SIGTERM a stop is, so lerd-ui asking for its own unit killed the
 // start half way and left the dashboard unreachable behind a 502.
 func startLerd(emit func(StartEvent), skip []string) error {
+	release, err := podman.LockLifecycle()
+	if err != nil {
+		return fmt.Errorf("lifecycle lock: %w", err)
+	}
+	defer release()
+	// Both under the lock, so a user switch released in flight is seen: the
+	// screen is checked after it, and the start it owed is settled after it.
+	if cfg, _ := config.LoadGlobal(); cfg != nil {
+		if err := seatRefusesStart(cfg.MultiUser, lerdSystemd.SeatForeground()); err != nil {
+			return err
+		}
+	}
+	_ = config.ClearSeatReleased()
+
 	var emitMu sync.Mutex
 	report := func(e StartEvent) {
 		if emit == nil {
@@ -509,6 +545,14 @@ func startLerd(emit func(StartEvent), skip []string) error {
 	containerDNS := dns.ReadContainerDNS()
 	_ = healPodmanUpgrade(containerDNS)
 
+	// A boot where the network came up late leaves pasta's namespace without
+	// a default route, cutting every container off the internet (#2047).
+	if healed, err := podman.HealRoutelessNetns(); err != nil {
+		fmt.Printf("  WARN: rebuilding the container network: %v\n", err)
+	} else if healed {
+		fmt.Println("  Rebuilt the container network, it was set up before the host had a route out")
+	}
+
 	// Ensure the lerd bridge network exists. On macOS the network is stored
 	// inside the Podman Machine VM; it may be absent after a fresh machine
 	// init or if it was pruned. All service containers use --network lerd so
@@ -527,9 +571,13 @@ func startLerd(emit func(StartEvent), skip []string) error {
 		fmt.Println("  " + repairSummary(units, shims))
 	}
 
+	if healArmedTrayUnit() {
+		fmt.Println("  Disarmed the lerd-tray unit, which was still set to start at login with the tray switched off")
+	}
+
 	// Restore quadlets and worker units that may be missing after an
 	// uninstall/reinstall cycle. Reads .lerd.yaml from each active site.
-	restoreSiteInfrastructure()
+	skip = append(skip, restoreSiteInfrastructure()...)
 
 	// Reconcile custom services against their YAMLs (issue #678): regenerate a
 	// missing quadlet, drop an orphan quadlet with no YAML. Data dirs untouched.
@@ -567,10 +615,13 @@ func startLerd(emit func(StartEvent), skip []string) error {
 
 	// Build or pull any missing images before starting containers.
 	report(StartEvent{Phase: "step", Step: "images"})
-	ensureImages()
+	// A unit whose image could not be fetched is not started: its quadlet would
+	// only pull again inside systemd and time out minutes later.
+	noImage := ensureImages()
+	skip = append(skip, noImage...)
 
 	// Rewrite nginx.conf so any config changes in new binary versions take effect.
-	if err := nginx.EnsureNginxConfig(); err != nil {
+	if err := webserver.EnsureConfig(); err != nil {
 		fmt.Printf("  WARN: nginx config: %v\n", err)
 	}
 	// The quadlet carries the host ports nginx publishes, so a start has to
@@ -578,25 +629,18 @@ func startLerd(emit func(StartEvent), skip []string) error {
 	// nginx keeps the mapping it was created with, so writing the unit alone
 	// leaves a moved nginx.http_port unapplied until something else restarts
 	// it (#1544).
-	if quadletChanged, err := nginx.RewriteNginxQuadlet(); err != nil {
+	if quadletChanged, err := webserver.RewriteUnit(); err != nil {
 		fmt.Printf("  WARN: nginx quadlet: %v\n", err)
 	} else if quadletChanged {
 		_ = podman.DaemonReloadFn()
-		if err := podman.RestartUnit("lerd-nginx"); err != nil {
+		if err := podman.RestartUnit(podman.WebServerUnit); err != nil {
 			fmt.Printf("  WARN: restarting nginx on the new ports: %v\n", err)
 		}
 	}
-	if err := nginx.EnsureLerdVhost(); err != nil {
+	if err := webserver.EnsureDashboard(); err != nil {
 		fmt.Printf("  WARN: lerd vhost: %v\n", err)
 	}
-	// The profiler vhost points SCRIPT_FILENAME at spx-entry.php in the mounted
-	// dumps dir; ensure that file (and the rest of the bridge assets) exist
-	// first so a binary upgrade without an image rebuild can't leave the vhost
-	// referencing a missing script.
-	if err := podman.EnsureDumpAssets(); err != nil {
-		fmt.Printf("  WARN: dump assets: %v\n", err)
-	}
-	if err := nginx.EnsureProfilerVhost(); err != nil {
+	if err := webserver.EnsureProfiler(); err != nil {
 		fmt.Printf("  WARN: profiler vhost: %v\n", err)
 	}
 	// The lerd-nginx quadlet bind-mounts RunDir so the lerd.localhost vhost
@@ -632,7 +676,7 @@ func startLerd(emit func(StartEvent), skip []string) error {
 	}
 
 	// Pre-flight: repair SSL vhosts with missing cert files so nginx can start.
-	if repairs := nginx.RepairVhosts(); len(repairs) > 0 {
+	if repairs := webserver.RepairSites(); len(repairs) > 0 {
 		for _, r := range repairs {
 			switch r.Reason {
 			case "missing-cert":
@@ -645,8 +689,8 @@ func startLerd(emit func(StartEvent), skip []string) error {
 
 	// Reload nginx if it is already running so regenerated base vhosts (the
 	// dashboard and profiler vhosts) take effect without a full restart.
-	if running, _ := podman.ContainerRunning("lerd-nginx"); running {
-		_ = nginx.Reload()
+	if webserver.Running() {
+		_ = webserver.Reload()
 	}
 
 	// Phase 1: start all infrastructure (containers, FPM, custom containers,
@@ -654,8 +698,11 @@ func startLerd(emit func(StartEvent), skip []string) error {
 	// be up first.
 	serviceUnits := append(lifecycle.CoreUnits(), lifecycle.InstalledServiceUnits()...)
 	serviceUnits = append(serviceUnits, lifecycle.InstalledCustomContainerUnits()...)
+	// On macOS these run under lerd-supervisor, which a start of either brings
+	// up; starting the supervisor here would replace it, autostart's parent.
 	serviceUnits = append(serviceUnits, "lerd-ui", "lerd-watcher")
 	serviceUnits = dropSkipped(serviceUnits, skip)
+	serviceUnits = dropIdleSuspendedServiceUnits(serviceUnits)
 
 	// Phase 2: worker units that depend on running containers.
 	workerUnits := append(lifecycle.RegisteredQueueUnits(), lifecycle.RegisteredStripeUnits()...)
@@ -679,6 +726,10 @@ func startLerd(emit func(StartEvent), skip []string) error {
 	feedback.Line("starting lerd")
 	report(StartEvent{Phase: "step", Step: "units", Total: len(serviceUnits) + len(workerUnits)})
 
+	serviceSet := map[string]bool{}
+	for _, u := range lifecycle.InstalledServiceUnits() {
+		serviceSet[u] = true
+	}
 	makeJobs := func(us []string) []BuildJob {
 		jobs := make([]BuildJob, len(us))
 		for i, u := range us {
@@ -687,12 +738,7 @@ func startLerd(emit func(StartEvent), skip []string) error {
 			jobs[i] = BuildJob{
 				Label: label,
 				Run: func(w io.Writer) error {
-					var err error
-					if unit == "lerd-dns" {
-						err = podman.RestartUnit(unit)
-					} else {
-						err = podman.StartUnit(unit)
-					}
+					err := startUnitShared(unit, serviceSet)
 					ev := StartEvent{Phase: "unit", Unit: label}
 					if err != nil {
 						ev.Error = err.Error()
@@ -705,7 +751,7 @@ func startLerd(emit func(StartEvent), skip []string) error {
 		return jobs
 	}
 
-	startedServiceUnits := lifecycle.InstalledServiceUnits()
+	startedServiceUnits := dropIdleSuspendedServiceUnits(lifecycle.InstalledServiceUnits())
 	serviceErr := RunParallel(makeJobs(serviceUnits))
 	// When the Podman Machine's container storage is left corrupt after an
 	// unclean host shutdown, every container start fails. Remount storage and
@@ -762,6 +808,12 @@ func startLerd(emit func(StartEvent), skip []string) error {
 		fmt.Printf("  WARN: network DNS: %v\n", err)
 	}
 
+	// The bridge exists now that containers run on it; pin its MAC so a service
+	// starting or stopping later cannot cut containers off aardvark-dns.
+	if err := podman.PinBridgeMAC("lerd"); err != nil {
+		fmt.Printf("  WARN: pin the lerd bridge address: %v\n", err)
+	}
+
 	// Wait for lerd-dns to be ready before configuring the resolver.
 	// systemctl start returns when the unit is active, but dnsmasq inside the
 	// container may not be listening yet. If we set resolvectl to use port 5300
@@ -784,6 +836,7 @@ func startLerd(emit func(StartEvent), skip []string) error {
 			fmt.Printf("  WARN: refreshing DNS sudoers rule: %v\n", err)
 		}
 	}
+	applyLoopbackRedirect()
 
 	// Re-apply DNS routing so .test resolves via lerd-dns on every start.
 	// resolvectl settings are ephemeral and reset on reboot; the NM dispatcher
@@ -812,7 +865,9 @@ func startLerd(emit func(StartEvent), skip []string) error {
 	// unit never kept it away; the preference has to be checked here instead.
 	if trayEnabled() {
 		tray := feedback.Start("starting lerd-tray")
-		if err := launchTray(); err != nil {
+		if !traySessionAvailable() {
+			tray.OK("no desktop session, it starts at the next login")
+		} else if err := launchTray(); err != nil {
 			tray.Fail(err)
 		} else {
 			tray.OK("")
@@ -820,6 +875,10 @@ func startLerd(emit func(StartEvent), skip []string) error {
 	}
 
 	report(StartEvent{Phase: "done"})
+	if len(noImage) > 0 {
+		return fmt.Errorf("not started, their image could not be pulled or built: %s", strings.Join(noImage, ", "))
+	}
+	plugins.Emit(plugins.EventLerdStarted, nil)
 	return nil
 }
 
@@ -827,7 +886,7 @@ func startLerd(emit func(StartEvent), skip []string) error {
 // installed but are not yet running. Called from lerd install to bring back services
 // (mysql, redis, etc.) that were restored from .lerd.yaml.
 func startRestoredServices() {
-	units := lifecycle.InstalledServiceUnits()
+	units := dropIdleSuspendedServiceUnits(lifecycle.InstalledServiceUnits())
 	if len(units) == 0 {
 		return
 	}
@@ -859,14 +918,16 @@ func startRestoredServices() {
 		RunParallel(pullJobs) //nolint:errcheck
 	}
 
-	// Start the services.
+	// Start the services, each through the start other callers of it share.
 	var startJobs []BuildJob
 	for _, u := range units {
 		unit := u
 		label := strings.TrimSuffix(strings.TrimPrefix(unit, "lerd-"), ".timer")
 		startJobs = append(startJobs, BuildJob{
 			Label: label,
-			Run:   func(_ io.Writer) error { return podman.StartUnit(unit) },
+			Run: func(_ io.Writer) error {
+				return startSharedFn(strings.TrimPrefix(unit, "lerd-"), func() error { return podman.StartUnit(unit) })
+			},
 		})
 	}
 	feedback.Header("Starting services")
@@ -915,6 +976,9 @@ func startRestoredServices() {
 // launchctl hangs waiting for the tray process to die.
 func launchTray() error {
 	killTray()
+	if !traySessionAvailable() {
+		return nil
+	}
 	if services.Mgr.IsEnabled("lerd-tray") {
 		return services.Mgr.Start("lerd-tray")
 	}
@@ -922,20 +986,64 @@ func launchTray() error {
 	if err != nil {
 		return err
 	}
-	return exec.Command(exe, "tray").Start()
+	cmd := exec.Command(exe, "tray")
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	// Reaped in the background: unwaited, it stays a zombie under the
+	// long-running lerd-ui, and a start run from the tray menu inherits the
+	// daemon env, so this child is the applet itself and never exits.
+	go cmd.Wait() //nolint:errcheck
+	return nil
 }
 
-// trayProcessPatterns match a running tray applet, launched directly or as the
-// lerd-tray binary, and nothing else. Anchored at the end because `lerd tray
-// off` has to kill the applet from a command line that contains those very
-// words, and an unanchored match takes out the command and its shell with it.
-var trayProcessPatterns = []string{`lerd tray( --mono)?$`, `lerd-tray$`}
+// trayProcessPatterns match the applet, bare or with --mono / --mono=false.
+// End anchors keep `lerd tray off` and its shell from matching themselves.
+var trayProcessPatterns = []string{`lerd tray( --mono(=false)?)?$`, `lerd-tray( --mono(=false)?)?$`}
 
-// killTray kills any running lerd tray process.
+// killTray kills any running lerd tray process and waits for it to exit, so a
+// replacement launched next does not find the old applet still holding the
+// instance lock and quit, leaving no tray at all.
 func killTray() {
-	for _, pattern := range trayProcessPatterns {
-		exec.Command("pkill", "-f", pattern).Run() //nolint:errcheck
+	signal := func(sig string) {
+		for _, pattern := range trayProcessPatterns {
+			exec.Command("pkill", "-"+sig, "-f", pattern).Run() //nolint:errcheck
+		}
 	}
+	stopTray(signal, trayRunning, 3*time.Second)
+}
+
+// stopTray sends TERM and escalates to KILL when the applet outlives grace,
+// since a hung applet keeps the lock and its replacement would quit.
+func stopTray(signal func(sig string), running func() bool, grace time.Duration) {
+	signal("TERM")
+	if waitTrayGone(running, grace) {
+		return
+	}
+	signal("KILL")
+	waitTrayGone(running, time.Second)
+}
+
+func trayRunning() bool {
+	for _, pattern := range trayProcessPatterns {
+		if exec.Command("pgrep", "-f", pattern).Run() == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// waitTrayGone polls until running reports false or the timeout passes, and
+// says whether the applet is gone.
+func waitTrayGone(running func() bool, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for running() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return true
 }
 
 // reconcileCustomServices heals custom-service drift on start (issue #678).
@@ -953,12 +1061,11 @@ func reconcileCustomServices() {
 	for _, name := range res.ConfigsApplied {
 		feedback.Warn("applied an updated config to %s and restarted it", name)
 	}
-	// Default-stack services (mysql, postgres, redis…) don't flow through the custom
-	// reconcile above, so apply the same config-drift restart to them: a shipped
-	// preset config bump (e.g. a higher max_allowed_packet) must reach a running
-	// default service on update, not only on an explicit reinstall.
+	// Default-stack services (mysql, redis…) don't flow through the custom reconcile
+	// above, so give them the same pass: a preset change shipped in a new binary, to
+	// a config file or to the unit itself, reaches a running service on start.
 	for _, name := range config.DefaultPresetNames() {
-		if applied, err := serviceops.RestartIfConfigDrifted(name, name); err != nil {
+		if applied, err := serviceops.ReconcileDefaultService(name); err != nil {
 			feedback.Warn("applying config for %s: %v", name, err)
 		} else if applied {
 			feedback.Warn("applied an updated config to %s and restarted it", name)
@@ -979,11 +1086,55 @@ func reconcileCustomServices() {
 // units exist for all registered (non-paused) sites. This repairs state after
 // an uninstall/reinstall cycle where unit files were deleted but site configs
 // (sites.yaml, .lerd.yaml) were preserved.
-func restoreSiteInfrastructure() {
-	reg, err := config.LoadSites()
-	if err != nil {
+// Seams for restoreFrankenPHPQuadlet, so tests need no unit files.
+var (
+	frankenPHPUnitInstalled = func(name string) bool { return services.Mgr.ContainerUnitInstalled(name) }
+	writeFrankenPHPQuadlet  = podman.WriteFrankenPHPQuadlet
+)
+
+// restoreFrankenPHPQuadlet writes a FrankenPHP site's unit when it is missing,
+// as after a reinstall or a sites:restore. Only lerd install wrote it before,
+// so lerd start left the site proxying to a container that did not exist.
+func restoreFrankenPHPQuadlet(s config.Site) {
+	if !s.IsFrankenPHP() || !config.IsFrankenPHPVersion(s.PHPVersion) ||
+		frankenPHPUnitInstalled(podman.FrankenPHPContainerName(s.Name)) {
 		return
 	}
+	entrypoint, env := s.FrankenPHPQuadletSpec()
+	if err := writeFrankenPHPQuadlet(s.Name, s.Path, s.PHPVersion, entrypoint, env); err != nil {
+		feedback.Warn("restoring %s unit: %v", podman.FrankenPHPContainerName(s.Name), err)
+	}
+}
+
+// restoreSavedWorker brings a worker saved in .lerd.yaml back on its site, or
+// stops it when its rules no longer hold there, reporting that it was ruled out.
+// .lerd.yaml keeps it either way, so it returns once the rules hold again.
+func restoreSavedWorker(siteName, sitePath, phpVersion, workerName string, w config.FrameworkWorker, enabled bool) bool {
+	if err := workerRulesBlock(sitePath, workerName, w); err != nil {
+		if enabled {
+			_ = WorkerStopForSite(siteName, sitePath, workerName)
+		}
+		feedback.Warn("%s: %v", siteName, err)
+		return true
+	}
+	if !enabled {
+		restoreWorker(siteName, sitePath, phpVersion, workerName, w)
+	}
+	return false
+}
+
+// restoreSiteInfrastructure returns the saved worker units whose rules no
+// longer hold on their site, which it has stopped, so the start pass leaves
+// them down.
+func restoreSiteInfrastructure() (ruledOut []string) {
+	reg, err := config.LoadSites()
+	if err != nil {
+		return nil
+	}
+
+	// FPM mounts the provided-env dir, so it has to exist before FPM starts.
+	ensureProvidedEnvDir()
+	defer beginProvidedEnvPass()()
 
 	seenPHP := map[string]bool{}
 	seenSvc := map[string]bool{}
@@ -1001,7 +1152,7 @@ func restoreSiteInfrastructure() {
 		}
 	}
 
-	for _, s := range reg.Sites {
+	for i, s := range reg.Sites {
 		if s.Paused || s.Ignored {
 			continue
 		}
@@ -1022,6 +1173,11 @@ func restoreSiteInfrastructure() {
 			}
 		}
 
+		// The provided-env file lives on tmpfs and is gone after a reboot.
+		if err := refreshProvidedEnv(s, false); err != nil {
+			feedback.Warn("%s: %v", s.Name, err)
+		}
+
 		// Restore the per-site quadlet (and image, if missing) for custom-FPM
 		// PHP sites, so they come back up on `lerd start` after a reinstall.
 		if s.IsCustomFPM() {
@@ -1038,6 +1194,8 @@ func restoreSiteInfrastructure() {
 				}
 			}
 		}
+
+		restoreFrankenPHPQuadlet(s)
 
 		// Restore FPM quadlet for this site's PHP version (shared-FPM PHP sites
 		// only; custom-FPM sites use their per-site container handled above).
@@ -1067,7 +1225,13 @@ func restoreSiteInfrastructure() {
 		if s.IsHostProxy() && proj.Proxy != nil {
 			if s.HostCommand != "" && proj.Proxy.Command != s.HostCommand {
 				feedback.Warn("%s: dev command in .lerd.yaml changed since link; not auto-starting. Run `lerd link` to review and approve.", s.Name)
-			} else if w, ok := hostProxyWorker(proj.Proxy); ok && !services.Mgr.IsEnabled(hostProxyWorkerUnit(s.Name)) {
+			} else if moved := !containsString(s.IdleSuspendedWorkers, hostProxyWorkerName) && settleDevServerPort(&s, proj.Proxy); moved {
+				// reg is saved at the end of the pass, so it has to agree.
+				reg.Sites[i].HostPort, reg.Sites[i].HostPortMovedFrom = s.HostPort, s.HostPortMovedFrom
+				if w, ok := hostProxyWorker(liveProxy(s, proj.Proxy)); ok {
+					restoreWorker(s.Name, s.Path, "", hostProxyWorkerName, w)
+				}
+			} else if w, ok := hostProxyWorker(liveProxy(s, proj.Proxy)); ok && !services.Mgr.IsEnabled(hostProxyWorkerUnit(s.Name)) {
 				restoreWorker(s.Name, s.Path, "", hostProxyWorkerName, w)
 			}
 		}
@@ -1075,11 +1239,7 @@ func restoreSiteInfrastructure() {
 		// Resolve() returns the rendered CustomService for inline + preset
 		// references (e.g. mariadb-11) and (nil, nil) for built-ins. Without
 		// it, preset references slipped through to the built-in template path.
-		for _, svc := range proj.Services {
-			if seenSvc[svc.Name] {
-				continue
-			}
-			seenSvc[svc.Name] = true
+		for _, svc := range servicesToRestore(proj.Services, seenSvc) {
 			cs, err := svc.Resolve()
 			if err != nil {
 				feedback.Warn("resolving service %q for %s: %v", svc.Name, s.Name, err)
@@ -1112,13 +1272,7 @@ func restoreSiteInfrastructure() {
 				phpVersion = cfg.PHP.DefaultVersion
 			}
 			if w == "stripe" {
-				if parentEnabled {
-					continue
-				}
-				base := siteURL(s.Path)
-				if base != "" {
-					StripeRestoreUnit(s.Name, s.Path, base) //nolint:errcheck
-				}
+				restoreStripeWorker(s)
 				continue
 			}
 			fwName := s.Framework
@@ -1136,8 +1290,8 @@ func restoreSiteInfrastructure() {
 			if ok, _ := workerSupportedOnPlatform(wDef); !ok {
 				continue
 			}
-			if !parentEnabled {
-				restoreWorker(s.Name, s.Path, phpVersion, w, wDef)
+			if restoreSavedWorker(s.Name, s.Path, phpVersion, w, wDef, parentEnabled) {
+				ruledOut = append(ruledOut, unitName)
 			}
 			// Per-worktree host workers: rewrite each worktree's unit so
 			// stop/start cycles don't leave them stale. The parent unit
@@ -1159,6 +1313,11 @@ func restoreSiteInfrastructure() {
 					continue
 				}
 				if services.Mgr.IsEnabled(WorkerUnitName(s.Name, wt.Path, w)) {
+					continue
+				}
+				// Each checkout answers its own rules: a worktree can have the
+				// dependency its parent lacks.
+				if workerRulesBlock(wt.Path, w, wDef) != nil {
 					continue
 				}
 				wtPHP := config.WorktreePHPVersion(wt.Path, phpVersion)
@@ -1185,6 +1344,7 @@ func restoreSiteInfrastructure() {
 	cleanOrphanTimerUnits()
 
 	podman.DaemonReloadFn() //nolint:errcheck
+	return ruledOut
 }
 
 // cleanOrphanTimerUnits removes lerd-*.timer files whose sibling .service
@@ -1224,11 +1384,25 @@ func suspendedWorkerUnitSet() map[string]bool {
 	return out
 }
 
+// IdleSuspendedWorkerUnits names the worker units the idle engine has put to
+// sleep, for lerd-supervisor's boot to leave asleep as lerd start does.
+func IdleSuspendedWorkerUnits() map[string]bool { return suspendedWorkerUnitSet() }
+
 // dropIdleSuspendedUnits removes idle-suspended worker units from a start list,
 // matching on the unit name with any .timer suffix stripped so a suspended
 // scheduled worker's timer is dropped too.
 func dropIdleSuspendedUnits(units []string) []string {
 	return filterSuspendedUnits(units, suspendedWorkerUnitSet())
+}
+
+// dropIdleSuspendedServiceUnits leaves the services idle-suspend put to sleep
+// out of a start list; the next request to a site using one wakes it.
+func dropIdleSuspendedServiceUnits(units []string) []string {
+	asleep := map[string]bool{}
+	for _, name := range config.IdleSuspendedServices() {
+		asleep["lerd-"+name] = true
+	}
+	return filterSuspendedUnits(units, asleep)
 }
 
 // filterSuspendedUnits is the pure filter behind dropIdleSuspendedUnits: it
@@ -1319,6 +1493,13 @@ func spinnerRunner(jobs []lifecycle.Job) error {
 }
 
 func runStop(_ *cobra.Command, _ []string) error {
+	release, err := podman.LockLifecycle()
+	if err != nil {
+		return fmt.Errorf("lifecycle lock: %w", err)
+	}
+	defer release()
+	// A stop by hand cancels a start a user switch owed.
+	_ = config.ClearSeatReleased()
 	return lifecycle.Stop(spinnerRunner)
 }
 
@@ -1326,6 +1507,12 @@ func runQuit(_ *cobra.Command, _ []string) error {
 	// killTray runs before the VM stop: it clears any directly-launched tray
 	// instance launchd and systemd know nothing about, and leaving the icon on
 	// screen for the seconds `podman machine stop` takes reads as a hung quit.
+	release, err := podman.LockLifecycle()
+	if err != nil {
+		return fmt.Errorf("lifecycle lock: %w", err)
+	}
+	defer release()
+	_ = config.ClearSeatReleased()
 	return lifecycle.Quit(spinnerRunner, killTray)
 }
 
@@ -1354,4 +1541,53 @@ func canPromptForPassword() bool { return hasControllingTerminal() }
 func dnsEnabled() bool {
 	cfg, err := config.LoadGlobal()
 	return err == nil && cfg != nil && cfg.DNS.Enabled
+}
+
+// servicesToRestore is the part of a site's service list the restore pass may
+// write units for: each name once across sites, and never one the user removed,
+// which a site still listing it must not undo.
+func servicesToRestore(svcs []config.ProjectService, seen map[string]bool) []config.ProjectService {
+	var out []config.ProjectService
+	for _, svc := range svcs {
+		if seen[svc.Name] {
+			continue
+		}
+		seen[svc.Name] = true
+		if config.ServiceIsRemoved(svc.Name) {
+			continue
+		}
+		out = append(out, svc)
+	}
+	return out
+}
+
+var containerRunningFn = podman.ContainerRunning
+
+// How startUnitShared starts a unit; vars so tests stand in for systemd.
+var (
+	startSharedFn = serviceops.StartShared
+	startOneUnit  = startUnit
+)
+
+// startUnitShared starts one unit for lerd start or install. A service goes
+// through the start every other caller of it shares, so a db:shell or the
+// dashboard meeting lerd start does not start it a second time.
+func startUnitShared(unit string, services map[string]bool) error {
+	if !services[unit] {
+		return startOneUnit(unit)
+	}
+	return startSharedFn(strings.TrimPrefix(unit, "lerd-"), func() error { return startOneUnit(unit) })
+}
+
+// startUnit brings one unit up for lerd start. A running container is left
+// alone: on macOS a start re-creates it, so nginx would drop :80 and fail to
+// rebind if another process took the port meanwhile. lerd-dns always restarts.
+func startUnit(unit string) error {
+	if unit == "lerd-dns" {
+		return restartUnitFn(unit)
+	}
+	if running, _ := containerRunningFn(unit); running {
+		return nil
+	}
+	return startUnitFn(unit)
 }

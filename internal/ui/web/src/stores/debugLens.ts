@@ -1,4 +1,6 @@
 import { writable } from 'svelte/store';
+import type { TabItem } from '$components/DetailTabs.svelte';
+import { m } from '../paraglide/messages.js';
 
 // Remembers which Debug sub-lens (Dumps vs Queries) the user last viewed, so a
 // refresh keeps them where they were. Shared between the System Debug panel
@@ -11,11 +13,38 @@ export type DebugLens =
   | 'mail'
   | 'cache'
   | 'events'
-  | 'http';
+  | 'http'
+  | 'logs'
+  | 'exceptions'
+  | 'messages'
+  | 'browser';
+
+// revealEvent is the event a timeline row asked to see in its lens; the lens
+// that holds it opens the row and clears it.
+export const revealEvent = writable('');
 
 const KEY = 'lerd:debugLens';
 
-const VALID: DebugLens[] = ['dumps', 'queries', 'jobs', 'views', 'mail', 'cache', 'events', 'http'];
+const VALID: DebugLens[] = [
+  'dumps',
+  'queries',
+  'jobs',
+  'views',
+  'mail',
+  'cache',
+  'events',
+  'http',
+  'logs',
+  'exceptions',
+  'messages',
+  'browser'
+];
+
+// isDebugLens reports whether a route segment names a lens, so a deep link can
+// open the one the notification was about.
+export function isDebugLens(v: string | undefined): v is DebugLens {
+  return !!v && (VALID as string[]).includes(v);
+}
 
 function initial(): DebugLens {
   if (typeof localStorage === 'undefined') return 'dumps';
@@ -31,24 +60,9 @@ export const debugLens = writable<DebugLens>(initial());
 export const debugSearch = writable<string>('');
 
 // showTests governs whether events captured inside a PHPUnit/Pest run are
-// rendered. Off by default (a suite buries everything else), shared across
-// every lens, and remembered so it isn't re-ticked on each visit.
-const TESTS_KEY = 'lerd:debugShowTests';
-
-function initialShowTests(): boolean {
-  if (typeof localStorage === 'undefined') return false;
-  return localStorage.getItem(TESTS_KEY) === '1';
-}
-
-export const showTests = writable<boolean>(initialShowTests());
-
-showTests.subscribe((v) => {
-  try {
-    if (typeof localStorage !== 'undefined') localStorage.setItem(TESTS_KEY, v ? '1' : '0');
-  } catch {
-    // private mode / storage disabled — fall back to in-memory only.
-  }
-});
+// recorded and rendered. It mirrors the server's devtools.tests setting, which
+// decides whether the receiver keeps them at all: a suite fills the buffer.
+export const showTests = writable<boolean>(false);
 
 debugLens.subscribe((v) => {
   try {
@@ -57,3 +71,25 @@ debugLens.subscribe((v) => {
     // private mode / storage disabled — fall back to in-memory only.
   }
 });
+
+// debugLensTabs is the lens bar shared by the System Debug panel and the site
+// Debug tab, grouped so related lenses sit together. counts is keyed by event
+// kind; showCache is false when no Laravel site can feed the cache lens, and
+// onlyFilled hides every lens without events, for a single request's view.
+export function debugLensTabs(counts: Record<string, number>, showCache: boolean, onlyFilled = false): TabItem<DebugLens>[] {
+  const tabs: TabItem<DebugLens>[] = [
+    { id: 'dumps', label: m.debug_tab_dumps(), count: counts['dump'], group: 'dumps' },
+    { id: 'exceptions', label: m.debug_tab_exceptions(), count: counts['exception'], group: 'errors' },
+    { id: 'logs', label: m.debug_tab_logs(), count: counts['log'], group: 'errors' },
+    { id: 'browser', label: m.debug_tab_browser(), count: counts['browser'], group: 'errors' },
+    { id: 'queries', label: m.debug_tab_queries(), count: counts['query'], group: 'request' },
+    { id: 'views', label: m.debug_tab_views(), count: counts['view'], group: 'request' },
+    { id: 'cache', label: m.debug_tab_cache(), hidden: !showCache, count: counts['cache'], group: 'request' },
+    { id: 'http', label: m.debug_tab_http(), count: counts['http'], group: 'request' },
+    { id: 'jobs', label: m.debug_tab_jobs(), count: counts['job'], group: 'background' },
+    { id: 'messages', label: m.debug_tab_messages(), count: counts['message'], group: 'background' },
+    { id: 'events', label: m.debug_tab_events(), count: counts['event'], group: 'background' },
+    { id: 'mail', label: m.debug_tab_mail(), count: counts['mail'], group: 'background' }
+  ];
+  return onlyFilled ? tabs.map((t) => (t.count ? t : { ...t, hidden: true })) : tabs;
+}

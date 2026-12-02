@@ -48,6 +48,7 @@ type ContainerConfig struct {
 	BuildContext  string `yaml:"build_context,omitempty"` // build context directory, default "."
 	Target        string `yaml:"target,omitempty"`        // multi-stage build target passed as --target to podman build
 	SSL           bool   `yaml:"ssl,omitempty"`           // proxy to the container via HTTPS (app serves TLS on its port)
+	TrustCA       bool   `yaml:"trust_ca,omitempty"`      // add lerd's CA to the image so it can reach other sites over HTTPS
 }
 
 // ProxyConfig holds per-project host-proxy settings. When present in
@@ -146,10 +147,17 @@ type ProjectConfig struct {
 	// direnv or sops exports into the shell, where there is no wrapper command
 	// to carry LERD_PASSTHROUGH_ENV. Names only, never values.
 	EnvPassthrough []string `yaml:"env_passthrough,omitempty"`
+	// EnvProvider is a host command whose stdout is dotenv lines, e.g.
+	// `infisical export --format=dotenv`. lerd keeps its output in a tmpfs file
+	// the PHP prepend loads, so provided secrets never land on disk.
+	EnvProvider string `yaml:"env_provider,omitempty"`
 	// RequestTimeout overrides the nginx request timeout for this project, in
 	// seconds. Zero inherits the global nginx.request_timeout (default 60s).
 	// Raise it for apps with deliberately long-running requests.
 	RequestTimeout int `yaml:"request_timeout,omitempty"`
+	// FrontController routes every .php request through index.php instead of
+	// running the file it names. See Framework.FrontController.
+	FrontController bool `yaml:"front_controller,omitempty"`
 	// Stripe holds optional per-project Stripe webhook listener settings: the
 	// route events forward to and which .env key holds the secret. Absent for
 	// projects on the Laravel defaults, which are auto-detected.
@@ -160,6 +168,9 @@ type ProjectConfig struct {
 	// keeps the default (refresh in place). An explicit `lerd mcp:inject` still
 	// writes, since that is the user asking.
 	MCPInject *bool `yaml:"mcp_inject,omitempty"`
+	// AppName titles the site on the dashboard and in the TUI, for a project
+	// whose framework gives lerd no name to read. Wins over a framework's own.
+	AppName string `yaml:"app_name,omitempty"`
 }
 
 // MCPInjectDisabled reports whether the project opted out of automatic MCP
@@ -181,9 +192,9 @@ func (c *ProjectConfig) IsEmpty() bool {
 		c.Oracle == nil &&
 		c.Container == nil && c.Proxy == nil && c.Runtime == "" && !c.RuntimeWorker &&
 		!c.DBIsolated && len(c.EnvOverrides) == 0 && len(c.WorktreeInclude) == 0 &&
-		len(c.EnvPassthrough) == 0 &&
-		c.RequestTimeout == 0 && c.Stripe == nil &&
-		c.MCPInject == nil
+		len(c.EnvPassthrough) == 0 && c.EnvProvider == "" &&
+		c.RequestTimeout == 0 && !c.FrontController && c.Stripe == nil &&
+		c.MCPInject == nil && c.AppName == ""
 }
 
 // Validate reports configuration that can't be honoured. A site is either a
@@ -353,11 +364,16 @@ func (s ProjectService) MarshalYAML() (interface{}, error) {
 // built-ins separately.
 func (s ProjectService) Resolve() (*CustomService, error) {
 	if s.Preset != "" {
-		preset, err := LoadPreset(s.Preset)
+		named := s.FromName()
+		preset, err := LoadPreset(named.Preset)
 		if err != nil {
 			return nil, fmt.Errorf("preset %q referenced by project service %q: %w", s.Preset, s.Name, err)
 		}
-		return preset.Resolve(s.PresetVersion)
+		svc, err := preset.Resolve(named.PresetVersion)
+		if err == nil && named != s && svc.Name != s.Name {
+			return nil, fmt.Errorf("preset %q does not produce a service named %q", named.Preset, s.Name)
+		}
+		return svc, err
 	}
 	if s.Custom != nil {
 		copy := *s.Custom
@@ -458,6 +474,13 @@ func LoadProjectConfig(dir string) (*ProjectConfig, error) {
 		cfg.PublicDir = ""
 	}
 
+	if cfg.DB.Database != "" {
+		if err := ValidateDatabaseName(cfg.DB.Database); err != nil {
+			fmt.Printf("[WARN] %s: %v, ignoring db.database\n", path, err)
+			cfg.DB.Database = ""
+		}
+	}
+
 	if err := cfg.Validate(); err != nil {
 		fmt.Printf("[WARN] %s: %v, ignoring proxy:\n", path, err)
 		cfg.Proxy = nil
@@ -469,6 +492,12 @@ func LoadProjectConfig(dir string) (*ProjectConfig, error) {
 		if _, err := ValidateStripeWebhookPath(cfg.Stripe.Path); err != nil {
 			fmt.Printf("[WARN] %s: %v, ignoring stripe path\n", path, err)
 			cfg.Stripe.Path = ""
+		}
+	}
+	if cfg.Stripe != nil {
+		if err := ValidateStripeProjectName(cfg.Stripe.ProjectName); err != nil {
+			fmt.Printf("[WARN] %s: %v, ignoring stripe project_name\n", path, err)
+			cfg.Stripe.ProjectName = ""
 		}
 	}
 

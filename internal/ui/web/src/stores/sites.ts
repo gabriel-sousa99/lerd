@@ -1,7 +1,8 @@
 import { m } from '../paraglide/messages.js';
 import { writable, derived, get } from 'svelte/store';
-import { apiJson, apiFetch } from '$lib/api';
+import { apiJson, apiFetch, postAction } from '$lib/api';
 import { wsMessage } from '$lib/ws';
+import { fetchBackupList, fetchBackupText } from '$lib/backups';
 
 export interface FrameworkWorker {
   name: string;
@@ -19,6 +20,20 @@ export interface WorkerOption {
   name: string;
   value?: string;
   default?: string;
+}
+
+// A service a site's packages suggest, with why and which package asked.
+export interface ServiceSuggestion {
+  name: string;
+  reason?: string;
+  package?: string;
+}
+
+// suggestionWhy is the sentence explaining a suggestion, naming its package.
+export function suggestionWhy(s: ServiceSuggestion): string {
+  return s.package
+    ? m.sites_suggestedService_why({ package: s.package, reason: s.reason || '' })
+    : s.reason || '';
 }
 
 export interface Site {
@@ -44,17 +59,28 @@ export interface Site {
   fpm_running?: boolean;
   framework?: string;
   framework_label?: string;
+  framework_version?: string;
   has_favicon?: boolean;
   has_env?: boolean;
   paused?: boolean;
   pinned?: boolean;
+  hidden_while_streaming?: boolean;
   idle_suspended?: boolean;
   idle?: boolean;
   idle_suspended_workers?: string[];
   services?: string[];
+  external_db?: string;
+  // Plugins whose card the Overview shows; it arrives with every live update.
+  overview_cards?: string[];
+  hidden_tabs?: string[];
+  has_database?: boolean;
+  databases?: { service: string; database: string }[];
+  declared_services?: string[];
+  suggested_services?: ServiceSuggestion[];
   db_database?: string;
   custom_container?: boolean;
   container_image?: string;
+  container_build_failed?: boolean;
   container_port?: number;
   host_proxy?: boolean;
   host_port?: number;
@@ -72,6 +98,7 @@ export interface Site {
   multi_tenant?: boolean;
   worktrees?: Array<{
     branch?: string;
+    git_branch?: string;
     domain?: string;
     path?: string;
     php_version?: string;
@@ -83,6 +110,7 @@ export interface Site {
     framework_version?: string;
     framework_label?: string;
     db_isolated?: boolean;
+    has_database?: boolean;
     db_database?: string;
     lan_port?: number;
     lan_share_url?: string;
@@ -111,6 +139,8 @@ export interface Site {
   stripe_running?: boolean;
   stripe_secret_set?: boolean;
   stripe_webhook_path?: string;
+  stripe_secret_env_key?: string;
+  stripe_project_name?: string;
   schedule_running?: boolean;
   schedule_failing?: boolean;
   reverb_running?: boolean;
@@ -163,10 +193,11 @@ wsMessage.subscribe((msg) => {
   if (msg?.sites) applySites(msg.sites);
 });
 
+// A paused site is served by a landing page, so it holds no PHP or Node version.
 export const sitesByPhp = derived(sites, ($s) => {
   const counts = new Map<string, number>();
   for (const site of $s) {
-    if (site.php_version) counts.set(site.php_version, (counts.get(site.php_version) ?? 0) + 1);
+    if (site.php_version && !site.paused) counts.set(site.php_version, (counts.get(site.php_version) ?? 0) + 1);
   }
   return counts;
 });
@@ -174,7 +205,7 @@ export const sitesByPhp = derived(sites, ($s) => {
 export const sitesByNode = derived(sites, ($s) => {
   const counts = new Map<string, number>();
   for (const site of $s) {
-    if (site.node_version) counts.set(site.node_version, (counts.get(site.node_version) ?? 0) + 1);
+    if (site.node_version && !site.paused) counts.set(site.node_version, (counts.get(site.node_version) ?? 0) + 1);
   }
   return counts;
 });
@@ -246,20 +277,38 @@ export function siteDotColor(s: Site | undefined): SiteDotColor {
   return s.fpm_running ? 'green' : 'gray';
 }
 
+// The host-proxy dev server's worker name (config.HostProxyWorkerName), the only
+// request-serving process idle-suspend stops; sleeping workers leave PHP serving.
+const hostProxyWorker = 'app';
+
+// siteBroken flags sites lerd should serve but cannot, excluding paused sites
+// and sleeping host-proxy servers. nginx serves static sites itself; host-proxy
+// servers belong to the user unless lerd runs them.
+export function siteBroken(s: Site): boolean {
+  if (s.paused) return false;
+  if (s.host_proxy && s.idle_suspended_workers?.includes(hostProxyWorker)) return false;
+  if (s.container_build_failed) return true;
+  if (s.fpm_running) return false;
+  if (s.host_proxy) return Boolean(s.host_has_dev_server);
+  return Boolean(s.uses_php || s.custom_container);
+}
+
+export const brokenSites = derived(sites, ($s) => $s.filter(siteBroken));
+
 export type WorkerDotColor = 'amber' | 'violet' | 'emerald' | 'sky' | 'indigo';
 
-// Colors for each running worker, used as little status dots in list rows and
-// dashboard tiles. Kept here so the row and tile views never drift apart.
-export function runningWorkerColors(s: Site): WorkerDotColor[] {
-  const dots: WorkerDotColor[] = [];
-  if (s.queue_running) dots.push('amber');
-  if (s.horizon_running) dots.push('amber');
-  if (s.stripe_running) dots.push('violet');
-  if (s.schedule_running) dots.push('emerald');
-  if (s.reverb_running) dots.push('sky');
-  for (const w of s.framework_workers || []) if (w.running) dots.push('indigo');
-  return dots;
+export interface WorkerDot {
+  color: WorkerDotColor;
+  label: string;
 }
+
+const builtinWorkerLabels: Record<string, () => string> = {
+  queue: () => m.services_labels_queueWorker(),
+  horizon: () => m.services_labels_horizon(),
+  stripe: () => m.services_labels_stripeListener(),
+  schedule: () => m.services_labels_scheduler(),
+  reverb: () => m.services_labels_reverb()
+};
 
 function workerColorByName(name: string): WorkerDotColor {
   if (name === 'queue' || name === 'horizon') return 'amber';
@@ -269,13 +318,31 @@ function workerColorByName(name: string): WorkerDotColor {
   return 'indigo';
 }
 
-// idleWorkerColors returns the dot colors to show while a site sleeps: the
-// workers the engine suspended (so they keep their dots, dimmed, instead of
-// disappearing), falling back to whatever is still running during the brief
-// suspend transition.
-export function idleWorkerColors(s: Site): WorkerDotColor[] {
-  const dots = (s.idle_suspended_workers || []).map(workerColorByName);
-  return dots.length > 0 ? dots : runningWorkerColors(s);
+function workerDot(s: Site, name: string): WorkerDot {
+  const fw = (s.framework_workers || []).find((w) => w.name === name);
+  const label = builtinWorkerLabels[name]?.() ?? (fw?.label || name);
+  return { color: workerColorByName(name), label };
+}
+
+// Dots for each running worker, used as little status dots in list rows and
+// dashboard tiles. Kept here so the row and tile views never drift apart.
+export function runningWorkerDots(s: Site): WorkerDot[] {
+  const names: string[] = [];
+  if (s.queue_running) names.push('queue');
+  if (s.horizon_running) names.push('horizon');
+  if (s.stripe_running) names.push('stripe');
+  if (s.schedule_running) names.push('schedule');
+  if (s.reverb_running) names.push('reverb');
+  for (const w of s.framework_workers || []) if (w.running) names.push(w.name);
+  return names.map((n) => workerDot(s, n));
+}
+
+// idleWorkerDots returns the dots to show while a site sleeps: the workers the
+// engine suspended (so they keep their dots, dimmed, instead of disappearing),
+// falling back to whatever is still running during the brief suspend transition.
+export function idleWorkerDots(s: Site): WorkerDot[] {
+  const dots = (s.idle_suspended_workers || []).map((n) => workerDot(s, n));
+  return dots.length > 0 ? dots : runningWorkerDots(s);
 }
 
 // siteHasWorkers reports whether a site has any background worker at all (queue,
@@ -314,16 +381,6 @@ export function activeWorktreeDomain(s: Site, branch: string): string {
   if (!branch) return s.domain;
   const wt = (s.worktrees || []).find((w) => w.branch === branch);
   return wt?.domain || s.domain;
-}
-
-async function postAction(path: string): Promise<{ ok: boolean; error?: string }> {
-  try {
-    const res = await apiFetch(path, { method: 'POST' });
-    const data = (await res.json()) as { ok?: boolean; error?: string };
-    return { ok: Boolean(data.ok), error: data.error };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : m.common_requestFailed() };
-  }
 }
 
 function site(path: string, action: string): string {
@@ -428,9 +485,7 @@ export async function loadSiteEnvBackupContent(
   branch: string = '',
   file: string = ''
 ): Promise<string> {
-  const res = await apiFetch(site(domain, 'env') + '/backups/' + encodeURIComponent(name) + envQS(branch, file));
-  if (!res.ok) throw new Error(m.common_backupLoadFailed({ status: res.status }));
-  return await res.text();
+  return fetchBackupText(site(domain, 'env') + '/backups/' + encodeURIComponent(name) + envQS(branch, file));
 }
 
 export interface RestoreEnvResult {
@@ -573,16 +628,7 @@ export async function loadSiteNginxBackups(
   domain: string,
   scope: NginxScope
 ): Promise<LoadNginxBackupsResult> {
-  try {
-    const res = await apiFetch(nginxURL(domain, scope, '/backups'));
-    if (!res.ok) {
-      return { ok: false, list: [], error: m.common_backupsLoadFailed({ status: res.status }) };
-    }
-    const list = (await res.json()) as SiteNginxBackup[];
-    return { ok: true, list: Array.isArray(list) ? list : [] };
-  } catch (e) {
-    return { ok: false, list: [], error: e instanceof Error ? e.message : m.common_requestFailed() };
-  }
+  return fetchBackupList<SiteNginxBackup>(nginxURL(domain, scope, '/backups'));
 }
 
 export async function loadSiteNginxBackupContent(
@@ -590,9 +636,7 @@ export async function loadSiteNginxBackupContent(
   scope: NginxScope,
   name: string
 ): Promise<string> {
-  const res = await apiFetch(nginxURL(domain, scope, '/backups/' + encodeURIComponent(name)));
-  if (!res.ok) throw new Error(m.common_backupLoadFailed({ status: res.status }));
-  return await res.text();
+  return fetchBackupText(nginxURL(domain, scope, '/backups/' + encodeURIComponent(name)));
 }
 
 export interface ResetNginxResult {
@@ -632,11 +676,55 @@ export async function restoreSiteNginx(
 }
 
 export const restartSite = (d: string) => postAction(site(d, 'restart'));
+export const initGit = (d: string) => postAction(site(d, 'git:init'));
+export type GitRemoteOp = 'fetch' | 'pull' | 'push';
+export const gitRemote = (d: string, op: GitRemoteOp, branch: string) =>
+  postAction(site(d, 'git:' + op) + (branch ? '?branch=' + encodeURIComponent(branch) : ''));
 export const pauseSite = (d: string) => postAction(site(d, 'pause'));
 export const resumeSite = (d: string) => postAction(site(d, 'unpause'));
 export const pinSite = (d: string) => postAction(site(d, 'pin'));
 export const unpinSite = (d: string) => postAction(site(d, 'unpin'));
-export const unlinkSite = (d: string) => postAction(site(d, 'unlink'));
+// unlinkSite unlinks a site and, given the site's name typed back, deletes its directory.
+export const unlinkSite = (d: string, deleteDirConfirm?: string) =>
+  postAction(
+    site(d, 'unlink') +
+      (deleteDirConfirm === undefined ? '' : `?delete_dir=1&confirm=${encodeURIComponent(deleteDirConfirm)}`)
+  );
+
+// What deleting a site's directory takes with it; refused says why it cannot be.
+export interface SiteDirReport {
+  path: string;
+  inside_worktrees?: string[];
+  outside_worktrees?: string[];
+  uncommitted?: string[];
+  unpushed?: number;
+  unchecked?: string[];
+  refused?: string;
+}
+export const previewSiteDirDelete = (d: string) => apiJson<SiteDirReport>(site(d, 'unlink:preview'));
+// addSuggestedService takes up a suggestion, as preset at version when the
+// picker chose another preset or version for it.
+export const addSuggestedService = (d: string, name: string, preset = '', version = '') => {
+  const q = new URLSearchParams({ name });
+  if (preset) q.set('preset', preset);
+  if (version) q.set('version', version);
+  return postAction(site(d, 'service:add') + '?' + q.toString());
+};
+export const linkSiteService = (d: string, name: string) =>
+  postAction(site(d, 'service:link') + `?name=${encodeURIComponent(name)}`);
+// linkableServices are the installed services the site can still be wired to, and
+// whether lerd writes the env file that wires them.
+export async function linkableServices(d: string): Promise<{ names: string[]; writesEnv: boolean }> {
+  const out = await apiJson<{ services?: string[]; writes_env?: boolean; error?: string }>(site(d, 'service:linkable'));
+  if (!out.services) throw new Error(out.error || m.common_requestFailed());
+  return { names: out.services, writesEnv: Boolean(out.writes_env) };
+}
+export const useSiteDatabase = (d: string, name: string) =>
+  postAction(site(d, 'db:use') + `?name=${encodeURIComponent(name)}`);
+export const removeSiteService = (d: string, name: string) =>
+  postAction(site(d, 'service:remove') + `?name=${encodeURIComponent(name)}`);
+export const openInEditor = (d: string, branch: string = '') =>
+  postAction(site(d, 'editor:open') + (branch ? `?branch=${encodeURIComponent(branch)}` : ''));
 export const openTerminal = (d: string, branch: string = '') =>
   postAction(site(d, 'terminal') + (branch ? `?branch=${encodeURIComponent(branch)}` : ''));
 // Companion to openTerminal — POSTs /api/sites/{d}/editor which fans out to
@@ -681,6 +769,16 @@ export interface ShareToolStatus {
   // The image is the only route left, and it needs a token before it can run.
   needs_token?: boolean;
   install_url?: string;
+  // Settings a plugin's tool declares. A secret's value is never sent, only set.
+  options?: ShareOptionState[];
+}
+export interface ShareOptionState {
+  key: string;
+  label: string;
+  type: 'text' | 'secret';
+  description?: string;
+  value?: string;
+  set: boolean;
 }
 export interface ShareToolsInfo {
   tools: ShareToolStatus[];
@@ -711,17 +809,7 @@ export async function saveShareDomain(
   domain: string,
   remember: boolean
 ): Promise<{ ok: boolean; error?: string }> {
-  try {
-    const res = await apiFetch('/api/share-tools', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ base_domain: domain, remember })
-    });
-    const data = (await res.json()) as { ok?: boolean; error?: string };
-    return { ok: Boolean(data.ok), error: data.error };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : m.common_requestFailed() };
-  }
+  return postAction('/api/share-tools', { base_domain: domain, remember });
 }
 // Stores the ngrok settings: the auth token (cleared when empty) and the extra
 // flags every share passes to ngrok. An omitted field leaves the stored value
@@ -730,21 +818,15 @@ export async function saveShareNgrok(p: {
   token?: string;
   args?: string;
 }): Promise<{ ok: boolean; error?: string }> {
-  try {
-    const res = await apiFetch('/api/share-tools', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        ...(p.token !== undefined ? { ngrok_token: p.token } : {}),
-        ...(p.args !== undefined ? { ngrok_args: p.args } : {})
-      })
-    });
-    const data = (await res.json()) as { ok?: boolean; error?: string };
-    return { ok: Boolean(data.ok), error: data.error };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : m.common_requestFailed() };
-  }
+  return postAction('/api/share-tools', {
+    ...(p.token !== undefined ? { ngrok_token: p.token } : {}),
+    ...(p.args !== undefined ? { ngrok_args: p.args } : {})
+  });
 }
+// Stores settings of a plugin's share tool. A key left out keeps its value and
+// an empty one clears it.
+export const saveShareToolOptions = (tool: string, options: Record<string, string>) =>
+  postAction('/api/share-tools', { tool, options });
 export const stopTunnel = (s: Site, branch: string = '') =>
   postAction(site(s.domain, 'tunnel:stop') + (branch ? `?branch=${encodeURIComponent(branch)}` : ''));
 // Starts or stops the public (reverse-proxy) share for the site or a worktree.
@@ -757,17 +839,7 @@ export const togglePublicShare = (s: Site, branch: string = '') => {
 };
 // Sets (or clears, when empty) the public-share base domain.
 export async function savePublicBase(base: string): Promise<{ ok: boolean; error?: string }> {
-  try {
-    const res = await apiFetch('/api/share-tools', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ public_base_domain: base })
-    });
-    const data = (await res.json()) as { ok?: boolean; error?: string };
-    return { ok: Boolean(data.ok), error: data.error };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : m.common_requestFailed() };
-  }
+  return postAction('/api/share-tools', { public_base_domain: base });
 }
 export const toggleQueue = (s: Site) =>
   postAction(site(s.domain, s.queue_running ? 'queue:stop' : 'queue:start'));
@@ -787,8 +859,21 @@ export const toggleReverb = (s: Site) =>
   postAction(site(s.domain, s.reverb_running ? 'reverb:stop' : 'reverb:start'));
 export const toggleStripe = (s: Site) =>
   postAction(site(s.domain, s.stripe_running ? 'stripe:stop' : 'stripe:start'));
-export const setStripeConfig = (s: Site, path: string) =>
-  postAction(site(s.domain, 'stripe:config') + '?path=' + encodeURIComponent(path));
+export const setStripeConfig = (
+  s: Site,
+  path: string,
+  secretEnvKey: string,
+  projectName: string
+) =>
+  postAction(
+    site(s.domain, 'stripe:config') +
+      '?path=' +
+      encodeURIComponent(path) +
+      '&secret_env_key=' +
+      encodeURIComponent(secretEnvKey) +
+      '&project_name=' +
+      encodeURIComponent(projectName)
+  );
 // Saves the values for a worker's tunable options to the project's .lerd.yaml.
 // The backend drops what matches the framework default and restarts the worker
 // when it is running, so the new command takes effect without a manual toggle.
@@ -797,17 +882,7 @@ export async function saveWorkerOptions(
   worker: string,
   values: Record<string, string>
 ): Promise<{ ok: boolean; error?: string }> {
-  try {
-    const res = await apiFetch(site(s.domain, `worker:${worker}:options`), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ values })
-    });
-    const data = (await res.json()) as { ok?: boolean; error?: string };
-    return { ok: Boolean(data.ok), error: data.error };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : m.common_requestFailed() };
-  }
+  return postAction(site(s.domain, `worker:${worker}:options`), { values });
 }
 
 export const toggleWorker = (s: Site, w: FrameworkWorker, branch: string = '') =>

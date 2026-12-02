@@ -1,7 +1,10 @@
 package cli
 
 import (
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
@@ -114,5 +117,53 @@ func TestWithPinnedWorkerPort_FillsThePortIntoTheCommand(t *testing.T) {
 	want := "env PROBE_PORT=" + port + " LERD_PASSTHROUGH_ENV=PROBE_PORT python3 -m http.server " + port + " --bind " + port
 	if got != want {
 		t.Errorf("command = %q, want %q", got, want)
+	}
+}
+
+// A worker start rewrites a FrankenPHP site's vhost with its own container
+// render, so a dev server pinned by that start gets its location, and never
+// with the FPM render, which points at a shared FPM service the site no longer uses.
+func TestRegenNginxVhost_RewritesFrankenPHPContainerVhost(t *testing.T) {
+	stageSites(t, config.Site{Name: "fp", Path: t.TempDir(), Runtime: "frankenphp", PHPVersion: "8.5", Domains: []string{"fp.test"}})
+
+	regenNginxVhost("fp", t.TempDir())
+
+	got, err := os.ReadFile(filepath.Join(config.NginxConfD(), "fp.test.conf"))
+	if err != nil {
+		t.Fatalf("no vhost written for the FrankenPHP site: %v", err)
+	}
+	if strings.Contains(string(got), "fastcgi_pass") || !strings.Contains(string(got), `set $backend "lerd-fp-fp";`) {
+		t.Errorf("vhost is not the FrankenPHP container render:\n%s", got)
+	}
+}
+
+// A FrankenPHP site's loopback port and a host proxy's port are held too, so a
+// worker never lands on one.
+func TestPinnedWorkerPort_AvoidsEveryPortASiteHolds(t *testing.T) {
+	stageSites(t,
+		config.Site{Name: "franken", Path: t.TempDir(), Runtime: "frankenphp", FrankenPHPHostPort: 5173},
+		config.Site{Name: "proxy", Path: t.TempDir(), HostPort: 5174},
+		config.Site{Name: "app", Path: t.TempDir()},
+	)
+
+	if got := pinnedWorkerPort("app", "vite", 5173); got == 5173 || got == 5174 {
+		t.Errorf("port = %d, want one no other site holds", got)
+	}
+}
+
+// A host proxy's port is picked clear of the ports a site holds for a stopped
+// dev server or worker as well, apart from its own.
+func TestSiteHostPorts_CountsEveryPortASiteHolds(t *testing.T) {
+	stageSites(t,
+		config.Site{Name: "vite", Path: t.TempDir(), DevServerPort: 5174, WorkerPorts: map[string]int{"reverb": 8080}},
+		config.Site{Name: "app", Path: t.TempDir(), HostPort: 3000},
+	)
+
+	ports, own := siteHostPorts("app")
+	if !ports[5174] || !ports[8080] {
+		t.Errorf("ports = %v, want the dev server's 5174 and the worker's 8080", ports)
+	}
+	if ports[3000] || own != 3000 {
+		t.Errorf("ports = %v, own = %d; want app's 3000 as its own, not taken", ports, own)
 	}
 }

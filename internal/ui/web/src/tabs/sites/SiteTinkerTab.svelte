@@ -2,9 +2,11 @@
   import { runTinker, fetchTinkerSnippets, saveTinkerSnippet, deleteTinkerSnippet, activeWorktreeDomain, type TinkerResponse, type TinkerSnippet, type Site } from '$stores/sites';
   import { modal, openErrorModal } from '$stores/modals';
   import { parseDump, looksLikeDump } from '$lib/dump-parser';
-  import { parseBlock } from '$lib/tinker';
+  import { parseBlock, splitRatio, SPLIT_MIN, SPLIT_MAX } from '$lib/tinker';
   import DumpView from '$components/DumpView.svelte';
   import Popover from '$components/Popover.svelte';
+  import EditorTextSize from '$components/EditorTextSize.svelte';
+  import { editorFontSize } from '$stores/editorFont';
   import ConfirmModal from '$components/ConfirmModal.svelte';
   import TinkerSnippetSaveModal from './TinkerSnippetSaveModal.svelte';
   import MonacoEditor from '$components/MonacoEditor.svelte';
@@ -14,6 +16,7 @@
   import type { MonacoModule } from '$lib/monaco';
   import type * as Monaco from 'monaco-editor';
   import { onDestroy, onMount } from 'svelte';
+  import { growFullscreen } from '$lib/growFullscreen';
   import { m } from '../../paraglide/messages.js';
 
   interface Props {
@@ -48,8 +51,14 @@
     return localStorage.getItem(SPLIT_KEY) === SplitDir.Vertical ? SplitDir.Vertical : SplitDir.Horizontal;
   }
   let splitDir = $state<SplitDir>(loadSplitDir());
+  // The editor's share of the split, global like the direction.
+  const RATIO_KEY = 'tinker:splitRatio';
+  let ratio = $state(splitRatio(typeof localStorage === 'undefined' ? null : localStorage.getItem(RATIO_KEY)));
+  let splitEl: HTMLDivElement | undefined = $state();
+  let dragging = $state(false);
   let fullscreen = $state(false);
   let fullscreenBtn: HTMLButtonElement | undefined;
+  let panel: HTMLDivElement | undefined = $state();
   let editor: Monaco.editor.IStandaloneCodeEditor | null = null;
 
   // Backend frames each top-level statement's output as `\x1e<line>\x1f<out>`:
@@ -126,18 +135,44 @@
     }
   });
 
+  $effect(() => {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(RATIO_KEY, String(ratio));
+    }
+  });
+
+  function startDrag(e: PointerEvent) {
+    dragging = true;
+    (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+  }
+
+  function drag(e: PointerEvent) {
+    if (!dragging || !splitEl) return;
+    const r = splitEl.getBoundingClientRect();
+    const share = splitDir === SplitDir.Horizontal ? (e.clientX - r.left) / r.width : (e.clientY - r.top) / r.height;
+    ratio = splitRatio(String(Math.round(share * 100) / 100));
+  }
+
+  function nudge(e: KeyboardEvent) {
+    const [less, more] = splitDir === SplitDir.Horizontal ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown'];
+    if (e.key === 'Enter') ratio = 0.5;
+    else if (e.key === less || e.key === more) ratio = splitRatio(String(Math.round((ratio + (e.key === less ? -0.05 : 0.05)) * 100) / 100));
+    else return;
+    e.preventDefault();
+  }
+
   // Escape belongs to the topmost layer: a modal stacked on the tab owns it
   // and closes first, full screen only exits once nothing is stacked on top.
   function onKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape' && fullscreen && !modalOnTop && !e.defaultPrevented) {
       e.preventDefault();
-      fullscreen = false;
+      void growFullscreen(panel, () => (fullscreen = false));
       requestAnimationFrame(() => fullscreenBtn?.focus());
     }
   }
 
   function toggleFullscreen() {
-    fullscreen = !fullscreen;
+    void growFullscreen(panel, () => (fullscreen = !fullscreen));
     if (fullscreen) {
       requestAnimationFrame(() => editor?.focus());
     } else {
@@ -284,7 +319,7 @@
 
 <!-- The flex column stays in both modes: full screen only swaps the box it
      lives in, so the panes keep filling the height they are given. -->
-<div class="flex flex-col min-h-0 overflow-hidden gap-3 {fullscreen ? 'fixed inset-0 z-50 bg-white dark:bg-lerd-bg p-3' : 'flex-1 pt-4 px-3 sm:px-5 pb-3 sm:pb-5'}">
+<div bind:this={panel} class="flex flex-col min-h-0 overflow-hidden gap-3 {fullscreen ? 'fixed inset-0 z-50 bg-white dark:bg-lerd-bg p-3' : 'flex-1 pt-4 px-3 sm:px-5 pb-3 sm:pb-5'}">
   <div class="flex items-center justify-between">
     <div class="flex items-center gap-2">
       <span
@@ -313,6 +348,7 @@
       {/if}
     </div>
     <div class="flex items-center gap-3">
+      <EditorTextSize />
       <Popover
         label={m.tinker_snippets()}
         align="right"
@@ -344,7 +380,7 @@
                  never disappears under a long snippet list. -->
             <div class="max-h-60 overflow-y-auto">
             {#if snippets.length === 0}
-              <p class="px-3 py-2 text-xs text-gray-400 dark:text-gray-500">{m.tinker_snippetsEmpty()}</p>
+              <p class="px-3 py-2 text-xs text-gray-500 dark:text-gray-400">{m.tinker_snippetsEmpty()}</p>
             {/if}
             {#each snippets as s (s.source + ':' + s.name)}
               <div class="group flex items-center pr-1">
@@ -422,11 +458,14 @@
   </div>
 
   <div
-    class="flex-1 flex min-h-0 gap-3 {splitDir === SplitDir.Horizontal ? 'flex-col md:flex-row' : 'flex-col'}"
+    bind:this={splitEl}
+    class="flex-1 flex min-h-0 {splitDir === SplitDir.Horizontal ? 'flex-col md:flex-row gap-3 md:gap-0' : 'flex-col'} {dragging ? 'select-none' : ''}"
     data-splitdir={splitDir}
   >
     <div
-      class="group flex-1 min-h-40 md:min-h-0 flex flex-col rounded-lg border border-gray-200 dark:border-lerd-border overflow-hidden bg-gray-50 dark:bg-black/40 relative"
+      data-pane
+      style="flex: {ratio} 1 0"
+      class="group min-h-40 md:min-h-0 flex flex-col rounded-lg border border-gray-200 dark:border-lerd-border overflow-hidden bg-gray-50 dark:bg-lerd-card relative"
     >
       <div class="flex-1 min-h-0 overflow-hidden">
         <MonacoEditor bind:value={code} language="php" onReady={onEditorReady} />
@@ -440,13 +479,37 @@
       {/if}
     </div>
 
+    <!-- Below md the horizontal split stacks, so dragging sideways means nothing there.
+         A focusable separator with a value is ARIA's window splitter, interactive by spec. -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
     <div
-      class="flex-1 min-h-30 md:min-h-0 flex flex-col overflow-y-auto rounded-lg border border-gray-200 dark:border-lerd-border bg-gray-50 dark:bg-black/40 tinker-output py-2"
+      role="separator"
+      aria-orientation={splitDir === SplitDir.Horizontal ? 'vertical' : 'horizontal'}
+      aria-valuenow={Math.round(ratio * 100)}
+      aria-valuemin={SPLIT_MIN * 100}
+      aria-valuemax={SPLIT_MAX * 100}
+      aria-label={m.tinker_resizeSplit()}
+      tabindex="0"
+      class="group/split shrink-0 flex items-center justify-center touch-none outline-none focus-visible:ring-2 focus-visible:ring-lerd-red/50 rounded-sm {splitDir === SplitDir.Horizontal ? 'hidden md:flex w-3 cursor-col-resize' : 'h-3 cursor-row-resize'}"
+      onpointerdown={startDrag}
+      onpointermove={drag}
+      onpointerup={() => (dragging = false)}
+      onpointercancel={() => (dragging = false)}
+      ondblclick={() => (ratio = 0.5)}
+      onkeydown={nudge}
+    >
+      <div class="rounded-full transition-colors {dragging ? 'bg-lerd-red' : 'bg-gray-300 dark:bg-lerd-border group-hover/split:bg-gray-400 dark:group-hover/split:bg-gray-500'} {splitDir === SplitDir.Horizontal ? 'w-0.5 h-8' : 'h-0.5 w-8'}"></div>
+    </div>
+
+    <div
+      data-pane
+      style="flex: {1 - ratio} 1 0; font-size: {$editorFontSize}px"
+      class="min-h-30 md:min-h-0 flex flex-col overflow-y-auto rounded-lg border border-gray-200 dark:border-lerd-border bg-gray-50 dark:bg-lerd-card tinker-output py-2"
     >
       {#if !result && running}
         <p class="text-xs text-gray-400">{m.tinker_running()}</p>
       {:else if !result}
-        <p class="text-[11px] text-gray-400 dark:text-gray-500 font-mono whitespace-pre-line">{placeholder}</p>
+        <p class="text-[0.92em] text-gray-500 dark:text-gray-400 font-mono whitespace-pre-line">{placeholder}</p>
       {:else}
         {#if result.error}
           <div class="output-row" data-line="!">
@@ -473,7 +536,7 @@
               {:else if block.kind === 'query'}
                 <div class="flex items-start gap-2 rounded-md border-l-2 border-sky-400 dark:border-sky-500 border-y border-r border-y-sky-200/60 border-r-sky-200/60 dark:border-y-sky-800/40 dark:border-r-sky-800/40 bg-sky-50/80 dark:bg-sky-950/30 px-2 py-1">
                   <Icon name="database" class="w-4 h-4 mt-0.5 text-sky-500 dark:text-sky-400 shrink-0" />
-                  <pre class="whitespace-pre-wrap text-[11px] leading-relaxed text-sky-800 dark:text-sky-300">{block.sql}</pre>
+                  <pre class="whitespace-pre-wrap text-[0.92em] leading-relaxed text-sky-800 dark:text-sky-300">{block.sql}</pre>
                 </div>
               {:else}
                 <pre class="whitespace-pre-wrap">{block.text}</pre>
@@ -481,7 +544,7 @@
             </div>
             {#if block.line !== undefined && block.kind !== 'query'}
               <span
-                class="output-line shrink-0 select-none text-[10px] text-gray-400 dark:text-gray-500"
+                class="output-line shrink-0 select-none text-[10px] text-gray-500 dark:text-gray-400"
                 title={m.tinker_lineTitle({ n: block.line })}
               >{m.tinker_lineLabel({ n: block.line })}</span>
             {/if}

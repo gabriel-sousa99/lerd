@@ -1,8 +1,11 @@
+---
+title: "Custom services"
+description: "Add any OCI container image, such as MongoDB, RabbitMQ or Soketi, as a Lerd service with one YAML file, wired into lerd service, lerd env and the dashboard."
+---
+
 # Custom services
 
-Custom services let you define any OCI-based service (MongoDB, RabbitMQ, Soketi, Stripe Mock, etc.) that integrates with `lerd service`, `lerd env`, and the dashboard. Related: [Service presets](service-presets.md) for ready-made installers, [Services](services.md) for the built-in list.
-
-Lerd lets you define arbitrary OCI-based services that integrate seamlessly with `lerd service`, `lerd start`/`stop`, and `lerd env`, without recompiling.
+Custom services let you define any OCI-based service (MongoDB, RabbitMQ, Soketi, Stripe Mock, etc.) that integrates with `lerd service`, `lerd start`/`stop`, `lerd env` and the dashboard, without recompiling. Related: [Service presets](service-presets.md) for ready-made installers, [Services](services.md) for the built-in list.
 
 Custom service configs live at `~/.config/lerd/services/<name>.yaml`.
 
@@ -36,6 +39,10 @@ lerd service add \
 lerd service remove mongodb            # stops + removes; data preserved
 lerd service remove mongodb --purge    # also wipes data dir
 ```
+
+A removed service stays removed. A site whose `.lerd.yaml` still lists it does not bring it back: `lerd install`, `lerd update`, `lerd link` and the commands that start a project's services all skip it, and the site's service card offers an install (+) action instead. Installing it again on purpose (`lerd service preset`, `lerd service add`, `lerd service start`, that + action, or picking it in the dashboard's site wizard) lifts this.
+
+If a service container is running that no installed service owns, for example one an older lerd restored from a site's `.lerd.yaml` without its definition, the dashboard's **Resources** card marks it *orphaned* and offers a trash button, which stops it and deletes its unit while keeping its data.
 
 `lerd service remove` works for any service, including default presets (postgres, redis, mariadb, mysql, meilisearch, mailpit, rustfs). The flow stops the unit if it's running, removes the container, deletes the quadlet, and removes the on-disk config (a no-op for default presets, which are embedded in the binary).
 
@@ -77,7 +84,7 @@ lerd service config mariadb --no-restart
 
 `lerd service config` opens a user-editable tuning override for the service in `$EDITOR`. Lerd seeds the file once with a commented template and **never overwrites it afterward**, so your edits survive `lerd service reinstall` and `lerd update`. The override is bind-mounted *after* the bundled preset config, so any value you set wins. Saving restarts the service so it re-reads the config.
 
-Works for both custom services and built-in default presets (e.g. `lerd service preset install mariadb` then `lerd service config mariadb`). The bundled mysql, mariadb, redis, and postgres families ship with a built-in tuning mount. Postgres needs a small wrapper: a bare `-c include_dir=...` is rejected at runtime, so lerd points postgres at a managed `config_file` that loads the cluster's own `postgresql.conf` first and then your override directory, additive, so your values win. For any other image, declare your own tuning mount in the service YAML with a `tuning:` block:
+Works for both custom services and built-in default presets (e.g. `lerd service preset install mariadb` then `lerd service config mariadb`). The bundled mysql, mariadb, redis, and postgres families ship with a built-in tuning mount. Postgres needs a small wrapper: a bare `-c include_dir=...` is rejected at runtime, so lerd points postgres at a managed `config_file` that loads the cluster's own `postgresql.conf` first, then lerd's own defaults (`max_locks_per_transaction = 256`, so parallel test suites that drop many tables at once don't run out of shared memory), and then your override directory, additive, so your values win. For any other image, declare your own tuning mount in the service YAML with a `tuning:` block:
 
 ```yaml
 name: my-cache
@@ -152,6 +159,8 @@ connection_url: mongodb://root:secret@127.0.0.1:27017/?authSource=admin
                                        # registered DB client (DBeaver, TablePlus, Compass, etc.).
 
 description: "MongoDB document store"  # shown in `lerd service list`
+label: "MongoDB"                       # the name the dashboard shows; omit it and the name is
+                                       # capitalized (mongo-express -> Mongo Express)
 
 # Service dependencies (see "Service dependencies" section below)
 depends_on:
@@ -230,10 +239,57 @@ site_init:
 ```
 
 ::: tip Bundled admin dashboards embed in place
-The bundled admin dashboards (phpMyAdmin, pgAdmin, Mongo Express, RabbitMQ, RedisInsight) ask to be proxied, and lerd does not send you to a new tab for them. lerd-ui serves their UI same-origin under `/_svc/<service>/`, so their session and consent cookies stay first-party and the dashboard embeds in the in-app overlay with a sidebar shortcut like every other service. Without it a browser treats the embedded UI as third-party and withholds the cookie, which leaves the dashboard rendering but failing every form it posts. The new-tab behavior above applies only to your own custom services.
+The bundled admin dashboards (phpMyAdmin, pgAdmin, Mongo Express, RabbitMQ, RedisInsight) ask to be proxied, and lerd does not send you to a new tab for them. lerd-ui serves their UI same-origin under `/_svc/<service>/`, so their session and consent cookies stay first-party and the dashboard embeds in the in-app overlay with a sidebar shortcut like every other service. Without it a browser treats the embedded UI as third-party and withholds the cookie, which leaves the dashboard rendering but failing every form it posts. The new-tab behavior above applies only to your own custom services. A redirect such a dashboard sends toward another host, in any spelling a browser follows (`//host`, `\\host`, `https:\\host` or `https:host`), lands back at the mount root instead.
 
 Two fields ask for this, and a preset picks one by where its mount path comes from. A preset that carries its own (RabbitMQ's `management.path_prefix`, phpMyAdmin's Apache alias) uses `dashboard_external`, which every lerd understands. A preset whose mount path lerd supplies at generation time (pgAdmin's `X-Script-Name` header, Mongo Express's base-URL env) uses `dashboard_proxy` instead, because a lerd released before that wiring existed would otherwise proxy the dashboard without ever telling the upstream it moved, and serve you the upstream's own 404. A lerd that predates `dashboard_proxy` ignores the field and leaves the dashboard exactly as it was.
+
+A third field covers the upstream that cannot be told a mount path at all. Solr serves its UI only under `/solr` and the Mercure hub's only under `/.well-known`, and neither has a setting for it, so `dashboard_proxy_strip` has the proxy remove its own prefix before forwarding instead. The dashboard URL's path carries what is left, which works wherever that UI's links are relative, and redirects naming the upstream's base path are rewritten back inside the mount. A lerd that predates the field ignores it, and the dashboard stays where it was.
+
+Stripping alone is not enough for a page whose own links start at the origin root, since on the shared lerd-ui origin that root is lerd's rather than the upstream's. While the prefix is stripped, `href` and `src` values beginning with a single slash are rewritten onto the mount on their way through, and `dashboard_proxy_rebase` names any further attribute that carries a path the same way, for a page that hands its own router a base path rather than a link. Mailpit's `data-webroot` is one, which is how the mail view is embedded without telling Mailpit to move, leaving `localhost:8025` answering as it always has.
+
+A URL a script computes at call time is past rebasing, since it does not exist in the page. `dashboard_proxy_reroute` covers that: an inline script wraps `fetch` and `XMLHttpRequest` before the app's own scripts run, so a root-absolute request the app builds from the origin it was served at goes through the mount instead of lerd's root. Meilisearch's mini-dashboard asks `window.location.origin` for its API host, which is what needs it. Requests already inside the mount, other origins and relative URLs are untouched.
 :::
+
+Some dashboards cannot be moved at all. RustFS's console is a Next build rooted at `/rustfs/console`, with that path compiled into its own routing, so `dashboard_proxy_at_path` serves it there instead of under the mount, and the `/_svc/<name>/` mount stays for what the page asks of the upstream's root. The lerd vhost names the path alongside its own, so nothing has to be registered by hand. Such a dashboard usually signs its requests, and a signature covers the `Host` header, so `dashboard_proxy_keep_host` forwards the Host the browser sent rather than the upstream's, or every call the page makes is rejected.
+
+A dashboard that remembers its own language in a cookie, the way phpMyAdmin keeps `pma_lang`, would hold on to it after a language is picked in lerd, since it reads that cookie ahead of the `Accept-Language` the proxy sends. `dashboard_locale_cookies` names those cookies, and the proxy leaves them out of each request while lerd has a language picked.
+
+An embedded dashboard wears the theme lerd is wearing rather than the one the browser is set to. Most of them ship their dark half behind a `prefers-color-scheme` query, and the overlay flips that query where it finds it, on the link or inside the sheet. An app that reads the preference from JavaScript instead is out of reach of that, so `dashboard_follows_color_scheme` has lerd answer the question directly, which is how pgAdmin gets its own dark design: it ships its theme preference set to `system` and asks the browser which scheme it is in.
+
+A dashboard with no dark design at all, phpMyAdmin being the case in point, is turned around instead: lerd reads the greys off its own stylesheet and maps them onto the palette, so what the design used for its page becomes the page and what it used for text becomes the tone text reads in. A colour carrying a hue keeps it and is only moved far enough to be read, and every pair is held to the WCAG AA floor.
+
+A preset can also describe its own login form, which lerd then fills with the credentials it provisioned the service with:
+
+```yaml
+dashboard_login:
+  path: /rustfs/console/auth/login/   # only act here
+  fields:
+    "#accessKey": RUSTFS_ACCESS_KEY   # selector: the env var holding the value
+    "#secretKey": RUSTFS_SECRET_KEY
+  submit: form button[type="submit"]
+  done: auth.credentials              # what the app stores once it is in
+  expires: Expiration                 # the field in it saying when that runs out
+```
+
+The values are written through the input's native setter and announced as a keystroke would be, so a form that tracks its fields in JavaScript sees them. `done` is read before anything is typed, so a dashboard already logged in is left alone. A dashboard whose session runs out leaves that key behind when it goes stale, which would read as still being logged in, so `expires` names the field inside the stored value holding the moment it stops counting.
+
+A dashboard whose content security policy keeps inline scripts out still runs the ones lerd injects: they carry the page's own script nonce, or, on a page with none, the policy is extended with their hashes.
+
+A dashboard that cannot be proxied has no form lerd can reach, since its page is on another origin. If it hands out a session token through its own API and has a page that takes one, `dashboard_token_login` describes that instead:
+
+```yaml
+dashboard_token_login:
+  request: /api/auth/login            # POSTed as JSON on the dashboard's origin
+  body:
+    username: UMAMI_USERNAME          # body field: the env var holding the value
+    password: UMAMI_PASSWORD
+  token: token                        # the response field carrying the token
+  open: /sso?token={token}&url={path}
+```
+
+The dashboard is then opened through `/_svc/<service>/`, where lerd-ui logs in and redirects to `open`, with `{token}` and `{path}` (the page asked for under the mount) query-escaped. Each credential is read from the container's environment first and the `env_vars` second, so a login the app ships with, rather than one lerd sets, still counts. If a credential is missing or the login fails, the dashboard opens on its own login page.
+
+Every database engine also gets the database its `connection_url` names when a service that depends on it starts. The image only creates it while initialising a fresh data directory, so a directory that predates it would otherwise leave the dependent crash-looping.
 
 ## Site handle placeholders
 
@@ -285,7 +341,7 @@ Raise this only for services that flush on shutdown. A longer window on an image
 
 ## Pinning services
 
-By default, lerd can auto-stop services that no active site references, either in its `.lerd.yaml` or in the env file its framework declares (`.env`, `wp-config.php`, `app/etc/env.php`, whichever the definition names). Use `pin` to keep a service running regardless of which sites are active:
+By default, lerd can auto-stop services that no active site references, whether in its `.lerd.yaml`, in the env file its framework declares (`.env`, `wp-config.php`, `app/etc/env.php`, whichever the definition names), or in what `lerd env` last wired into it. Use `pin` to keep a service running regardless of which sites are active:
 
 ```bash
 lerd service pin mysql    # always keep MySQL running
@@ -302,7 +358,7 @@ Pinned services are shown with a `[pinned]` note in `lerd service list` and the 
 
 ## Manually stopped services
 
-If you stop a service with `lerd service stop` (or via the web UI), lerd records it as **manually paused**. `lerd start` and autostart on login will skip it; the service stays stopped until you explicitly start it again.
+If you stop a service with `lerd service stop` (or via the web UI), lerd records it as **manually paused**. `lerd start` and autostart on login will skip it; the service stays stopped until you explicitly start it again. Anything else that starts it on purpose ends the pause too: `lerd env` or `lerd link` on a site that needs it, a `lerd db` command against it, or a service that depends on it. Once it is running again it is no longer paused, so the next `lerd start` brings it back like any other.
 
 `lerd stop` + `lerd start` restores the previous state: services that were running before `lerd stop` start again; services you had manually stopped remain stopped.
 
@@ -320,7 +376,7 @@ phpmyadmin           active  [custom]
   depends on: mysql
 ```
 
-- **no sites using this service**: the service was auto-stopped because no active site references it, in its `.lerd.yaml` or in the env file its framework declares
+- **no sites using this service**: the service was auto-stopped because no active site references it, in its `.lerd.yaml`, in the env file its framework declares, or in what `lerd env` last wired into it
 - **depends on: ...**: the service has declared dependencies (see "Service dependencies" below)
 
 ## Service dependencies
@@ -332,7 +388,7 @@ Custom services can declare that they need another service to be running first u
 ```yaml
 # ~/.config/lerd/services/phpmyadmin.yaml
 name: phpmyadmin
-image: docker.io/phpmyadmin:latest
+image: docker.io/library/phpmyadmin:latest
 ports:
   - 8080:80
 depends_on:
@@ -346,7 +402,7 @@ description: "phpMyAdmin web interface for MySQL"
 ```bash
 lerd service add \
   --name phpmyadmin \
-  --image docker.io/phpmyadmin:latest \
+  --image docker.io/library/phpmyadmin:latest \
   --port 8080:80 \
   --depends-on mysql \
   --dashboard http://localhost:8080

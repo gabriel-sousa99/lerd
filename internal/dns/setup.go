@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -124,8 +125,9 @@ WantedBy=multi-user.target
 // overrides global resolved.conf drop-ins. Per-interface DNS set via resolvectl is
 // respected. We set two routing domains: ~test routes .test queries to lerd's dnsmasq,
 // and ~. keeps the interface as the default route so all other DNS (internet) still works.
-// The DHCP-assigned DNS servers are preserved alongside lerd's so internet continues
-// to work even when lerd-dns is not yet running.
+// The DHCP-assigned DNS servers are preserved alongside lerd's, and the route is
+// only applied while something listens on :5300 so a stopped lerd-dns never sits
+// on the uplink.
 // When the network changes (LAN↔WiFi, switching networks), the script also rewrites
 // the lerd dnsmasq config and restarts lerd-dns so the new upstream DNS is picked up
 // immediately without requiring a manual lerd restart.
@@ -148,9 +150,20 @@ if [ "$IFACE" = "lerd0" ]; then
 fi
 
 if [ "$ACTION" = "up" ] || [ "$ACTION" = "dhcp4-change" ] || [ "$ACTION" = "dhcp6-change" ]; then
+    # Only an uplink gets lerd's route. A VPN, overlay or container link owns its
+    # DNS (tailscale0, wg0, docker0), and ~. there sends every query to its resolver.
+    case "$(nmcli -g GENERAL.TYPE device show "$IFACE" 2>/dev/null)" in
+        ethernet|wifi) ;;
+        *) [ -n "$(ip route show default dev "$IFACE" 2>/dev/null)" ] || exit 0 ;;
+    esac
     LERD_DNS=$(nmcli -g IP4.DNS device show "$IFACE" 2>/dev/null | tr '|' '\n' | grep -v '^$' | tr '\n' ' ')
-    resolvectl dns "$IFACE" 127.0.0.1:5300 $LERD_DNS 2>/dev/null || true
-    resolvectl domain "$IFACE" ~@TLD@ ~. 2>/dev/null || true
+    # A dead :5300 first on the uplink with ~. is where resolved fails over to
+    # after one dropped query, stalling all DNS. lerd start re-applies this.
+    # Only a listener 127.0.0.1 reaches counts, not one on ::1 or a LAN address.
+    if ss -Hlnu 'sport = :5300' 2>/dev/null | awk '{print $4}' | grep -Eq '^(127\.0\.0\.1|0\.0\.0\.0|\*|\[::\]):5300$'; then
+        resolvectl dns "$IFACE" 127.0.0.1:5300 $LERD_DNS 2>/dev/null || true
+        resolvectl domain "$IFACE" ~@TLD@ ~. 2>/dev/null || true
+    fi
 elif [ "$ACTION" = "down" ]; then
     # Interface went down: switch lerd-dns to the remaining default interface's DNS
     # so upstream resolution keeps working (e.g. closing wired while on WiFi).
@@ -266,6 +279,15 @@ func lerdDNSInterfaces() []string {
 	return parseLerdDNSInterfaces(string(out))
 }
 
+// resolvedInterfacesToRevert is lerdDNSInterfaces gated on resolved actually
+// running, since reverting an interface is a thing only resolved understands.
+func resolvedInterfacesToRevert() []string {
+	if !isSystemdResolvedActive() {
+		return nil
+	}
+	return lerdDNSInterfaces()
+}
+
 // parseLerdDNSInterfaces extracts interface names from resolvectl status output
 // that have 127.0.0.1:5300 configured as a DNS server.
 func parseLerdDNSInterfaces(output string) []string {
@@ -322,12 +344,9 @@ var nmcliDNSFunc = func() []string {
 	return parseNmcliLines(string(out))
 }
 
-// defaultUpstreamFallback returns the last-resort dnsmasq upstream when no
-// system-detected nameservers are usable. On Linux, pasta's 169.254.1.1
-// bridges into the host resolver and preserves .test routing.
-func defaultUpstreamFallback() []string {
-	return []string{pastaDefaultForwarder}
-}
+// defaultUpstreamFallback is nil: lerd-dns runs on the host, where pasta's
+// 169.254.1.1 does not exist, so with no usable nameserver it forwards nothing.
+func defaultUpstreamFallback() []string { return nil }
 
 // ReadContainerDNS returns DNS servers for aardvark-dns on the lerd network,
 // preferring pasta's info.json (typically 169.254.1.1) and falling back to
@@ -389,9 +408,43 @@ func readUpstreamDNS() []string {
 	return nmcliDNSFunc()
 }
 
-// nmcliDNS reads DHCP-assigned DNS servers from NetworkManager via nmcli.
-func nmcliDNS() []string {
+// hostUpstreamDNS is what lerd-dns forwards to. It runs on the host, so unlike
+// the container network it can reach a local resolver on loopback; only
+// systemd-resolved's stubs are dropped, since resolved routes queries back here.
+func hostUpstreamDNS() []string {
+	if servers := configuredUpstreamDNS(); len(servers) > 0 {
+		return servers
+	}
+	for _, path := range resolvPaths {
+		if servers := parseHostNameservers(path); len(servers) > 0 {
+			return servers
+		}
+	}
 	return nmcliDNSFunc()
+}
+
+func parseHostNameservers(path string) []string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var servers []string
+	for _, line := range strings.Split(string(data), "\n") {
+		ip, ok := strings.CutPrefix(strings.TrimSpace(line), "nameserver ")
+		if !ok {
+			continue
+		}
+		ip = strings.TrimSpace(ip)
+		if ip == "127.0.0.53" || ip == "127.0.0.54" {
+			continue
+		}
+		if parsed := net.ParseIP(ip); parsed != nil && parsed.IsLoopback() {
+			servers = append(servers, ip)
+		} else if clean := sanitizeDNSIP(ip); clean != "" {
+			servers = append(servers, clean)
+		}
+	}
+	return servers
 }
 
 // parseNmcliLines parses the output of `nmcli -g IP4.DNS device show`.
@@ -412,20 +465,6 @@ func parseNmcliLines(output string) []string {
 		}
 	}
 	return servers
-}
-
-// Setup writes DNS configuration for .test resolution and restarts the resolver.
-// On systemd-resolved + NetworkManager systems (Ubuntu etc.) it uses an NM dispatcher script.
-// On pure systemd-resolved systems it uses a resolved drop-in.
-// On NetworkManager-only systems it uses NM's embedded dnsmasq.
-//
-// Deprecated: prefer calling WriteDnsmasqConfig then ConfigureResolver separately so
-// that the dnsmasq container can be started between the two steps.
-func Setup() error {
-	if err := WriteDnsmasqConfig(config.DnsmasqDir()); err != nil {
-		return fmt.Errorf("writing lerd dnsmasq config: %w", err)
-	}
-	return ConfigureResolver()
 }
 
 var noteNixOSOwnsResolverOnce sync.Once
@@ -459,6 +498,9 @@ func ConfigureResolver() error {
 	// takes down every name, not just .test.
 	if HostOwnsResolver() {
 		return nil
+	}
+	if err := EnsureWSLResolver(); err != nil {
+		return fmt.Errorf("WSL resolver: %w", err)
 	}
 	if isSystemdResolvedActive() {
 		if isNetworkManagerActive() {
@@ -845,7 +887,7 @@ func setupNetworkManager() error {
 }
 
 // Teardown removes all lerd DNS configuration from the system and restores normal resolution.
-func Teardown() {
+func Teardown() error {
 	// NM dispatcher script
 	dispatcherScript := "/etc/NetworkManager/dispatcher.d/99-lerd-dns"
 	if _, err := os.Stat(dispatcherScript); err == nil {
@@ -923,7 +965,14 @@ func Teardown() {
 	// The dispatcher script applies DNS to every interface on "up", not just
 	// the default one, so reverting only the default leaves virtual bridges
 	// (virbr0, vnet*) pointing at the dead dnsmasq port.
-	for _, iface := range lerdDNSInterfaces() {
+	//
+	// Only where resolved is the resolver. resolvectl ships with systemd
+	// whether or not resolved runs, so on a NetworkManager plus dnsmasq host
+	// these calls reach for a service that is not there and fail with "Could
+	// not activate remote peer org.freedesktop.resolve1", which reads as a
+	// broken uninstall while nothing is actually wrong: NetworkManager owns
+	// resolv.conf there and the restart below is what restores DNS.
+	for _, iface := range resolvedInterfacesToRevert() {
 		revertCmd := exec.Command("sudo", "resolvectl", "revert", iface)
 		revertCmd.Stdin = os.Stdin
 		revertCmd.Stdout = os.Stdout
@@ -942,8 +991,10 @@ func Teardown() {
 
 		// NM restart doesn't always re-push DHCP DNS to resolved after a
 		// resolvectl revert. Explicitly apply the DHCP-assigned servers so
-		// internet DNS works immediately after uninstall.
-		if iface := defaultInterface(); iface != "" {
+		// internet DNS works immediately after uninstall. Nothing to push
+		// where resolved is not the resolver: NM has already written
+		// resolv.conf itself by the time the restart returns.
+		if iface := defaultInterface(); iface != "" && isSystemdResolvedActive() {
 			upstreams := nmcliDNSFunc()
 			if len(upstreams) > 0 {
 				args := append([]string{"sudo", "resolvectl", "dns", iface}, upstreams...)
@@ -963,10 +1014,17 @@ func Teardown() {
 	// script, resolvectl, NetworkManager restart) for a tool that is being
 	// removed, which is exactly what the teardown exists to undo.
 	removeSudoersGrant()
+	return nil
 }
 
 // runSudoersRemoval is the seam tests override.
 var runSudoersRemoval = defaultRunSudoersRemoval
+
+// tryPasswordlessSudoersRemoval removes path only if sudo allows it without a
+// password, which the drop-in's own rule does; with no drop-in it fails quietly.
+var tryPasswordlessSudoersRemoval = func(path string) bool {
+	return exec.Command("sudo", "-n", "/usr/bin/rm", "-f", path).Run() == nil
+}
 
 func defaultRunSudoersRemoval(path string) {
 	rmCmd := exec.Command("sudo", "rm", "-f", path)
@@ -982,10 +1040,12 @@ func defaultRunSudoersRemoval(path string) {
 // EACCES there and the removal never ran. The marker is the same record
 // InstallSudoers already keeps for exactly this reason, and its absence means
 // lerd never installed a drop-in, so there is nothing to remove and no grant
-// that would make the sudo passwordless.
+// that would make the sudo passwordless. The exception is a drop-in written by
+// `lerd bootstrap --system`, which runs as root and leaves no marker; it grants
+// its own removal, so a non-interactive sudo takes it without ever prompting.
 func removeSudoersGrant() bool {
 	if _, err := os.Stat(sudoersMarkerPath()); err != nil {
-		return false
+		return tryPasswordlessSudoersRemoval(lerdSudoersPath)
 	}
 	runSudoersRemoval(lerdSudoersPath)
 	ForgetSudoersMarker()

@@ -48,8 +48,7 @@ sudo dnf install crun
 ```
 :::
 
-- **`unzip`**: used during install to extract fnm
-- **`certutil` / `nss-tools`**: for mkcert to install the CA into Chrome/Firefox. Only needed when lerd manages DNS for `.test` sites with HTTPS. If you pick the `.localhost` mode at install time the installer skips this package, so immutable hosts like Fedora Silverblue don't need to layer it.
+- **`certutil` / `nss-tools`**: for lerd to install the CA into Chrome/Firefox. Only needed when lerd manages DNS for `.test` sites with HTTPS. If you pick the `.localhost` mode at install time the installer skips this package, so immutable hosts like Fedora Silverblue don't need to layer it.
     - Arch: `nss`
     - Debian/Ubuntu: `libnss3-tools`
     - Fedora: `nss-tools`
@@ -69,7 +68,7 @@ The released binary is fully static with no runtime dependencies. You do not nee
 - **Podman Machine**: `lerd install` boots and configures it on first run
 - **Xcode Command Line Tools**: required by Homebrew (`xcode-select --install` if missing)
 
-DNS, the local CA (mkcert), and nginx are all set up by `lerd install`. No system-level resolver configuration is needed; macOS picks up `.test` lookups from `/etc/resolver/test` which lerd writes for you.
+DNS, the local CA, and nginx are all set up by `lerd install`. No system-level resolver configuration is needed; macOS picks up `.test` lookups from `/etc/resolver/test` which lerd writes for you.
 
 ### Podman Machine memory
 
@@ -81,10 +80,10 @@ On first start `lerd` sizes the Podman Machine VM based on your host RAM so 8 GB
 | 9-31 GB  | 4 GB                  |
 | ≥ 32 GB  | 6 GB                  |
 
-The memory value is a ceiling, not a reservation: the VM only uses what your containers actually request. If sites slow down under load on an 8 GB host, bump the VM manually:
+The memory value is a ceiling, not a reservation: the VM only uses what your containers actually request. If the VM runs out of memory the dashboard says so and offers a restart with more. The confirm stays open while the VM restarts, showing each step, and if the restart fails it shows the error with a retry at the same size. You can also do it from the terminal:
 
 ```bash
-podman machine stop
-podman machine set --memory 4096
-podman machine start
+lerd machine memory 6
 ```
+
+See [`lerd machine memory`](../usage/lifecycle.md#lerd-machine-memory-macos).

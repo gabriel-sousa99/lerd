@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -31,8 +32,10 @@ type EntityRow struct {
 func resolveIntrospect(service string) *config.Introspect {
 	var stored *config.Introspect
 	presetName := service
+	family := ""
 	if custom, err := config.LoadCustomService(service); err == nil {
 		stored = custom.Introspect
+		family = config.FamilyOf(custom)
 		if custom.Preset != "" {
 			presetName = custom.Preset
 		}
@@ -40,7 +43,33 @@ func resolveIntrospect(service string) *config.Introspect {
 	if p, err := config.LoadPreset(presetName); err == nil && p.Introspect != nil {
 		return p.Introspect
 	}
-	return stored
+	if stored != nil {
+		return stored
+	}
+	// A service defined inline in .lerd.yaml names only its family, and runs
+	// that family's engine, so it takes the family's commands.
+	if p, err := config.LoadPreset(family); err == nil && p.Family == family {
+		return p.Introspect
+	}
+	return nil
+}
+
+// EnsureFamilyPreset fetches the store preset a family-only service borrows its
+// database commands from, which installing it never does. It reaches the
+// network, so it belongs to deliberate operations, never to listing paths.
+func EnsureFamilyPreset(service string) error {
+	custom, err := config.LoadCustomService(service)
+	if err != nil || custom.Preset != "" || custom.Introspect != nil {
+		return nil
+	}
+	family := config.FamilyOf(custom)
+	if family == "" || config.PresetExists(family) {
+		return nil
+	}
+	if _, err := config.EnsurePreset(family); err != nil {
+		return fmt.Errorf("%s takes its database commands from the %s preset: %w", service, family, err)
+	}
+	return nil
 }
 
 // EntityFor resolves the declared entity spec of the given kind for a service.
@@ -115,12 +144,24 @@ func entityCommandArgs(service, image string, env []string, shellCmd string, int
 	return append(args, image, "-c", shellCmd)
 }
 
+// entityCmd is an entity's command as it runs: on this machine for an external
+// server, which has no container, and through podman for everything else.
+func entityCmd(ctx context.Context, service, image string, env []string, shellCmd string, interactive bool) *exec.Cmd {
+	if svc := externalServiceFor(service); svc != nil {
+		return ExternalShell(ctx, svc, shellCmd)
+	}
+	return podman.CmdContext(ctx, entityCommandArgs(service, image, env, shellCmd, interactive)...)
+}
+
 // runEntityCommand runs one non-streaming declared command and returns its
 // combined output.
 func runEntityCommand(service string, spec *config.EntitySpec, image string, env []string, shellCmd string, timeout time.Duration) ([]byte, error) {
+	if err := wakeForData(service); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return podman.CmdContext(ctx, entityCommandArgs(service, image, env, shellCmd, false)...).CombinedOutput()
+	return entityCmd(ctx, service, image, env, shellCmd, false).CombinedOutput()
 }
 
 // ListEntities runs a spec's list command and parses its tab-separated rows.
@@ -204,9 +245,12 @@ func streamEntityAction(service string, spec *config.EntitySpec, action, name st
 		return err
 	}
 	image, env := actionRuntime(spec, act)
+	if err := wakeForData(service); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), dumpRestoreTimeout)
 	defer cancel()
-	cmd := podman.CmdContext(ctx, entityCommandArgs(service, image, env, shellCmd, stdin != nil)...)
+	cmd := entityCmd(ctx, service, image, env, shellCmd, stdin != nil)
 	var stderr bytes.Buffer
 	cmd.Stdout = stdout
 	cmd.Stderr = &stderr

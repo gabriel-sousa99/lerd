@@ -26,6 +26,7 @@ func isolateThemesDir(t *testing.T) string {
 
 func TestHandleThemesListsAndReportsBadFiles(t *testing.T) {
 	dir := isolateThemesDir(t)
+	noDesktopToFollow(t)
 	if err := os.WriteFile(filepath.Join(dir, "ocean.yaml"), []byte("name: Ocean\naccent: \"#3b7ea1\"\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +113,7 @@ func TestManifestColorAcceptsOnlyHex(t *testing.T) {
 		t.Errorf("manifestColor(hex) = %q", got)
 	}
 	for _, bad := range []string{"", "rebeccapurple", `red"},"name":"evil`, "url(x)"} {
-		if got := manifestColor(bad, "#ff2d20"); got != "#ff2d20" {
+		if got := manifestColor(bad, "#161616"); got != "#161616" {
 			t.Errorf("manifestColor(%q) = %q, want the fallback", bad, got)
 		}
 	}
@@ -195,5 +196,203 @@ func TestBroadcastThemeReachesEveryPeer(t *testing.T) {
 		if string(msg.Theme) != `"gruvbox"` {
 			t.Errorf("peer %d theme = %s", i, msg.Theme)
 		}
+	}
+}
+
+// noDesktopToFollow puts the handler on a machine with no desktop colours to
+// read, whatever the machine running the test is actually wearing: an empty
+// state directory, no session to claim GNOME, and nothing on PATH to ask.
+func noDesktopToFollow(t *testing.T) {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CURRENT_DESKTOP", "")
+	t.Setenv("PATH", t.TempDir())
+}
+
+// installOmarchyTheme lays out the state directory Omarchy keeps its active
+// theme in, so the handler is exercised against a real tree.
+func installOmarchyTheme(t *testing.T, name, colors string) {
+	t.Helper()
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	dir := filepath.Join(state, "omarchy", "current", "theme")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "colors.toml"), []byte(colors), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "omarchy", "current", "theme.name"), []byte(name), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHandleThemesOffersTheDesktopTheme(t *testing.T) {
+	isolateThemesDir(t)
+	noDesktopToFollow(t)
+	installOmarchyTheme(t, "tokyo-night", "mode = \"dark\"\naccent = \"#7aa2f7\"\nbackground = \"#1a1b26\"\n")
+
+	rec := httptest.NewRecorder()
+	handleThemes(rec, httptest.NewRequest(http.MethodGet, "/api/themes", nil))
+
+	var got struct {
+		Themes []config.UITheme `json:"themes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode %s: %v", rec.Body.String(), err)
+	}
+	var found *config.UITheme
+	for i := range got.Themes {
+		if got.Themes[i].ID == config.OmarchyThemeID {
+			found = &got.Themes[i]
+		}
+	}
+	if found == nil {
+		t.Fatalf("themes = %+v, want the desktop theme among them", got.Themes)
+	}
+	if found.Accent != "#7aa2f7" {
+		t.Errorf("Accent = %q, want the desktop accent", found.Accent)
+	}
+	if found.Name != "Omarchy (tokyo-night)" {
+		t.Errorf("Name = %q, want the desktop theme named", found.Name)
+	}
+}
+
+func TestHandleThemesWithoutADesktopOffersNothingExtra(t *testing.T) {
+	isolateThemesDir(t)
+	noDesktopToFollow(t)
+
+	rec := httptest.NewRecorder()
+	handleThemes(rec, httptest.NewRequest(http.MethodGet, "/api/themes", nil))
+
+	var got struct {
+		Themes []config.UITheme `json:"themes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode %s: %v", rec.Body.String(), err)
+	}
+	for _, th := range got.Themes {
+		if th.Source == config.UIThemeSourceDesktop {
+			t.Errorf("themes carry %q where there is no desktop to follow", th.ID)
+		}
+	}
+}
+
+// The second desktop through the same door: Plasma publishes its accent and the
+// surfaces of the scheme it is on, and the entry has to reach the picker the same
+// way Omarchy's does.
+func TestHandleThemesOffersThePlasmaAccent(t *testing.T) {
+	isolateThemesDir(t)
+	noDesktopToFollow(t)
+	scheme := "[Colors:View]\nBackgroundNormal=20,22,24\n\n[Colors:Window]\nBackgroundNormal=32,35,38\n\n[General]\nAccentColor=61,212,37\nColorScheme=Breeze Dark\n"
+	if err := os.WriteFile(filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "kdeglobals"), []byte(scheme), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	handleThemes(rec, httptest.NewRequest(http.MethodGet, "/api/themes", nil))
+
+	var got struct {
+		Themes []config.UITheme `json:"themes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode %s: %v", rec.Body.String(), err)
+	}
+	var found *config.UITheme
+	for i := range got.Themes {
+		if got.Themes[i].ID == config.PlasmaThemeID {
+			found = &got.Themes[i]
+		}
+	}
+	if found == nil {
+		t.Fatalf("themes = %+v, want the Plasma theme among them", got.Themes)
+	}
+	if found.Accent != "#3dd425" {
+		t.Errorf("Accent = %q, want the Plasma accent", found.Accent)
+	}
+	if found.Card != "#202326" {
+		t.Errorf("Card = %q, want the scheme's window background", found.Card)
+	}
+	if found.Name != "Plasma (Breeze Dark)" {
+		t.Errorf("Name = %q, want the scheme named", found.Name)
+	}
+}
+
+// A theme file named omarchy.yaml must not quietly replace the desktop entry,
+// or picking the desktop theme would silently get someone else's colours.
+func TestHandleThemesKeepsTheDesktopEntryOverAFileOfTheSameName(t *testing.T) {
+	dir := isolateThemesDir(t)
+	if err := os.WriteFile(filepath.Join(dir, "omarchy.yaml"), []byte("name: Impostor\naccent: \"#ff0000\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	noDesktopToFollow(t)
+	installOmarchyTheme(t, "nord", "mode = \"dark\"\naccent = \"#81a1c1\"\n")
+
+	rec := httptest.NewRecorder()
+	handleThemes(rec, httptest.NewRequest(http.MethodGet, "/api/themes", nil))
+
+	var got struct {
+		Themes []config.UITheme `json:"themes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode %s: %v", rec.Body.String(), err)
+	}
+	seen := 0
+	for _, th := range got.Themes {
+		if th.ID != config.OmarchyThemeID {
+			continue
+		}
+		seen++
+		if th.Accent != "#81a1c1" {
+			t.Errorf("Accent = %q, want the desktop accent rather than the file's", th.Accent)
+		}
+	}
+	if seen != 1 {
+		t.Errorf("found %d entries for %q, want exactly one", seen, config.OmarchyThemeID)
+	}
+}
+
+func TestHandleUserCSSServesOnlyTheChosenThemesCSS(t *testing.T) {
+	dir := isolateThemesDir(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(config.OmarchyCSSPath(), ".omarchy{}")
+	write(filepath.Join(dir, "omarchy.css"), ".mine{}")
+	write(filepath.Join(dir, "ocean.css"), ".ocean{}")
+	pick := func(id string) string {
+		t.Helper()
+		cfg, err := config.LoadGlobal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.UI.Theme = id
+		if err := config.SaveGlobal(cfg); err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		handleUserCSS(rec, httptest.NewRequest(http.MethodGet, "/api/theme.css", nil))
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/css") {
+			t.Errorf("Content-Type = %q, want text/css", ct)
+		}
+		return rec.Body.String()
+	}
+
+	if got := pick("lerd"); got != "" {
+		t.Errorf("default theme body = %q, want no custom CSS", got)
+	}
+	if got := pick("ocean"); got != ".ocean{}\n" {
+		t.Errorf("ocean body = %q, want only ocean.css", got)
+	}
+	got := pick(config.OmarchyThemeID)
+	if i, j := strings.Index(got, ".omarchy"), strings.Index(got, ".mine"); i < 0 || j < i {
+		t.Errorf("omarchy body = %q, want the theme's lerd.css before omarchy.css", got)
 	}
 }

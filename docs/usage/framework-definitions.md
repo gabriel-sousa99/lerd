@@ -1,4 +1,9 @@
-# Framework definitions
+---
+title: "Framework definitions (YAML schema)"
+description: "The YAML schema Lerd uses to support a PHP framework: detection, document root, env file, workers, logs, doctor checks and commands, and where definitions load from."
+---
+
+# Framework definitions (YAML schema)
 
 Framework definitions are YAML files that tell Lerd how to detect a PHP framework, where its document root is, which env file it uses, and which workers and log paths it has. This page is the full schema reference.
 
@@ -14,15 +19,23 @@ Lerd resolves framework definitions from multiple sources. Higher priority wins:
 | 4 | Store-installed | `~/.local/share/lerd/frameworks/<name>@<version>.yaml` | Community definitions (auto-fetched) |
 | 5 | Built-in | Compiled into lerd binary | Laravel fallback only |
 
-Workers from the user overlay and project `.lerd.yaml` are merged on top of store or built-in definitions. See [Framework workers](framework-workers.md) for the worker lifecycle and how custom workers are added and managed.
+Workers from the user overlay and project `.lerd.yaml` are merged on top of store or built-in definitions. A user overlay's `logs:`, `nginx:` and `requires:` replace the base definition's when set, and its `setup:` steps run after the base's. An overlay with no `detect:` block leaves detection to the store or built-in definition of the same name, so one that only adds workers never stops a project from being recognised. See [Framework workers](framework-workers.md) for the worker lifecycle and how custom workers are added and managed.
 
 `lerd install` seeds the store: it pulls the index early, so detection sees the whole published catalogue rather than only the frameworks compiled into the binary, then fetches every definition the index lists. A fresh machine therefore ends up with the same definitions an established one has, and resolves any of them offline, instead of collecting them one at a time as the projects that need each one turn up. The refresh keeps any definition you already have that the store has since stopped publishing, and the watcher refreshes the index every six hours. An install that cannot reach the store keeps working on the built-ins and seeds itself on the next run.
 
 ::: warning Untrusted projects
-A `.lerd.yaml` ships inside a project, so its embedded `framework_def` is treated as untrusted, and lerd strips its host-execution surfaces when restoring it into the store: `command`-type doctor checks, `host: true` workers, the whole `commands:` list, the `nginx:` block, `requires:`, `vendor_bin_args:`, and `php.cli_ini` are dropped, because each would otherwise run on your host, rewrite your nginx config, or start containers straight from a cloned repo. Those run only for frameworks that come from the store, a built-in, or your user overlay (`~/.config/lerd/frameworks/`); a definition already installed there is never overwritten by a project's embedded copy. In-container workers, env, symlink, and combo checks are inert and still work from a project definition.
+A `.lerd.yaml` ships inside a project, so its embedded `framework_def` is treated as untrusted, and lerd strips its host-execution surfaces when restoring it into the store: `command`-type doctor checks, `host: true` workers, the whole `commands:` list, the `nginx:` block, `requires:`, `vendor_bin_args:`, `vendor_bin_tools:`, and `php.cli_ini` are dropped, because each would otherwise run on your host, rewrite your nginx config, or start containers straight from a cloned repo. Those run only for frameworks that come from the store, a built-in, or your user overlay (`~/.config/lerd/frameworks/`); a definition already installed there is never overwritten by a project's embedded copy. In-container workers, env, symlink, and combo checks are inert and still work from a project definition.
 
 A project's own host extensions still work, just with consent: a `host: true` entry in top-level `custom_workers`, and any top-level `commands:` you run via `lerd run` or the dashboard, prompt once showing the exact command before they run on your host, and the approval is remembered per site. Set `host_commands.skip_confirmation: true` (or `host_commands.disabled: true` to refuse them outright) in the global config to change that.
 :::
+
+## Writing for binaries older than the definition
+
+A store definition reaches every install within a day, whatever version of lerd it runs, and there is no version gate on the way in. An old binary will therefore read a definition written after it shipped, which makes backward compatibility a property of how the schema is allowed to change rather than something a release can fix later.
+
+Two rules cover it. Add optional keys, never retype an existing one and never remove it, so a definition stays readable by every binary that came before; a key an old lerd has never heard of is ignored, while one whose meaning moved under it is not. And treat the accepted values of a key as part of its type: widening an enum is the same break as retyping the key, because the old binary's switch has no case for the new value and falls through to whatever its default happens to be.
+
+On lerd's side the answer to a value it does not recognise is to refuse and say so, never to guess. An env format it cannot write is refused rather than appended as dotenv lines into a PHP settings file. A worker restart policy or schedule expression it cannot parse is refused rather than written into a unit systemd would then quietly downgrade or reject. An unknown doctor check type, preset file generator or update strategy is skipped, leaving the project exactly as it was. Refusing is the worst a binary too old for its definition should ever do, and `lerd update` is what resolves it.
 
 ## Package definitions
 
@@ -55,7 +68,7 @@ doctor:
       command: test -x vendor/nativephp/electron/resources/js/resources/php/php
 ```
 
-Workers, commands, post-link setup steps and doctor checks are the whole schema, because that is what the duplication was made of. A `removes:` block takes entries away again, which is what a new major of the package needs (see below). Env wiring, detection and services stay with the framework, which is where they belong.
+Workers, commands, post-link setup steps, doctor checks and the [`test`](#running-tests) runner are the whole schema, because that is what the duplication was made of. A `removes:` block takes entries away again, which is what a new major of the package needs (see below). Env wiring, detection and services stay with the framework, which is where they belong.
 
 The layer is merged onto the resolved definition when the project has the package, and only for the frameworks the `frameworks:` list names. An empty list means every framework, which is right for a queue driver and wrong for `nativephp/electron`; `min` and `max` bound the framework majors it applies to, and are compared against the project's own major, so a Laravel 14 project still gets a package that declares `min: "11"`. The package wins any name collision: it is where the entry is maintained now, so a copy left behind in a version file is replaced rather than shadowing it, and the replacement keeps the position the definition listed it in. Your user overlay and a project's `.lerd.yaml` are merged after the package layer and still sit above it.
 
@@ -108,6 +121,44 @@ Removals run after the merge, so a package can replace an entry and drop another
 `lerd framework list` prints the layer under the definitions table: every package the store publishes, what each one declares, which file answers for the project you are standing in, and whether that project requires it. Everything a package contributes surfaces as an ordinary worker or command, so this is the only place that says where a declaration came from. It reads the cache and never fetches.
 
 Only the packages listed under `packages` in the store index are ever looked up, so a project's dependency list never turns into a request for a file the store does not have. They are cached in `~/.local/share/lerd/packages/`, under the same file name the store serves, seeded by `lerd install`, refreshed by `lerd framework update` and on the same 24 hour window as a definition, so a package's worker resolves offline exactly like a framework's.
+
+## Starters
+
+A definition's `create:` is one way to start a project of that major. A starter is another, published in the same store as `starters/<framework>/<name>.yaml`, and offered by [`lerd new`](/usage/frameworks#starters) and the dashboard's site wizard once a framework and major are picked. It either swaps the skeleton or requires packages into the one the framework creates, or both:
+
+```yaml
+starter: filament
+label: Filament
+description: A Laravel app with a Filament admin panel   # optional, shown beside the label
+framework:
+  name: laravel
+  min: "11"              # inclusive; max: works the same way, either may be omitted
+require:                 # optional: composer packages, a constraint after a colon is allowed
+  - filament/filament
+```
+
+```yaml
+starter: react
+label: React
+framework:
+  name: laravel
+  min: "13"
+create: composer create-project --no-install --no-plugins --no-scripts --stability=dev laravel/react-starter-kit
+```
+
+`create:` replaces the framework's own and takes the target directory the same way. `require:` runs after the skeleton lands, through lerd's composer and the same PHP the scaffold used. A skeleton created with `--no-install` has no lock yet, so the packages only go into `composer.json` and setup's `composer install` resolves them against the PHP the project is actually set up on; a skeleton that installed its vendor gets a full `composer require` so its lock stays current. A starter must have at least one of the two.
+
+`framework:` is the same shape a package's `frameworks:` entries use, a single framework rather than a list, since the file already sits under that framework's directory. Majors outside the range are not offered, and asking for one by name is refused with the range the starter supports.
+
+A starter has nothing to run after creation on purpose. The project is detected as its framework afterwards, so anything a required package needs to finish its install belongs to that package's definition, as a [`setup:`](#package-definitions) step. That way the step is offered on the first `lerd setup` of a starter project and of any existing project that requires the package by hand; Filament's panel install is gated on `missing_file: app/Providers/Filament` for exactly that reason.
+
+The index lists every starter under `starters`, repeating its `name`, `label`, `description` and `framework` so the create step can offer it without fetching every file first:
+
+```json
+{"name": "filament", "label": "Filament", "description": "A Laravel app with a Filament admin panel", "framework": {"name": "laravel", "min": "11"}}
+```
+
+The store's schema guard fails a pull request whose index entry and file disagree. The file is fetched only when the starter is picked, so a starter never reaches a machine that does not use it, and a lerd that predates starters ignores the key and keeps offering the framework's own `create:` alone.
 
 ## Version resolution
 
@@ -217,6 +268,20 @@ It sits beside `services:` rather than among them because SQLite is not a servic
 
 Choosing it records nothing in `.lerd.yaml`, for the same reason: the project's own configuration already says it is on SQLite, which is what lerd reads to answer that question. An entry left by an older lerd is ignored where it is found.
 
+### A default database
+
+A scaffold that names no database until its own installer runs leaves nothing to detect, so `lerd env` would write no connection and the installer would have nothing to install against. `env.default_service` names the `services:` entry such a project is wired to:
+
+```yaml
+env:
+  default_service: mysql
+  services:
+    mysql:
+      # …
+```
+
+It applies only when the project names no database at all: nothing in its configuration matches a database service's detect rules or the `sqlite` block, `.lerd.yaml` picks none, and no external database is set in `.env.lerd_override`. A project already on PostgreSQL or SQLite is never rewired, and nothing is written to `.lerd.yaml`, since from then on the project's own configuration says which engine it uses. The value must be a key of `services:`; a binary that finds one it does not define refuses the run and names it rather than guessing. It is a field an older binary ignores, which is why it is not an `absent` detect rule: a release before `absent` existed would read that rule as matching any project with the key set and rewire a working site.
+
 ### Drop-in services
 
 A service preset publishes its connection under Laravel's key names (`DB_HOST`, `REDIS_HOST`), because that is what most projects read. Your framework may not: Drupal reads `DB_NAME` and `DB_USER`, Symfony and CakePHP read a `DATABASE_URL`, Magento addresses its config by dotted path. Those keys are the ones you declare under `env.services`, and they are what lerd writes.
@@ -252,11 +317,29 @@ php:
 detect:
   - file: symfony.lock
   - composer: symfony/framework-bundle
+  - package: {file: Gemfile, name: rails}   # a dependency in another language's manifest
+
+# The dev server a framework that is not PHP is served by (optional)
+dev_server:
+  command: npm run start:dev
+  port: 3000                      # the first port init tries
+  port_env_key: PORT              # only when the server reads another name
+  host_env_key: HOST
+  move_port: true                 # start on another port when this one is taken
+  create: npx --yes @acme/cli new # scaffold command, run on the host
+
+# The framework this one is built on, whose rules its projects match too
+# (optional). Repeat it on the store index entry.
+based_on: symfony
 
 # Arguments lerd puts in front of a vendor/bin binary, keyed by its name (optional)
 vendor_bin_args:
   wp:
     - --allow-root
+
+# A lerd tool that stands in for a vendor/bin binary the project lacks (optional)
+vendor_bin_tools:
+  wp: wp-cli
 
 # Env file configuration
 env:
@@ -287,6 +370,9 @@ env:
     vars:
       - "DB_CONNECTION=sqlite"
       - "DB_DATABASE=database/database.sqlite"
+
+  default_service: mysql          # services: entry wired when the project names no
+                                  # database at all (optional)
 
   # Per-service env detection and variable injection for `lerd env`
   #
@@ -382,19 +468,34 @@ workers:
                                   # `when_env` narrows the requirement to sites whose .env
                                   # carries that KEY=VALUE. lerd refuses the start and names
                                   # the service instead of letting the worker crash-loop.
-    restart: always               # always | on-failure (default: always)
+    restart: always               # a systemd Restart= policy (default: always). Validated
+                                  # before the unit is written; a value this lerd does not
+                                  # know is refused rather than written, since systemd
+                                  # silently downgrades one it cannot parse to Restart=no.
     schedule: ""                  # systemd OnCalendar expression (optional). When set, the
                                   # worker is run as a Type=oneshot service triggered by a
                                   # sibling .timer instead of a long-running daemon. Use this
                                   # for cron-style commands like Laravel <=10's
                                   # `php artisan schedule:run`, which exits immediately and
                                   # would otherwise restart-loop under restart=always. Any
-                                  # systemd OnCalendar value is accepted (e.g. `minutely`,
-                                  # `*:0/5`, `Mon..Fri *-*-* 02:00:00`). Linux only; on
+                                  # value this host's systemd can parse is accepted (e.g.
+                                  # `minutely`, `*:0/5`, `Mon..Fri *-*-* 02:00:00`), and one
+                                  # it cannot is refused rather than written. Linux only; on
                                   # macOS scheduled workers currently log a warning and skip.
     check:                        # only shown when check passes (optional)
       composer: symfony/messenger # matches a package composer installed, not
                                   # only one composer.json names
+      when_env: ""                # KEY=VALUE the site's .env must also hold (optional);
+                                  # an inline # comment after the value is ignored.
+                                  # Any rule takes it (check, exclude_check, a command's or
+                                  # a doctor check's). Horizon reads only Redis, so its check
+                                  # and the queue worker's exclude_check both carry
+                                  # `when_env: QUEUE_CONNECTION=redis`, and a site queueing
+                                  # to the database runs queue:work instead. Never write a
+                                  # rule with only when_env: an older binary drops the key,
+                                  # sees an empty rule and hides what it gates.
+    exclude_check:                # only shown when this rule fails (optional), e.g. queue
+      composer: laravel/horizon   # standing down for horizon
     conflicts_with:               # workers to stop before starting (optional)
       - other-worker
     proxy:                        # nginx proxy config (optional)
@@ -409,11 +510,13 @@ workers:
       port: pinned                # optional: lerd owns the port, keeps it clear
                                   # of other sites, and hands it to the worker as
                                   # port_env_key in front of its command
+      subdomain: ws               # optional: serve the worker on ws.<site domain>,
+                                  # the whole host proxied to its port
     dev_server:                   # the dev server this worker starts (optional)
       tool: vite                  # believed whatever the command looks like, for
                                   # a worker that reaches the tool through a
                                   # framework's own console command
-    host: false                   # run on the host via fnm instead of in the FPM
+    host: false                   # run on the host instead of in the FPM
                                   # container (optional, default: false). Used for
                                   # HMR-sensitive Node tools (Vite, Tailwind watcher).
     per_worktree: false           # run independently per git worktree under
@@ -435,6 +538,25 @@ setup:
     default: false
     check:
       missing_file: config/installed.php             # only while the app is not installed yet
+
+# The framework's own installer (optional). Setup offers it ticked, first among the
+# framework's steps, while missing_file is absent, and runs command through `sh -c`
+# the way a custom command runs. A definition without missing_file is refused.
+install:
+  label: Install Drupal
+  missing_file: web/sites/default/settings.php
+  command: php vendor/drush/drush/drush.php site:install --yes ...
+
+# Service presets the setup wizard offers for this framework, unticked, whether or
+# not they are installed yet (optional). The reason is shown beside the suggestion.
+# A package declares the same key, and its services are ticked in the wizard and
+# suggested on the site's Overview, since requiring the package means the project
+# uses them, with the package named beside the service. A package's entries are alternatives, most important first: lerd puts
+# forward the first one this machine already runs, else the first, and none at all
+# when the project already uses one of them.
+suggest_services:
+  - name: solr
+    reason: Search API's usual search backend
 
 # Application log files shown in the UI "App Logs" tab
 logs:
@@ -471,13 +593,19 @@ doctor:
         composer: nativephp/electron
 
 # Where the Debug window's engine-level capture should observe this framework
-# (optional). Jobs are the only kind so far: one entry per method that runs a
-# queued job, reported as processing then processed or failed, timed.
+# (optional). Jobs are one entry per method that runs a queued job, reported as
+# processing then processed or failed, timed. Captures are calls that are the
+# whole event by themselves, each naming the kind the collector should make of
+# it; a package file declares those for the library it speaks for.
 devtools:
   jobs:
     - implements: Drupal\Core\Queue\QueueWorkerInterface   # or class: / extends:
       method: processItem
       name: this                    # this | arg:N, optionally .method:getHook / .prop:queue
+  captures:
+    - kind: ray                     # what the collector makes of the call
+      class: Spatie\Ray\Ray         # or implements: / extends:
+      method: sendRequest
 
 # Extra nginx config spliced into the site's server block (optional)
 nginx:
@@ -486,15 +614,27 @@ nginx:
       try_files $uri $uri/ /static.php?$args;
     }
 
+# Hand every .php URL to index.php instead of the file it names (optional)
+front_controller: true
+
 # What a new worktree needs once its env file is seeded (optional)
 worktree:
   db_isolation: required              # required | (unset, which prompts as usual)
   db_source: main                     # what an isolated database starts from: empty | main
   commands:                           # console commands run once env and database are ready
     - app:config:import
+  migrations: database/migrations     # folder holding the schema migrations, relative to the project root
+  worker_env:                         # written into a worktree's env file before one of these workers starts there
+    workers: [queue, horizon]
+    env:
+      REDIS_PREFIX: "{{parent}}_{{branch}}_database_"
 ```
 
 An app that keeps deployment state in its database cannot share the parent's. Magento hashes its file config and stores the hash in the database, so seeding a worktree's own base URL into `env.php` makes the store refuse to serve until `app:config:import` re-syncs it, and running that import against a shared database would rewrite the hash out from under the parent site. `db_isolation: required` therefore skips the prompt and isolates, `db_source: main` clones the parent's data (an empty schema is useless to a store that cannot bootstrap itself), and `commands` run afterwards, in the worktree, through the framework's own `console` binary.
+
+`worker_env` gives a worktree its own queue storage. A worker in the worktree shares the parent's queue unless something in its env file tells them apart, and the two then take each other's jobs, so a job dispatched on main can run on the branch's code. Before a worker named in `workers` starts in a worktree, from the CLI, the dashboard, the MCP tools or an idle wake-up, lerd writes each `env` key into the worktree's env file, expanding the same <code v-pre>{{parent}}</code>, <code v-pre>{{branch}}</code>, <code v-pre>{{site}}</code>, <code v-pre>{{domain}}</code> and <code v-pre>{{scheme}}</code> placeholders as a project's [env overrides](../features/git-worktrees.md#env-overrides). A worktree that never starts one of those workers is left alone and keeps feeding the parent's queue, which then runs its jobs as before. A key the project's own `env_overrides` sets is left to it, a placeholder lerd does not know refuses the start with a message naming it, and only a dotenv env file can take the keys. Stopping the worker keeps them, so jobs dispatched while it is stopped, or while the worktree is asleep, wait for it rather than going to the parent.
+
+`migrations` names the folder holding the schema migrations. When a worktree is added with no database choice, from the MCP tool or a `lerd worktree add` with no terminal, lerd compares the files in that folder between the new worktree and the parent checkout, the branch the site's own folder has checked out. The same set shares the parent's database. Migrations only the branch has get a copy of the parent's database, and migrations only the parent has mean the branch's code is older than the parent's schema, so it gets an empty database. Either way the definition's `doctor.migrate_command` then runs on the new database. A required isolation or an explicit choice always wins over the comparison.
 
 ## Queued job seams
 
@@ -505,6 +645,12 @@ Exactly one of `class`, `implements` or `extends` selects what the seam applies 
 `name` says where the job's label comes from, and defaults to `this`. The vocabulary is deliberately small: `this` or `arg:N` names the subject, and an optional `.method:getHook` or `.prop:queue` reads one value off it. A subject with no accessor yields its class, which is what a queued job is normally called; WordPress is the exception, where every job is an `ActionScheduler_Action` and the useful name is the hook it runs, so its seam reads `name: this.method:get_hook`.
 
 Nothing about a seam is compiled in, so adding one is a store change that reaches every install within a day. A container already running picks up a new seam when it next restarts.
+
+## Capture seams
+
+A capture seam is the same machinery pointed at a call that is the whole event rather than the start of one. `kind` says what the collector should make of it, and the extraction for each kind lives in the collector, so the store declares where to look and never how to read it. `ray` is the kind so far: it takes what `ray()` was about to ship to a desktop app that is not running here and puts it in the dumps lens instead.
+
+These belong in a package file rather than a framework one whenever the class they name ships with a composer package, which is the usual case: `packages/spatie-ray.yaml` declares Ray's seam once, and every framework a project might be built on gets the capture. Pick a method whose arguments are declared parameters: a variadic one carries its arguments where the observer cannot read them, so the seam sees the call and nothing in it. A kind the collector does not know is ignored, so a seam can be published before the release that reads it.
 
 ## The framework's own mark
 
@@ -544,6 +690,8 @@ built-in set for a button in the dashboard and is a different thing entirely.
 The <code v-pre>{{site}}</code>, <code v-pre>{{site_testing}}</code>, <code v-pre>{{bucket}}</code>, <code v-pre>{{domain}}</code>, <code v-pre>{{scheme}}</code>, and <code v-pre>{{&lt;service&gt;_version}}</code> placeholders listed above are expanded in three places: the `env.services` vars, every `setup:` command, and every `commands:` entry. They resolve against the registered site the command runs for. A git worktree is not a registered site, so a command run against one resolves <code v-pre>{{site}}</code> but leaves <code v-pre>{{domain}}</code> and <code v-pre>{{scheme}}</code> alone.
 
 This is what lets a framework whose bootstrap needs to know where the site lives declare that step as data. Magento 2.4 removed its web installer, so a fresh store is installed with `bin/magento setup:install --base-url=… --db-name=…`; the definition can now express exactly that. A step that creates schema should carry `default: false` so it is opt-in rather than running on every `lerd setup`, and it should gate itself on `check: missing_file:` naming the file the install writes, so it is offered on a project that has never been bootstrapped and nowhere else. `default: false` alone is not enough for that: `lerd setup --all` runs every step it is offered regardless of the default, and rerunning an installer over a working app is how its data goes away.
+
+A framework whose fresh project is unusable until its own installer runs declares that installer as `install:` rather than as a setup step. Setup offers it ticked while its `missing_file` is absent and not at all once the file exists, so a scaffolded Drupal lands installed and a working one is never reinstalled. It is a block of its own because a setup step runs as plain arguments with no shell, and because a binary that predates the block ignores it, where the same step in `setup:` would be offered on every project by a binary that predates `missing_file`.
 
 A placeholder whose value is empty, or one lerd does not recognise, is left in the command verbatim rather than being replaced with an empty string, so a half-resolved context can never quietly produce `--base-url=://`.
 
@@ -587,7 +735,7 @@ The repeated-query warning is the case that needs it. On a content management sy
 
 The `doctor:` section adds framework-specific health checks to the ones every site gets for free (a valid `.lerd.yaml`, env file present, every picked service wired into it, dependencies installed and locked, audit clean, PHP version in range, nginx vhost current). They run on `lerd site:doctor` and in the dashboard's doctor panel. Keeping them declarative is what stops the doctor from growing a Go branch per framework.
 
-The section also takes a `migrate_command`, naming whichever of the framework's own `commands:` applies the schema. The universal database checks offer it as their fix, so an empty or missing database is reported with the button that fills it. A server database that does not exist at all is the exception: migrations have nowhere to run until the schema is there, so that finding carries a button that creates it and the migrate button returns on the re-check. Every framework spells it differently (Laravel `migrate`, Symfony `doctrine:migrations:migrate`, Drupal `updb`), so nothing but the definition can say; a framework that declares none, or names a command it does not have, gets a finding with no fix rather than a button that maps to nothing.
+The section also takes a `migrate_command`, naming whichever of the framework's own `commands:` applies the schema. The universal database checks offer it as their fix, so an empty or missing database is reported with the button that fills it. A server database that does not exist at all is the exception: migrations have nowhere to run until the schema is there, so that finding carries a button that creates it and the migrate button returns on the re-check. `lerd site:doctor --fix` goes one step further and runs `migrate_command` itself right after creating the database, since the schema it just made is empty; pending migrations on a database that already existed are still left to you. A site whose database sits on a service lerd has not installed fails the same check, naming the service and the `lerd service start` that installs it. Every framework spells it differently (Laravel `migrate`, Symfony `doctrine:migrations:migrate`, Drupal `updb`), so nothing but the definition can say; a framework that declares none, or names a command it does not have, gets a finding with no fix rather than a button that maps to nothing.
 
 Each check carries a `name` (a stable id), a `type` that selects the evaluator, an optional `label` for display, an optional `detail` that overrides the generated message, an optional `severity`, an optional `fix`, and an optional `check`.
 
@@ -654,9 +802,28 @@ The **CLI SAPI never reads `.user.ini`**, not even from inside the document root
 
 Workers get the directives too. They exec their command straight from a systemd unit, and Magento cannot even bootstrap at PHP's 128M default, so a cron or consumer worker without them simply crash-loops. That makes the value a definition author's responsibility: give it a bounded `memory_limit` rather than `-1`, because a worker runs until you stop it. A worker whose command is not a `php` invocation, a host-side `npm run dev`, is left alone.
 
+Composer is the one place a `-d` cannot reach: its scripts, Symfony Flex's auto-scripts among them, start the container's `php` themselves. So a declared `memory_limit` is also handed to every composer run for the project, `lerd new` included, as `COMPOSER_MEMORY_LIMIT`, the setting those scripts pass on. Composer itself also takes that value instead of raising itself to 1536M, so a declared value below 1536M is sent as 1536M. A `COMPOSER_MEMORY_LIMIT` already set in your shell wins.
+
 Set only what the CLI needs. Copying a framework's web values across is a trap: CLI `max_execution_time` defaults to `0`, meaning unlimited, so applying a web value of `600` would cap a long install at ten minutes.
 
 `PHP_VALUE`-style directives can set `auto_prepend_file`, which makes every PHP process execute a file from the repo, so `cli_ini` is honoured only from the trusted store and from a user overlay. An embedded `framework_def` in a project's `.lerd.yaml` has it stripped.
+
+## Running tests
+
+`test` says how a project's tests run, and is what `lerd test` and the MCP `test` tool use. A composer package declares it for its own runner:
+
+```yaml
+package: pestphp/pest
+test:
+  command: php vendor/bin/pest       # the whole suite
+  filter: --filter={filter}          # what narrows it to tests by name (optional)
+  over:                              # packages it is built on, whose runner it replaces (optional)
+    - phpunit/phpunit
+```
+
+`command` is split on spaces with no shell and must start with `php`, so it runs wherever the site's PHP does; anything else is refused with a message naming it. A test file or folder is appended to it. Without `filter`, asking for tests by name is refused rather than running everything.
+
+A framework can declare `test` too, optionally behind a `check:`, and it wins over the packages when the check passes. Laravel declares `php artisan test` this way, on projects that have `nunomaduro/collision`. A project on no framework still gets its package's runner. A user overlay's `test` replaces the store's, and one in a project's embedded `framework_def` is dropped. When nothing declares a runner, `lerd test` runs the framework console's own `test` command.
 
 ## Arguments for a composer binary
 
@@ -675,6 +842,21 @@ vendor_bin_args:
 The arguments go in front of whatever you typed, which is where wp-cli and its lookalikes read global parameters. An argument you typed yourself is not added a second time, so `lerd wp --allow-root core version` stays exactly as written.
 
 Injecting arguments into a binary steers a command the project does not own, so, like host workers and `requires:`, `vendor_bin_args` is honoured only from the trusted store and from a user overlay. An embedded `framework_def` in a project's `.lerd.yaml` has it stripped.
+
+Plenty of WordPress sites never touch composer, so they have no `vendor/bin/wp` at all. `vendor_bin_tools` names a lerd tool that stands in for the binary when the project lacks it:
+
+```yaml
+vendor_bin_tools:
+  wp: wp-cli
+```
+
+The tool itself, its version, download URL and sha256, is pinned in lerd's tools manifest beside composer, not in the definition. The first `lerd wp` fetches it into `~/.local/share/lerd/phars/`, refuses it unless the bytes match the pinned sha256, and runs it on the site's PHP with `vendor_bin_args` in front; later runs reuse that copy. From then on it shows on the dashboard's Tools page, where a newer pin is offered as an update like composer's. A project's own `vendor/bin/wp` always wins.
+
+The first run also writes a `wp` shim into lerd's bin dir, which is on your PATH, so plain `wp` works in the site too. It is skipped when you already have a `wp` of your own on PATH.
+
+A name this lerd ships no on-demand tool for is refused with a message naming it rather than guessed at. A tool is code lerd downloads and runs, so `vendor_bin_tools` is honoured only from the trusted store and from a framework you define yourself in `~/.config/lerd/frameworks/`, never from a project's embedded `framework_def`. An overlay on a store framework does not add to it.
+
+When a definition declares `vendor_bin_args` for a binary but neither the project nor a phar provides it, `lerd <name>` says which file is missing and how to install it instead of reporting an unknown command.
 
 A binary whose `vendor/bin` entry is a shell wrapper rather than a PHP script, which is what wp-cli and drush both ship, is executed directly in the container instead of being handed to `php`. Nothing in the definition has to say so; lerd reads the shebang.
 
@@ -712,6 +894,18 @@ The snippet must have balanced braces, since an unbalanced one would close the e
 
 Snippets are only honoured from the framework store and from user-defined definitions: an embedded `framework_def` in a project's `.lerd.yaml` is untrusted input, so its `nginx` block is stripped, the same way its host workers and command-type doctor checks are.
 
+`nginx.fastcgi_params` passes server variables to PHP without taking over the PHP location. Each entry becomes a `fastcgi_param` in lerd's own `location ~ \.php$`, after the params lerd sets, so profiling, `LERD_SITE` and the forwarded headers all stay in place. Values take `{{root}}` and `{{public}}`, expanded to the site's path (a worktree's own path on a worktree vhost). Testbench uses it to tell the skeleton under `vendor/` where the package lives:
+
+```yaml
+nginx:
+  fastcgi_params:
+    TESTBENCH_WORKING_PATH: "{{root}}"
+```
+
+A name must be a plain identifier and a value must not contain `{`, `}`, `;`, `#`, `$` or a newline once expanded, since nginx would read a `$` as one of its own variables; an entry failing either is dropped with a warning and the others still render. Like the snippet, the params are stripped from an embedded `framework_def`. An older lerd ignores the key, so a definition that needs it simply behaves on that binary as it did before the key existed.
+
+An app whose router owns its `.php` URLs needs no snippet at all. `front_controller: true` makes `index.php` the only script nginx runs: a request for any other `.php` file is rewritten onto it, with the original URL still in `REQUEST_URI`, and `PATH_INFO` is split off for URLs like `/index.php/api/status`. GLPI 11 is the case it exists for, where `/front/central.php` is a route rather than a file on disk. It is plain routing rather than raw config, so unlike the snippet it is kept in an embedded `framework_def`, and a project can also set it on its own in `.lerd.yaml` (see [nginx overrides](nginx-overrides.md#a-single-front-controller)).
+
 This is distinct from the per-site [nginx override](nginx-overrides.md) in `custom.d/`, which you author yourself and which is included at the *end* of the server block. Use the framework snippet for what every site of that framework needs; use the override for what one site needs.
 
 ## Framework detection
@@ -725,6 +919,55 @@ Detection order:
 3. **Framework store** (interactive): checks the store index and prompts to install, or fetches silently when `.lerd.yaml` specifies the framework name
 
 The first match wins. Detection rules are OR-based, any single matching rule is enough.
+
+A framework built on another one matches that one's rules as well: a Sulu project ships `symfony.lock` like any Symfony app. Such a definition declares `based_on: symfony`, on the YAML and on its entry in the store's `index.json`, since the index is all lerd has when the definition is not on disk yet. When both match, the one naming the other in `based_on` wins, whatever order they were found in. A binary that predates the key ignores it and keeps picking whichever matched first.
+
+A `package:` rule matches a dependency in the project's own manifest: `package.json` (dependencies and devDependencies), `requirements.txt`, `pyproject.toml`, `Gemfile` or `Cargo.toml`. It detects nothing in a project that has a `composer.json`, where such a package is part of the frontend and PHP still serves the site, though a worker's or a command's `check` may use it there. Any other file name matches nothing, with a message naming it.
+
+## Frameworks that are not PHP
+
+A definition with a `dev_server:` describes a project lerd serves as a [host-proxy site](host-proxy.md), in any language. Its env wiring, commands and doctor checks work as they do for a PHP framework:
+
+```yaml
+name: acmejs
+label: AcmeJS
+public_dir: .
+composer: "false"
+detect:
+  - package: {file: package.json, name: "@acme/core"}
+dev_server:
+  command: npm run dev
+  port: 3000
+  move_port: true
+  create: npx --yes @acme/cli new
+env:
+  file: .env
+  format: dotenv
+  services:
+    redis:
+      detect:
+        - key: REDIS_URL
+      vars:
+        - REDIS_URL=redis://lerd-redis:6379/0
+workers:
+  queue:
+    label: Queue
+    command: npm run queue
+    host: true
+commands:
+  - name: lint
+    label: Lint
+    command: npm run lint
+```
+
+`lerd init` and the dashboard's site wizard offer the declared command and port and save them as the `proxy:` block of `.lerd.yaml`. Until a project has that block, or a `container:` one, `lerd link` refuses it rather than serving it as PHP, and a parked folder leaves it alone.
+
+- **Detect with `package:`, never `file:`.** A lerd that predates `dev_server` ignores it, so a `file:` rule would make that lerd serve the project as PHP. It also ignores `package:`, so it leaves the project unrecognised.
+- **Workers need `host: true`.** There is no container to run one in, so any other worker is refused when it is started.
+- **`create`** goes under `dev_server`, since an older lerd would run the top-level one and link the result as PHP. It runs on the host from the parent directory, with the project's name as its last argument. The tool has to be installed there.
+- **Reloading on save** is the dev command's own doing. A server that does not watch its files, such as `cargo run`, needs a command that does. For Rust, the catalog's `rust` plugin adds one: `lerd rust:dev`.
+
+`move_port: true` says the server binds the port lerd injects, so lerd may start it on another one: see [Ports](host-proxy.md#ports). A definition from a cloned project's `.lerd.yaml` cannot declare a `dev_server`.
 
 ## Document root detection
 
@@ -756,8 +999,8 @@ The App Logs tab is the first tab in the site detail view. When the UI opens it 
 Features:
 
 - **File selector**: switch between available log files (e.g. `laravel.log`, `worker.log`), sorted by modification time with the newest file pre-selected
-- **Latest / All toggle**: "Latest" shows the last 100 entries (default), "All" reads the entire file
-- **Search**: filter entries by message, level, date, or stacktrace content
+- **Paged loading**: the newest entries load first and older ones arrive a page at a time as you scroll up, so a log of hundreds of megabytes opens as quickly as a small one
+- **Search**: filter the loaded entries by message, level, date, or stacktrace content
 - **Expandable entries**: click any entry to expand and see the full detail and stacktrace
 - **Auto-refresh**: polls every 5 seconds while the tab is active, keeping the expanded entry open
 - **Color-coded levels**: entries are color-coded by severity (red for ERROR/CRITICAL/EMERGENCY/ALERT, yellow for WARNING, blue for INFO/NOTICE, grey for DEBUG)

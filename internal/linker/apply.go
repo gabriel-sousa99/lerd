@@ -2,13 +2,17 @@ package linker
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/certs"
 	"github.com/gabriel-sousa99/lerd/internal/config"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
+	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
+	"github.com/gabriel-sousa99/lerd/internal/plugins"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/siteops"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 // fpmImageExists is a seam so tests can decide a version's image is present
@@ -17,11 +21,20 @@ import (
 // image was never built.
 var fpmImageExists = podman.FPMImageExists
 
+// fpmRunning reports whether a version's FPM is up. An image alone is not enough:
+// removing a version keeps its image, and a stopped FPM has nothing to exec into.
+var fpmRunning = func(version string) bool {
+	status, _ := podman.UnitStatus(podman.FPMUnitName(version))
+	return status == "active"
+}
+
 // Deps are the side effects a link needs that live above this package. A nil
 // field means the caller cannot do that thing, and the step is skipped.
 type Deps struct {
 	// EnsureFPMQuadlet builds a PHP version's image and unit.
 	EnsureFPMQuadlet func(version string) error
+	// EnsureNode installs the Node version the site needs when it is missing.
+	EnsureNode func(site config.Site, r Reporter) error
 	// ReconcileRuntimeQuadlets clears a per-site FrankenPHP or custom-FPM unit
 	// the site no longer uses.
 	ReconcileRuntimeQuadlets func(site config.Site)
@@ -67,11 +80,26 @@ func Apply(plan *Plan, p Policy, d Deps, r Reporter) (*Result, error) {
 	if plan.FrankenPHPDeclined {
 		r.Line(fmt.Sprintf("FrankenPHP has no PHP %s image; linking as FPM instead", plan.Site.PHPVersion))
 	}
+	if err := webserver.RefuseContainerSite(plan.Site); err != nil {
+		return res, err
+	}
 	if err := offerBetterPHP(plan, p, d, r); err != nil {
 		return res, err
 	}
 	if plan.Mode == ModeHostProxy {
 		if err := gateProxyCommand(plan, p, r); err != nil {
+			return res, err
+		}
+	}
+
+	// Before anything is registered: the watcher acts on a registered site at
+	// once, starting its worktrees and workers on a version still being built.
+	if err := ensureServableFPMImage(plan, plan.Site, p, d, r); err != nil {
+		return res, err
+	}
+
+	if d.EnsureNode != nil {
+		if err := d.EnsureNode(plan.Site, r); err != nil {
 			return res, err
 		}
 	}
@@ -91,12 +119,13 @@ func Apply(plan *Plan, p Policy, d Deps, r Reporter) (*Result, error) {
 	}
 	if p.ProjectWrites {
 		cfg, _ := config.LoadGlobal()
-		_ = config.SyncProjectDomains(plan.Dir, site.Domains, cfg.DNS.TLD)
+		syncDomains(plan, site, p, cfg.DNS.TLD)
+		ExcludeLocalOverride(plan.Dir)
 		// A custom-FPM site takes its version from the Containerfile and a
 		// proxied site has none, so neither has a version the file should pin.
 		if !site.IsCustomContainer() && !site.IsHostProxy() {
 			_ = config.SyncProjectFrameworkVersion(site.Framework, plan.Dir)
-			_ = siteops.PinPHPVersionFile(plan.Dir, site.PHPVersion)
+			pinProjectPHPVersion(plan.Dir, site.PHPVersion)
 		}
 	}
 
@@ -110,6 +139,7 @@ func Apply(plan *Plan, p Policy, d Deps, r Reporter) (*Result, error) {
 	if d.SyncIDEDataSource != nil {
 		res.WroteIDEDataSource = d.SyncIDEDataSource(site.Path)
 	}
+	plugins.Emit(plugins.EventSiteLinked, plugins.SitePayload(&site))
 	return res, nil
 }
 
@@ -117,8 +147,6 @@ func Apply(plan *Plan, p Policy, d Deps, r Reporter) (*Result, error) {
 // its certificate. The certificate is a separate step from the runtime so
 // mkcert's work gets its own line rather than being buried in the runtime's.
 func provision(plan *Plan, site config.Site, p Policy, d Deps, r Reporter) error {
-	ensureServableFPMImage(plan, site, p, d, r)
-
 	label, detail := provisionLabels(plan, site, r)
 
 	unsecured := site
@@ -150,7 +178,7 @@ func provision(plan *Plan, site config.Site, p Policy, d Deps, r Reporter) error
 	// the finisher above only reloaded the plain-HTTP config, so without this
 	// the site keeps serving the deleted HTTP vhost from nginx's memory. Retry:
 	// a concurrent cert reissue can briefly race the swap.
-	if err := nginx.ReloadWithRetry(10 * time.Second); err != nil {
+	if err := webserver.ReloadWithRetry(10 * time.Second); err != nil {
 		cert.Fail(err)
 		return err
 	}
@@ -179,31 +207,38 @@ func finish(plan *Plan, site config.Site, p Policy) error {
 	}
 }
 
-// ensureServableFPMImage makes the selected version's image exist before the
-// shared FPM unit is (re)started, so a link onto a version this machine never
-// built serves instead of answering 502. The other modes build their own
-// per-site image in their finisher. On a build lerd cannot run here, or one that
-// fails, the site stays registered and the user is told the single command that
-// makes it serve, rather than being left on a silent 502.
-func ensureServableFPMImage(plan *Plan, site config.Site, p Policy, d Deps, r Reporter) {
-	if plan.Mode != ModeFPM || fpmImageExists(site.PHPVersion) {
-		return
+// ensureServableFPMImage makes sure the shared FPM a link needs is built and up;
+// other modes build their own image later. Where builds are withheld it only warns;
+// a failure stops the link, since setup would go on with no PHP to run.
+func ensureServableFPMImage(plan *Plan, site config.Site, p Policy, d Deps, r Reporter) error {
+	if plan.Mode != ModeFPM {
+		return nil
 	}
-	rebuildHint := fmt.Sprintf("PHP %s is not built, so %s will answer 502 until you run 'lerd php:rebuild %s'",
-		site.PHPVersion, site.Name, site.PHPVersion)
-	// The watcher's unattended sweep withholds image builds; naming the command
-	// keeps it honest rather than silently registering a 502.
-	if !p.ImageBuild || d.EnsureFPMQuadlet == nil {
-		r.Warn("%s", rebuildHint)
-		return
+	built := fpmImageExists(site.PHPVersion)
+	if built && fpmRunning(site.PHPVersion) {
+		return nil
 	}
-	step := r.Step("building PHP " + site.PHPVersion + " image (first use)")
+	// Without a builder, naming the command keeps it honest rather than silently
+	// registering a 502.
+	if !built && (!p.ImageBuild || d.EnsureFPMQuadlet == nil) {
+		r.Warn("PHP %s is not built, so %s will answer 502 until you run 'lerd php:rebuild %s'",
+			site.PHPVersion, site.Name, site.PHPVersion)
+		return nil
+	}
+	if d.EnsureFPMQuadlet == nil {
+		return nil
+	}
+	label := "building PHP " + site.PHPVersion + " image (first use)"
+	if built {
+		label = "starting PHP " + site.PHPVersion
+	}
+	step := r.Step(label)
 	if err := d.EnsureFPMQuadlet(site.PHPVersion); err != nil {
 		step.Fail(err)
-		r.Warn("%s", rebuildHint)
-		return
+		return fmt.Errorf("bringing up PHP %s, which %s needs: %w", site.PHPVersion, site.Name, err)
 	}
 	step.OK("")
+	return nil
 }
 
 // provisionLabels names the provisioning step and its result for a mode.
@@ -301,4 +336,35 @@ func gateProxyCommand(plan *Plan, p Policy, r Reporter) error {
 // phpNodeDetail is the result line shared by the two PHP runtimes.
 func phpNodeDetail(site config.Site, r Reporter) string {
 	return "php " + r.Val(site.PHPVersion) + " · node " + r.Val(site.NodeVersion) + " · nginx vhost written"
+}
+
+// syncDomains writes the site's domains back into .lerd.yaml when the project
+// declares its own or the user asked for a name. The domain a link derives from
+// the directory needs no record, and writing it only dirtied the committed file.
+func syncDomains(plan *Plan, site config.Site, p Policy, tld string) {
+	declared := plan.Project != nil && len(plan.Project.Domains) > 0
+	if !declared && p.Name == "" {
+		return
+	}
+	_ = config.SyncProjectDomains(plan.Dir, site.Domains, tld)
+}
+
+// ExcludeLocalOverride keeps a hand-written .lerd.local.yaml out of git status,
+// as lerd's own writes of it already do. A missing file or a directory outside
+// a repository is left alone.
+func ExcludeLocalOverride(dir string) {
+	if _, err := os.Stat(filepath.Join(dir, config.LocalOverrideFile)); err != nil {
+		return
+	}
+	_ = gitpkg.ExcludeLocalOverride(dir)
+}
+
+// pinProjectPHPVersion writes the served version into .php-version unless the
+// untracked .lerd.local.yaml owns it: that pin is this machine's alone, and
+// writing it into a committed file would leak it into the repository.
+func pinProjectPHPVersion(dir, version string) {
+	if owned, _ := config.LocalOverrideOwns(dir, "php_version"); owned {
+		return
+	}
+	_ = siteops.PinPHPVersionFile(dir, version)
 }

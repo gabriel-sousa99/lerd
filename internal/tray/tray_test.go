@@ -5,6 +5,8 @@ package tray
 import (
 	"bytes"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -86,5 +88,137 @@ func TestLerdBin_PrefersLookPathHit(t *testing.T) {
 
 	if got := lerdBin(); got != "/opt/from-path/lerd" {
 		t.Errorf("lerdBin() = %q, want LookPath result", got)
+	}
+}
+
+// macOS has none of the Linux terminals the tray tries, so the update item did
+// nothing there. It now asks lerd-ui, which opens Terminal or iTerm. Issue #2414.
+func TestOpenUpdateTerminal_FallsBackToLerdUI(t *testing.T) {
+	var gotMethod, gotCSRF string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/lerd/update-terminal" {
+			http.NotFound(w, r)
+			return
+		}
+		gotMethod, gotCSRF = r.Method, r.Header.Get("X-Lerd-CSRF")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	prevBase, prevLook := apiBase, lookPathFn
+	t.Cleanup(func() { apiBase, lookPathFn = prevBase, prevLook })
+	apiBase = srv.URL
+	lookPathFn = func(string) (string, error) { return "", exec.ErrNotFound }
+
+	openUpdateTerminal("9.9.9")
+	if gotMethod != http.MethodPost || gotCSRF == "" {
+		t.Errorf("lerd-ui got method %q csrf %q, want a POST carrying the CSRF header", gotMethod, gotCSRF)
+	}
+}
+
+// A failure is written to the tray's log instead of vanishing.
+func TestOpenUpdateTerminal_LogsWhenNothingOpens(t *testing.T) {
+	prevLook, prevUI, prevW := lookPathFn, uiUpdateTerminal, lerdBinWarnW
+	t.Cleanup(func() { lookPathFn, uiUpdateTerminal, lerdBinWarnW = prevLook, prevUI, prevW })
+	lookPathFn = func(string) (string, error) { return "", exec.ErrNotFound }
+	uiUpdateTerminal = func() error { return errors.New("no terminal emulator found") }
+	var log bytes.Buffer
+	lerdBinWarnW = &log
+
+	openUpdateTerminal("9.9.9")
+	if !strings.Contains(log.String(), "no terminal emulator found") {
+		t.Errorf("log = %q, want the reason nothing opened", log.String())
+	}
+}
+
+// The tray asks lerd-ui to start or stop rather than running `lerd start` in
+// its own process group: the start relaunches the tray, and as the tray's child
+// it was killed along with it, leaving no tray at all.
+func TestLifecycleViaUI_PostsToTheDaemon(t *testing.T) {
+	var gotPath, gotCSRF string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			gotPath, gotCSRF = r.URL.Path, r.Header.Get("X-Lerd-CSRF")
+		}
+		w.Write([]byte(`{"phase":"done"}` + "\n"))
+	}))
+	defer srv.Close()
+	prev := apiBase
+	apiBase = srv.URL
+	t.Cleanup(func() { apiBase = prev })
+
+	if reached, err := lifecycleViaUI("start"); !reached || err != nil {
+		t.Fatalf("reached %v err %v, want a reached daemon and no error", reached, err)
+	}
+	if gotPath != "/api/lerd/start" || gotCSRF != "1" {
+		t.Errorf("posted %q with csrf %q", gotPath, gotCSRF)
+	}
+}
+
+func TestLifecycleViaUI_ReportsAnUnreachableDaemon(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	prev := apiBase
+	apiBase = srv.URL
+	t.Cleanup(func() { apiBase = prev })
+
+	if reached, _ := lifecycleViaUI("stop"); reached {
+		t.Error("an unreachable daemon must leave the command to the CLI")
+	}
+}
+
+// A start that streams a failed event, or a stop that answers ok:false, is a
+// failure: the tray must not go on to show the state it asked for.
+func TestLifecycleViaUI_CarriesTheDaemonsFailureBack(t *testing.T) {
+	for _, body := range []string{
+		`{"phase":"step","step":"units"}` + "\n" + `{"phase":"failed","error":"nginx would not start"}` + "\n",
+		`{"ok":false,"error":"podman is not running"}`,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Write([]byte(body))
+		}))
+		prev := apiBase
+		apiBase = srv.URL
+		reached, err := lifecycleViaUI("start")
+		apiBase = prev
+		srv.Close()
+		if !reached || err == nil {
+			t.Errorf("body %q: reached %v err %v, want the failure reported", body, reached, err)
+		}
+	}
+}
+
+// lerd update restarts the tray, and systemd kills everything in the tray's unit
+// with it, so a terminal the tray started itself took the update down too. The
+// tray hands the update to lerd-ui first, which opens it in a scope of its own.
+func TestOpenUpdateTerminal_AsksLerdUIEvenWithALocalTerminal(t *testing.T) {
+	prevLook, prevStart, prevUI := lookPathFn, startCmdFn, uiUpdateTerminal
+	t.Cleanup(func() { lookPathFn, startCmdFn, uiUpdateTerminal = prevLook, prevStart, prevUI })
+	lookPathFn = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+	var started []string
+	startCmdFn = func(name string, _ ...string) error { started = append(started, name); return nil }
+	asked := false
+	uiUpdateTerminal = func() error { asked = true; return nil }
+
+	openUpdateTerminal("9.9.9")
+	if !asked {
+		t.Error("lerd-ui was not asked to open the update terminal")
+	}
+	if len(started) != 0 {
+		t.Errorf("the tray started %v itself, inside its own unit", started)
+	}
+}
+
+// With lerd-ui down there is no one else to ask, so the tray opens a terminal itself.
+func TestOpenUpdateTerminal_OpensLocallyWhenLerdUIIsDown(t *testing.T) {
+	prevLook, prevStart, prevUI := lookPathFn, startCmdFn, uiUpdateTerminal
+	t.Cleanup(func() { lookPathFn, startCmdFn, uiUpdateTerminal = prevLook, prevStart, prevUI })
+	lookPathFn = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+	var started []string
+	startCmdFn = func(name string, _ ...string) error { started = append(started, name); return nil }
+	uiUpdateTerminal = func() error { return errors.New("connection refused") }
+
+	openUpdateTerminal("9.9.9")
+	if len(started) != 1 {
+		t.Errorf("started %v, want one local terminal", started)
 	}
 }

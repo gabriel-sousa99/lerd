@@ -57,16 +57,16 @@ func runNodeManage(_ *cobra.Command, _ []string) error {
 	return nil
 }
 
-// NewNodeManagerCmd returns the node:manager command, which reports or switches
-// the Node version manager lerd drives ("fnm" or "nvm"). Switching persists the
-// choice and, when lerd is managing Node, rewrites the shims, ensures a default
-// version, and re-syncs host workers so the new manager takes effect at once.
+// NewNodeManagerCmd reports or switches the Node version manager lerd drives. A
+// switch rewrites the shims, ensures a default version and re-syncs host workers
+// when lerd is managing Node.
 func NewNodeManagerCmd() *cobra.Command {
+	managers := nodeDet.Selectable()
 	return &cobra.Command{
-		Use:       "node:manager [fnm|nvm]",
+		Use:       "node:manager [" + strings.Join(managers, "|") + "]",
 		Short:     "Show or switch the Node version manager lerd drives",
 		Args:      cobra.MaximumNArgs(1),
-		ValidArgs: []string{"fnm", "nvm"},
+		ValidArgs: managers,
 		RunE:      runNodeSetManager,
 	}
 }
@@ -89,31 +89,37 @@ func runNodeSetManager(_ *cobra.Command, args []string) error {
 	}
 
 	target := args[0]
-	if target != "fnm" && target != "nvm" {
-		return fmt.Errorf("unknown manager %q — use 'fnm' or 'nvm'", target)
+	if err := nodeDet.CheckSelectable(target); err != nil {
+		return err
 	}
-	if target == current {
+	// A mise that is only the default may not be installed yet, so it goes on, and
+	// so does an fnm this terminal finds somewhere new.
+	moved := target == "fnm" && nodeDet.RecordFnm(cfg)
+	if target == current && !moved && nodeDet.ManagerByName(target).Available() {
 		feedback.Begin()
 		feedback.Line("already using " + feedback.Val(target))
 		return nil
 	}
 
 	feedback.Begin()
-	// Fetch fnm on demand when switching back after an nvm-only install that
-	// never downloaded it. Keeps the nvm path lean while leaving a way home.
-	if target == "fnm" && !nodeDet.ManagerByName("fnm").Available() {
-		step := feedback.Start("downloading fnm")
-		if err := ensureFnmBinary(os.Stdout); err != nil {
+	// mise is installed only when the host has none, so a user's own copy stays
+	// the one lerd drives.
+	if target == "mise" && !nodeDet.ManagerByName("mise").Available() {
+		step := feedback.Start("installing mise")
+		if err := ensureMiseBinary(os.Stdout); err != nil {
 			step.Fail(err)
-			return fmt.Errorf("fnm download: %w", err)
+			return fmt.Errorf("mise install: %w", err)
 		}
 		step.OK("")
 	}
 	if !nodeDet.ManagerByName(target).Available() {
-		if target == "nvm" {
+		switch target {
+		case "nvm":
 			return fmt.Errorf("nvm not found — install it first (https://github.com/nvm-sh/nvm)")
+		case "mise":
+			return fmt.Errorf("mise not found — install failed; check your network and retry")
 		}
-		return fmt.Errorf("fnm not found — download failed; check your network and retry")
+		return fmt.Errorf("%s not found", target)
 	}
 
 	cfg.SetNodeManager(target)
@@ -128,6 +134,7 @@ func runNodeSetManager(_ *cobra.Command, args []string) error {
 
 	// Only rewrite shims/workers when lerd is actually managing Node; otherwise
 	// the choice is just persisted and applies whenever management is enabled.
+	carried := true
 	if lerdManagesNode() {
 		step := feedback.Start("updating Node PATH shims for " + target)
 		if err := addShellShims(true); err != nil {
@@ -135,21 +142,65 @@ func runNodeSetManager(_ *cobra.Command, args []string) error {
 			return fmt.Errorf("writing shims: %w", err)
 		}
 		step.OK("")
+		carried = carryNodeVersions(nodeDet.ManagerByName(current), nodeDet.ManagerByName(target))
 		ensureDefaultNode()
 		regenerateHostWorkers()
+	} else if moved {
+		regenerateHostWorkers()
+	}
+	// Last, and only once every version made it across: the old fnm is what the
+	// versions were read from, and a site pinning one that did not carry still
+	// needs it.
+	if target == "mise" && carried {
+		removeFnmBinary()
 	}
 	feedback.Done("Node version manager set to " + feedback.Val(target))
 	return nil
 }
 
+// carryNodeVersions installs under the new manager every Node major the old one
+// could run, so a switch does not silently take versions away from sites that
+// pin them. Reports whether everything made it across.
+func carryNodeVersions(from, to nodeDet.Manager) bool {
+	if !from.Available() {
+		return true
+	}
+	ok := true
+	for _, v := range missingMajors(from.List(), to.List()) {
+		step := feedback.Start("installing Node " + v + " under " + to.Name())
+		if err := to.Install(v); err != nil {
+			step.Fail(err)
+			ok = false
+			continue
+		}
+		step.OK("")
+	}
+	return ok
+}
+
+// missingMajors is the majors in from that to does not have, in from's order.
+func missingMajors(from, to []string) []string {
+	have := make(map[string]bool, len(to))
+	for _, v := range to {
+		have[v] = true
+	}
+	var out []string
+	for _, v := range from {
+		if !have[v] {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 // NewNodeUnmanageCmd returns the node:unmanage command, which removes lerd's
-// node shims and, when lerd owns the version manager (fnm), the Node binaries it
+// node shims and, when lerd owns the version manager, the Node binaries it
 // installed — leaving a clean system so the user can rely on bun or their own
 // system Node.
 func NewNodeUnmanageCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "node:unmanage",
-		Short: "Stop managing Node.js: remove lerd's node shims and fnm-installed versions",
+		Short: "Stop managing Node.js: remove lerd's node shims",
 		Args:  cobra.NoArgs,
 		RunE:  runNodeUnmanage,
 	}
@@ -176,10 +227,8 @@ func persistNodeManaged(managed bool) {
 var fnmVersionRe = regexp.MustCompile(`v\d+\.\d+\.\d+`)
 
 func runNodeUnmanage(_ *cobra.Command, _ []string) error {
-	// Uninstall every fnm-managed Node version so no stale binaries linger, but
-	// only when lerd owns the manager. fnm is bundled by lerd, so its versions
-	// are lerd's to remove; a user-installed nvm and its versions belong to the
-	// user and must be left untouched — we only drop lerd's shims for those.
+	// Uninstall the versions of an fnm lerd installed, so no stale binaries linger. A
+	// user's own nvm or fnm keeps its versions: only lerd's shims go.
 	if nodeDet.Active().Name() == "fnm" {
 		fnmPath := filepath.Join(config.BinDir(), "fnm")
 		if _, err := os.Stat(fnmPath); err == nil {
@@ -277,7 +326,7 @@ func RegenerateHostWorkersForSite(s config.Site) {
 	// are exactly the npm-on-host commands that should switch to bun.
 	if s.IsHostProxy() {
 		if proj.Proxy != nil {
-			if w, ok := hostProxyWorker(proj.Proxy); ok {
+			if w, ok := hostProxyWorker(liveProxy(s, proj.Proxy)); ok {
 				regenerateWorkerUnit(s.Name, s.Path, "", hostProxyWorkerName, w, hostProxyWorkerUnit(s.Name))
 			}
 		}
@@ -326,7 +375,7 @@ func regenerateWorktreeHostWorkers(site *config.Site, fw *config.Framework, phpV
 		return
 	}
 	for _, wt := range wts {
-		if wt.Path == site.Path {
+		if config.SamePath(wt.Path, site.Path) {
 			continue // the main checkout, handled by the caller
 		}
 		wtBase := config.WorktreeUnitSlug(filepath.Base(wt.Path))

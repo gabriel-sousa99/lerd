@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/services"
 	"github.com/gabriel-sousa99/lerd/internal/version"
@@ -124,6 +125,11 @@ func collectBugReport(w io.Writer, logLines int, anon *anonymizer, filter *logFi
 	section(w, "Network")
 	dumpNetwork(w)
 
+	if platform.Current.WindowsSide {
+		section(w, "WSL")
+		dumpWSL(w, logLines)
+	}
+
 	section(w, "Environment")
 	dumpEnvironment(w)
 }
@@ -148,19 +154,7 @@ func writeBugReportHeader(w io.Writer, anon *anonymizer) {
 	fmt.Fprintf(w, "lerd:       %s\n", version.String())
 	fmt.Fprintf(w, "OS:         %s/%s\n", runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(w, "Go runtime: %s\n", runtime.Version())
-	if runtime.GOOS == "linux" {
-		if name := readOSRelease(); name != "" {
-			fmt.Fprintf(w, "Distro:     %s\n", name)
-		}
-		if out, err := exec.Command("uname", "-r").Output(); err == nil {
-			fmt.Fprintf(w, "Kernel:     %s\n", strings.TrimSpace(string(out)))
-		}
-	}
-	if runtime.GOOS == "darwin" {
-		if out, err := exec.Command("sw_vers", "-productVersion").Output(); err == nil {
-			fmt.Fprintf(w, "macOS:      %s\n", strings.TrimSpace(string(out)))
-		}
-	}
+	writeHostDetails(w)
 }
 
 func section(w io.Writer, title string) {
@@ -409,7 +403,7 @@ func dumpContainers(w io.Writer) {
 }
 
 func dumpServiceLogs(w io.Writer, n int, filter *logFilter) {
-	if runtime.GOOS != "linux" {
+	if platform.Current.UsesMachineVM {
 		fmt.Fprintln(w, "(skipped: journalctl is Linux-only)")
 		return
 	}
@@ -480,7 +474,7 @@ func dumpNetwork(w io.Writer) {
 	fmt.Fprintln(w)
 
 	fmt.Fprintln(w, "── host gateway probe (host.containers.internal)")
-	if !services.Mgr.IsActive("lerd-nginx") || !services.Mgr.IsActive("lerd-ui") {
+	if !services.Mgr.IsActive(podman.WebServerUnit) || !services.Mgr.IsActive("lerd-ui") {
 		fmt.Fprintln(w, "skipped: lerd-nginx and/or lerd-ui not running")
 	} else if ip := podman.DetectHostGatewayIPProbeOnly(); ip != "" {
 		fmt.Fprintf(w, "reachable via %s\n", ip)
@@ -733,13 +727,14 @@ func tldSuffix(domain string) string {
 // help debug lerd itself. State for preset services still appears in the
 // unit-state and container tables.
 var lerdInfraUnits = map[string]struct{}{
-	"lerd-nginx":     {},
-	"lerd-ui":        {},
-	"lerd-watcher":   {},
-	"lerd-dns":       {},
-	"lerd-tray":      {},
-	"lerd-autostart": {},
-	"lerd-fpm-init":  {},
+	podman.WebServerUnit: {},
+	"lerd-ui":            {},
+	"lerd-watcher":       {},
+	"lerd-supervisor":    {},
+	"lerd-dns":           {},
+	"lerd-tray":          {},
+	"lerd-autostart":     {},
+	"lerd-fpm-init":      {},
 }
 
 // isContentUnit reports whether logs for this unit should be skipped.

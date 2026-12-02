@@ -34,7 +34,7 @@ func runComposer(args []string) error {
 		return err
 	}
 	phpArgs := append([]string{composer.PharPath()}, args...)
-	code, runErr := RunPHPCaptureEnv(cwd, phpArgs, []string{composer.ProcessTimeoutEnv()})
+	code, runErr := RunPHPCaptureEnv(cwd, phpArgs, composer.Env(cwd))
 
 	// Sync regardless of composer exit status, so a `composer global remove`
 	// that fails partway still cleans up wrappers whose source bin is gone.
@@ -52,19 +52,9 @@ func runComposer(args []string) error {
 	return nil
 }
 
-// composerHomeDir resolves composer's own home, honouring COMPOSER_HOME and
-// XDG. It is a composer project like any other: the manifest and lock naming
-// what `composer global require` installed live here.
+// composerHomeDir is composer's own home, resolved the way composer does.
 func composerHomeDir() string {
-	if v := os.Getenv("COMPOSER_HOME"); v != "" {
-		return v
-	}
-	home, _ := os.UserHomeDir()
-	xdg := os.Getenv("XDG_CONFIG_HOME")
-	if xdg == "" {
-		xdg = filepath.Join(home, ".config")
-	}
-	return filepath.Join(xdg, "composer")
+	return composer.HomeDir()
 }
 
 // composerGlobalBinDir resolves the directory where composer drops binaries

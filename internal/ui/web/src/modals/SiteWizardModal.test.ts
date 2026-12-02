@@ -129,6 +129,52 @@ describe('SiteWizardModal', () => {
     expect(boxes[1].checked).toBe(false);
   });
 
+  it('names the picked directory once while browsing', async () => {
+    render(SiteWizardModal);
+    await fireEvent.click(await screen.findByText('Link an existing project'));
+    await fireEvent.click(await screen.findByText('acme'));
+    expect(await screen.findAllByText('/home/u/acme')).toHaveLength(1);
+  });
+
+  it('opens the next link in the folder it was told to remember', async () => {
+    const first = render(SiteWizardModal);
+    await fireEvent.click(await screen.findByText('Link an existing project'));
+    await fireEvent.click(await screen.findByText('acme'));
+    await fireEvent.click(screen.getByText('Start here next time'));
+    await fireEvent.click(screen.getByText('Link This Directory'));
+    await screen.findByText('PHP version');
+    first.unmount();
+    localStorage.removeItem('lerd.siteWizard');
+
+    browseDir.mockClear();
+    render(SiteWizardModal);
+    await fireEvent.click(await screen.findByText('Link an existing project'));
+    await waitFor(() => expect(browseDir).toHaveBeenCalledWith('/home/u'));
+    expect(screen.getByLabelText('Start here next time')).toHaveProperty('checked', true);
+  });
+
+  it('falls back to home when the remembered folder is gone', async () => {
+    localStorage.setItem('lerd.siteWizard.sitesFolder', '/home/u/gone');
+    browseDir.mockImplementation(async (dir: string) =>
+      dir === '/home/u/gone'
+        ? { error: 'no such directory' }
+        : { current: dir || '/home/u', dirs: [{ name: 'acme', path: (dir || '/home/u') + '/acme' }] }
+    );
+    render(SiteWizardModal);
+    await fireEvent.click(await screen.findByText('Link an existing project'));
+    expect(await screen.findByText('acme')).toBeTruthy();
+    expect(localStorage.getItem('lerd.siteWizard.sitesFolder')).toBeNull();
+  });
+
+  it('starts at home when nothing is remembered', async () => {
+    render(SiteWizardModal);
+    await fireEvent.click(await screen.findByText('Link an existing project'));
+    await fireEvent.click(await screen.findByText('acme'));
+    await fireEvent.click(screen.getByText('Link This Directory'));
+    await screen.findByText('PHP version');
+    expect(localStorage.getItem('lerd.siteWizard.sitesFolder')).toBeNull();
+  });
+
   it('runs the selected setup steps one at a time', async () => {
     render(SiteWizardModal);
     await fireEvent.click(await screen.findByText('Link an existing project'));
@@ -362,6 +408,66 @@ describe('SiteWizardModal', () => {
     await fireEvent.click(screen.getByText('Skip setup'));
 
     await waitFor(() => expect(goToTab).toHaveBeenCalledWith('sites', 'acme.test'));
+  });
+
+  // No step is ever required, so a list with nothing ticked just finishes.
+  it('offers only finishing while no setup step is ticked', async () => {
+    sites.set([{ domain: 'acme.test', path: '/home/u/acme' } as never]);
+    setupSteps.mockResolvedValue([{ label: 'lerd mcp:inject', enabled: false, optional: false }]);
+    localStorage.setItem('lerd.siteWizard', JSON.stringify({ step: 'setup', dir: '/home/u/acme' }));
+
+    render(SiteWizardModal);
+    await screen.findByText('lerd mcp:inject');
+
+    expect(screen.queryByText('Run setup')).toBeNull();
+    expect(screen.queryByText('Skip setup')).toBeNull();
+    await fireEvent.click(screen.getByText('lerd mcp:inject'));
+    expect(await screen.findByText('Run setup')).toBeTruthy();
+    expect(screen.getByText('Skip setup')).toBeTruthy();
+    await fireEvent.click(screen.getByText('lerd mcp:inject'));
+
+    await fireEvent.click(await screen.findByText('View in Dashboard'));
+    await waitFor(() => expect(goToTab).toHaveBeenCalledWith('sites', 'acme.test'));
+  });
+
+  // The wizard's own button lands on the site's page in the dashboard, so a
+  // second one opens the site itself, on https once it is secured (#2710).
+  it('opens the finished site in the browser and lands on its page', async () => {
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+    sites.set([{ name: 'acme', domain: 'acme.test', path: '/home/u/acme', tls: true } as never]);
+    setupSteps.mockResolvedValue([{ label: 'lerd mcp:inject', enabled: false, optional: false }]);
+    localStorage.setItem('lerd.siteWizard', JSON.stringify({ step: 'setup', dir: '/home/u/acme' }));
+
+    render(SiteWizardModal);
+    await fireEvent.click(await screen.findByText('Open in browser'));
+
+    expect(open).toHaveBeenCalledWith('https://acme.test', '_blank', 'noopener');
+    await waitFor(() => expect(goToTab).toHaveBeenCalledWith('sites', 'acme.test'));
+    open.mockRestore();
+  });
+
+  it('offers both ways out once setup has run', async () => {
+    sites.set([{ name: 'acme', domain: 'acme.test', path: '/home/u/acme' } as never]);
+    localStorage.setItem('lerd.siteWizard', JSON.stringify({ step: 'setup', dir: '/home/u/acme' }));
+
+    render(SiteWizardModal);
+    await screen.findByText('composer install');
+    await fireEvent.click(screen.getByText('Run setup'));
+
+    expect(await screen.findByText('Site ready')).toBeTruthy();
+    expect(screen.getByText('Open in browser')).toBeTruthy();
+    expect(screen.getByText('View in Dashboard')).toBeTruthy();
+  });
+
+  // A paused site serves its landing page, so the tiles offer no browser link.
+  it('offers no browser button for a paused site', async () => {
+    sites.set([{ name: 'acme', domain: 'acme.test', path: '/home/u/acme', paused: true } as never]);
+    setupSteps.mockResolvedValue([{ label: 'lerd mcp:inject', enabled: false, optional: false }]);
+    localStorage.setItem('lerd.siteWizard', JSON.stringify({ step: 'setup', dir: '/home/u/acme' }));
+
+    render(SiteWizardModal);
+    expect(await screen.findByText('View in Dashboard')).toBeTruthy();
+    expect(screen.queryByText('Open in browser')).toBeNull();
   });
 
   // A directory that already is a site has nothing left to ask. Walking the

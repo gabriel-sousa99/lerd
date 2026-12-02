@@ -1,11 +1,12 @@
 package cli
 
 import (
+	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/gabriel-sousa99/lerd/internal/podman"
+	"github.com/gabriel-sousa99/lerd/internal/serviceops"
 )
 
 // serviceReadyTimeout bounds how long a start waits for an engine to accept
@@ -15,7 +16,7 @@ const serviceReadyTimeout = 30 * time.Second
 
 // nonEngineUnits are started alongside the engines but answer no readiness
 // probe, so waiting on them would add latency to every start for nothing.
-var nonEngineUnits = map[string]bool{"lerd-ui": true, "lerd-watcher": true, "lerd-nginx": true, "lerd-dns": true}
+var nonEngineUnits = map[string]bool{"lerd-ui": true, "lerd-watcher": true, "lerd-supervisor": true, podman.WebServerUnit: true, "lerd-dns": true}
 
 // serviceNamesForReadiness turns the started unit list into the service names
 // worth probing: the engines, without the daemons and timers that have nothing
@@ -47,7 +48,7 @@ func waitServicesReady(units []string, timeout time.Duration) {
 		wg.Add(1)
 		go func(service string) {
 			defer wg.Done()
-			_ = podman.WaitReady(service, timeout)
+			_ = serviceops.WaitReady(service, timeout)
 		}(n)
 	}
 	wg.Wait()

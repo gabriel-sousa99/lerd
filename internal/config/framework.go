@@ -6,12 +6,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/gabriel-sousa99/lerd/internal/envfile"
 	"gopkg.in/yaml.v3"
 )
 
@@ -49,10 +51,16 @@ type Framework struct {
 	// with, a plain hex literal; anything else is dropped rather than reaching
 	// the page as CSS. Declared per version file since that is the only YAML a
 	// framework has, but it describes the family, so every version repeats it.
-	Color     string          `yaml:"color,omitempty"`
+	Color string `yaml:"color,omitempty"`
+	// BasedOn names the framework this one is built on, whose detect rules a
+	// project of this one matches too; detection prefers this one over it.
+	BasedOn   string          `yaml:"based_on,omitempty"`
 	PHP       FrameworkPHP    `yaml:"php,omitempty"`
 	Detect    []FrameworkRule `yaml:"detect,omitempty"`
 	PublicDir string          `yaml:"public_dir"`
+	// DevServer says the project is served by its own dev server on the host
+	// rather than by PHP. It is what init offers; .lerd.yaml's proxy: decides.
+	DevServer *FrameworkDevServer `yaml:"dev_server,omitempty"`
 	// SourceDirs overrides which project directories the activity watcher treats
 	// as source for idle-suspend (a save there keeps the site awake). When empty,
 	// config.DefaultSourceDirs applies. Paths are relative to the project root.
@@ -62,6 +70,17 @@ type Framework struct {
 	NPM        string                     `yaml:"npm,omitempty"`      // auto | true | false
 	Workers    map[string]FrameworkWorker `yaml:"workers,omitempty"`
 	Setup      []FrameworkSetupCmd        `yaml:"setup,omitempty"`
+	// Install is the command that installs a fresh project. It is a block of its
+	// own rather than a setup step: an older binary ignores it, where a step would
+	// be run as plain argv, or offered on a project that is already installed.
+	Install *FrameworkInstall `yaml:"install,omitempty"`
+	// SuggestServices are service presets the setup wizard offers for this
+	// framework, unticked, whether or not they are installed yet.
+	SuggestServices []ServiceSuggestion `yaml:"suggest_services,omitempty"`
+	// PackageServices are the suggest_services of the composer packages merged
+	// onto this definition. The wizard ticks these: the project requiring the
+	// package is evidence it uses them.
+	PackageServices []ServiceSuggestion `yaml:"-"`
 	// Worktree declares what a worktree needs beyond the seeded env file.
 	Worktree *FrameworkWorktree `yaml:"worktree,omitempty"`
 	// Commands are on-demand actions surfaced in the dashboard "Run command"
@@ -73,6 +92,10 @@ type Framework struct {
 	// refuses to start as root and lerd's containers are root, so WordPress
 	// declares --allow-root here rather than making every user type it.
 	VendorBinArgs map[string][]string `yaml:"vendor_bin_args,omitempty" json:"vendor_bin_args,omitempty"`
+	// VendorBinTools names the lerd tool standing in for a composer binary the
+	// project lacks, keyed by the binary's name, so lerd wp works without
+	// composer. Version and checksum come from lerd's tools manifest.
+	VendorBinTools map[string]string `yaml:"vendor_bin_tools,omitempty" json:"vendor_bin_tools,omitempty"`
 	// HostCommands names the console commands that must run on the host rather
 	// than in the container, and the binary that runs them. See HostCommand.
 	HostCommands []HostCommand `yaml:"host_commands,omitempty"`
@@ -83,6 +106,9 @@ type Framework struct {
 	// request with an error about an entity type it can no longer find. A
 	// framework declaring none is left alone.
 	CacheCommand string `yaml:"cache_command,omitempty"`
+	// Test is how the framework runs a project's tests, ahead of whatever the
+	// project's test packages declare.
+	Test *TestRunner `yaml:"test,omitempty" json:"test,omitempty"`
 	// Notifications turns off warnings that cannot apply to this framework.
 	Notifications *FrameworkNotifications `yaml:"notifications,omitempty"`
 	// Console is the console command to run (without 'php' prefix).
@@ -117,17 +143,24 @@ type Framework struct {
 	// Nginx, when set, declares extra server-block config the framework needs
 	// (Magento's /setup, /static, and /media handling). See FrameworkNginx.
 	Nginx *FrameworkNginx `yaml:"nginx,omitempty"`
+	// FrontController makes index.php the only script nginx hands to PHP: a
+	// URL naming any other .php file is rewritten onto it, for apps whose
+	// router owns those paths (GLPI 11). Plain data, so a project may set it.
+	FrontController bool `yaml:"front_controller,omitempty"`
 	// Requires names the service presets the framework cannot run without
 	// (Magento 2.4 has no MySQL catalog search engine, so it needs opensearch).
 	// Link installs and starts them; the doctor reports one that goes missing.
 	Requires []string `yaml:"requires,omitempty"`
 }
 
-// FrameworkDevtools declares engine-level capture seams. Jobs are the only kind
-// so far: one entry per method that runs a queued job, which the extension
-// observes and reports as processing then processed or failed.
+// FrameworkDevtools declares engine-level capture seams. Jobs are one method
+// per entry that runs a queued job, which the extension observes and reports as
+// processing then processed or failed. Captures are the seams whose kind is
+// declared per entry, for a library whose own call is the event (a ray() sent
+// to a debug app that is not running here).
 type FrameworkDevtools struct {
-	Jobs []DevtoolsSeam `yaml:"jobs,omitempty"`
+	Jobs     []DevtoolsSeam `yaml:"jobs,omitempty"`
+	Captures []DevtoolsSeam `yaml:"captures,omitempty"`
 }
 
 // DevtoolsSeam is one observed method. Exactly one of Class, Implements or
@@ -135,6 +168,9 @@ type FrameworkDevtools struct {
 // name comes from: "this" or "arg:N", each optionally with a ".method:getHook"
 // or ".prop:queue" accessor. An object with no accessor yields its class.
 type DevtoolsSeam struct {
+	// Kind is what the collector should make of the call, for a capture seam.
+	// Job seams leave it empty: the list they are declared in says what they are.
+	Kind       string `yaml:"kind,omitempty"`
 	Class      string `yaml:"class,omitempty"`
 	Implements string `yaml:"implements,omitempty"`
 	Extends    string `yaml:"extends,omitempty"`
@@ -162,6 +198,9 @@ type FrameworkNginx struct {
 	// Snippet is nginx config with three placeholders expanded before render:
 	// {{root}} (project root), {{public}} (document root), {{fpm}} (FPM container).
 	Snippet string `yaml:"snippet"`
+	// FastCGIParams are added to the site's PHP location, so PHP sees them as
+	// server variables. Values take the {{root}} and {{public}} placeholders.
+	FastCGIParams map[string]string `yaml:"fastcgi_params,omitempty"`
 }
 
 // ValidateNginxSnippet returns nil when s is balanced enough to splice into a
@@ -214,7 +253,7 @@ type FrameworkFrankenPHP struct {
 	// than rewriting WorkerEntrypoint in Go means the store stays the single
 	// source of truth for what runs; core only appends the platform polling
 	// flag on hosts where the container can't observe filesystem events (see
-	// ResolveFrankenPHPWorkerEntrypoint). Laravel sets it to the octane:start
+	// ResolveFrankenPHPWorkerEntrypoint). Laravel sets it to the octane:frankenphp
 	// command with --watch.
 	WorkerReloadEntrypoint []string `yaml:"worker_reload_entrypoint,omitempty"`
 	// SupportsWorker declares whether the framework ships a FrankenPHP worker
@@ -297,6 +336,13 @@ func (w FrameworkWorker) IsPerWorktree() bool {
 	return w.PerWorktree != nil && *w.PerWorktree
 }
 
+// RunsInWorktree reports whether the worker can run as a worktree's own unit.
+// A proxied worker needs its own port and route on the worktree's domain,
+// which only per_worktree workers get, so it otherwise stays on the parent.
+func (w FrameworkWorker) RunsInWorktree() bool {
+	return w.Proxy == nil || w.IsPerWorktree()
+}
+
 // WorkerDevServer names the dev server a worker starts, for a worker that
 // starts it through something else: a framework's own console command reaches
 // vite as surely as `npm run dev` does, and reading the command cannot tell.
@@ -327,6 +373,54 @@ type WorkerProxy struct {
 	// to the worker through PortEnvKey. For a server configured from .env, leave
 	// this empty and name the key it reads.
 	Port string `yaml:"port,omitempty"`
+	// Subdomain serves the worker on <subdomain>.<site primary domain>, the whole
+	// host proxied to its port, independently of any path.
+	Subdomain string `yaml:"subdomain,omitempty"`
+}
+
+var subdomainLabel = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+
+// ValidateSubdomainLabel accepts the labels a worktree branch sanitises to:
+// lowercase letters, digits and single inner hyphens, at most 50 characters.
+func ValidateSubdomainLabel(label string) error {
+	if len(label) > 50 || !subdomainLabel.MatchString(label) {
+		return fmt.Errorf("subdomain %q is not a valid host label (use lowercase letters, digits and hyphens)", label)
+	}
+	return nil
+}
+
+// WorkerSubdomainHosts returns the hosts the site's workers are served on
+// through a valid proxy subdomain, e.g. docs.app.test.
+func WorkerSubdomainHosts(s Site) []string {
+	fw, ok := GetFrameworkForDir(s.Framework, s.Path)
+	if !ok || !s.ServesWorkerSubdomains() {
+		return nil
+	}
+	var hosts []string
+	for _, np := range fw.DetectProxies(s.Path) {
+		if l := np.Proxy.Subdomain; l != "" && ValidateSubdomainLabel(l) == nil {
+			hosts = append(hosts, l+"."+s.PrimaryDomain())
+		}
+	}
+	return hosts
+}
+
+// FindSiteByHost is FindSiteByDomain that also resolves a worker's subdomain
+// host to its site, loading only definitions of sites the host sits under.
+func FindSiteByHost(host string) (*Site, error) {
+	if s, err := FindSiteByDomain(host); err == nil {
+		return s, nil
+	}
+	reg, err := LoadSites()
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range reg.Sites {
+		if strings.HasSuffix(host, "."+s.PrimaryDomain()) && slices.Contains(WorkerSubdomainHosts(s), host) {
+			return &s, nil
+		}
+	}
+	return nil, fmt.Errorf("site with host %q not found", host)
 }
 
 // OnHost reports whether the worker's server listens on the host rather than
@@ -375,6 +469,19 @@ type FrameworkWorktree struct {
 	// Commands are console commands run in the worktree once its env file and
 	// database are in place, e.g. Magento's app:config:import.
 	Commands []string `yaml:"commands,omitempty"`
+	// Migrations is the folder, relative to the project root, holding the
+	// schema migrations; comparing it across checkouts picks the database.
+	Migrations string `yaml:"migrations,omitempty"`
+	// WorkerEnv is written into the worktree's env file before one of its
+	// workers starts there, so a worktree queue stops taking the parent's jobs.
+	WorkerEnv *FrameworkWorktreeWorkerEnv `yaml:"worker_env,omitempty"`
+}
+
+// FrameworkWorktreeWorkerEnv names the workers that give a worktree its own
+// queue storage and the env values, with worktree placeholders, that do it.
+type FrameworkWorktreeWorkerEnv struct {
+	Workers []string          `yaml:"workers,omitempty"`
+	Env     map[string]string `yaml:"env,omitempty"`
 }
 
 type FrameworkSetupCmd struct {
@@ -382,6 +489,55 @@ type FrameworkSetupCmd struct {
 	Command string         `yaml:"command"`
 	Default bool           `yaml:"default,omitempty"`
 	Check   *FrameworkRule `yaml:"check,omitempty"` // only show when check passes (file exists or composer package installed)
+}
+
+// ServiceSuggestion is a service preset a definition suggests, with the reason
+// the dashboard shows beside it so a user can tell whether it is for them.
+type ServiceSuggestion struct {
+	Name   string `yaml:"name" json:"name"`
+	Reason string `yaml:"reason,omitempty" json:"reason,omitempty"`
+	// Package is the composer package that made the suggestion, set on merge.
+	Package string `yaml:"-" json:"package,omitempty"`
+}
+
+// PickPackageSuggestions narrows each package's suggestions, listed most
+// important first because they are alternatives, to the one it puts forward:
+// the first installed on this machine, else the first listed. A package whose
+// project already uses any of them puts nothing forward, and a service two
+// packages put forward is listed once.
+func PickPackageSuggestions(all []ServiceSuggestion, uses, installed func(string) bool) []ServiceSuggestion {
+	var order []string
+	byPkg := map[string][]ServiceSuggestion{}
+	for _, sg := range all {
+		if _, seen := byPkg[sg.Package]; !seen {
+			order = append(order, sg.Package)
+		}
+		byPkg[sg.Package] = append(byPkg[sg.Package], sg)
+	}
+	var out []ServiceSuggestion
+	for _, pkg := range order {
+		alts := byPkg[pkg]
+		if slices.ContainsFunc(alts, func(sg ServiceSuggestion) bool { return uses(sg.Name) }) {
+			continue
+		}
+		pick := alts[0]
+		if i := slices.IndexFunc(alts, func(sg ServiceSuggestion) bool { return installed(sg.Name) }); i >= 0 {
+			pick = alts[i]
+		}
+		if !slices.ContainsFunc(out, func(sg ServiceSuggestion) bool { return sg.Name == pick.Name }) {
+			out = append(out, pick)
+		}
+	}
+	return out
+}
+
+// FrameworkInstall is a framework's own installer, offered by setup while
+// MissingFile, the file that installing writes, is absent. Command runs through
+// sh -c the way a framework command does.
+type FrameworkInstall struct {
+	Label       string `yaml:"label"`
+	Command     string `yaml:"command"`
+	MissingFile string `yaml:"missing_file"`
 }
 
 // FrameworkCommand describes a one-shot, on-demand action surfaced in the
@@ -465,6 +621,9 @@ type FrameworkCommand struct {
 	// (top-level commands or framework_def), so the host-execution gate can require
 	// consent before running it. Never persisted; set only at the merge point.
 	ProjectOrigin bool `yaml:"-" json:"-"`
+	// Plugin names the installed plugin a command came from; it runs that
+	// plugin's file instead of Command. Never read from yaml.
+	Plugin string `yaml:"-" json:"plugin,omitempty"`
 }
 
 // Valid Output values for FrameworkCommand.
@@ -575,13 +734,43 @@ func ValidatePHPIni(ini map[string]string) error {
 // FrameworkRule is a single detection rule for a framework.
 // Any matching rule is sufficient to identify the framework.
 type FrameworkRule struct {
-	File             string   `yaml:"file,omitempty" json:"file,omitempty"`                           // file must exist in project root
-	MissingFile      string   `yaml:"missing_file,omitempty" json:"missing_file,omitempty"`           // file must NOT exist in project root, for a step that bootstraps a project
-	Composer         string   `yaml:"composer,omitempty" json:"composer,omitempty"`                   // package must be in composer.json require/require-dev
-	ComposerSections []string `yaml:"composer_sections,omitempty" json:"composer_sections,omitempty"` // extra composer.json keys to search (e.g. flex-require)
-	VersionKey       string   `yaml:"version_key,omitempty" json:"version_key,omitempty"`             // dot-path to version in composer.json (e.g. extra.symfony.require)
-	VersionFile      string   `yaml:"version_file,omitempty" json:"version_file,omitempty"`           // file to read version from (relative to project root)
-	VersionPattern   string   `yaml:"version_pattern,omitempty" json:"version_pattern,omitempty"`     // regex with capture group for version (e.g. "\\$wp_version = '([^']+)'")
+	File        string `yaml:"file,omitempty" json:"file,omitempty"`                 // file must exist in project root
+	MissingFile string `yaml:"missing_file,omitempty" json:"missing_file,omitempty"` // file must NOT exist in project root, for a step that bootstraps a project
+	Composer    string `yaml:"composer,omitempty" json:"composer,omitempty"`         // package must be in composer.json require/require-dev
+	// Package gates on a dependency in the project's own language manifest.
+	Package          *ManifestPackage `yaml:"package,omitempty" json:"package,omitempty"`
+	ComposerSections []string         `yaml:"composer_sections,omitempty" json:"composer_sections,omitempty"` // extra composer.json keys to search (e.g. flex-require)
+	VersionKey       string           `yaml:"version_key,omitempty" json:"version_key,omitempty"`             // dot-path to version in composer.json (e.g. extra.symfony.require)
+	VersionFile      string           `yaml:"version_file,omitempty" json:"version_file,omitempty"`           // file to read version from (relative to project root)
+	VersionPattern   string           `yaml:"version_pattern,omitempty" json:"version_pattern,omitempty"`     // regex with capture group for version (e.g. "\\$wp_version = '([^']+)'")
+	// WhenEnv ("KEY=value") narrows the rule to sites whose .env holds that
+	// value. It never matches alone: an older binary drops the key and sees an
+	// empty rule, so it must always ride on a field that binary still reads.
+	WhenEnv string `yaml:"when_env,omitempty" json:"when_env,omitempty"`
+}
+
+// ScaffoldCommand is the command that starts a new project, or "".
+func (fw *Framework) ScaffoldCommand() string {
+	if fw.Create == "" && fw.DevServer != nil {
+		return fw.DevServer.Create
+	}
+	return fw.Create
+}
+
+// FrameworkDevServer is the dev server a non-PHP framework is served by.
+type FrameworkDevServer struct {
+	Command string `yaml:"command"`        // e.g. "npm run start:dev"
+	Port    int    `yaml:"port,omitempty"` // first port to try; the next free one is used
+	// Create is the scaffold command, run on the host. It is not the framework's
+	// own create: an older lerd would run that one and link the result as PHP.
+	Create string `yaml:"create,omitempty"`
+	// PortEnvKey and HostEnvKey name the variables the server reads its port and
+	// bind address from, when they are not PORT and HOST.
+	PortEnvKey string `yaml:"port_env_key,omitempty"`
+	HostEnvKey string `yaml:"host_env_key,omitempty"`
+	// MovePort lets lerd start the server on another port when its own is taken,
+	// which is only true of one that binds the port lerd injects.
+	MovePort bool `yaml:"move_port,omitempty"`
 }
 
 // FrameworkEnvConf describes how the framework manages its env file.
@@ -638,6 +827,11 @@ type FrameworkEnvConf struct {
 	// to start a container that does not exist. An unknown field is ignored
 	// instead, for the same reason AppFile above is a new field.
 	SQLite *FrameworkServiceDef `yaml:"sqlite,omitempty"`
+
+	// DefaultService names the entry in Services a project is wired to when it
+	// names no database at all, the state a fresh scaffold is in. It never
+	// overrides a detected or picked database. An older binary ignores it.
+	DefaultService string `yaml:"default_service,omitempty"`
 
 	// KeyGeneration describes how to generate an application key if missing.
 	KeyGeneration *EnvKeyGeneration `yaml:"key_generation,omitempty"`
@@ -872,6 +1066,11 @@ func (e FrameworkEnvConf) appFormat() string {
 	return e.AppFormat
 }
 
+// octaneAdminHostArg binds FrankenPHP's admin API to the container address so octane:reload run
+// from the FPM container reaches it. octane:start does not forward --admin-host, older Octane
+// lacks it (hence the grep), and $ is avoided because systemd and launchd expand it in Exec=.
+const octaneAdminHostArg = "`grep -qs admin-host vendor/laravel/octane/src/Commands/StartFrankenPhpCommand.php && hostname -i | sed 's/ .*//; s/^/--admin-host=/'`"
+
 // laravelFramework is the built-in Laravel adapter, the default shipped stack.
 var laravelFramework = &Framework{
 	Name:      "laravel",
@@ -986,7 +1185,7 @@ var laravelFramework = &Framework{
 			TuneCommand:    "php artisan queue:work --queue={queue} --tries={tries} --timeout={timeout}",
 			RestartCommand: "php artisan queue:restart",
 			Restart:        "always",
-			ExcludeCheck:   &FrameworkRule{Composer: "laravel/horizon"}, // horizon supersedes queue
+			ExcludeCheck:   &FrameworkRule{Composer: "laravel/horizon", WhenEnv: "QUEUE_CONNECTION=redis"}, // horizon supersedes queue, on redis only
 			RequiresService: &WorkerService{
 				Name:    "redis",
 				WhenEnv: "QUEUE_CONNECTION=redis",
@@ -1036,13 +1235,13 @@ var laravelFramework = &Framework{
 		// `lerd restart`; opting the octane worker into reload (lerd octane:reload
 		// on) selects the watch variant below so the server restarts on changes.
 		WorkerEntrypoint: []string{"sh", "-c",
-			`exec php artisan octane:start --server=frankenphp --host=0.0.0.0 --port=8000 --workers=auto`},
+			`exec php artisan octane:frankenphp --host=0.0.0.0 --port=8000 --workers=auto ` + octaneAdminHostArg},
 		// Watch variant: same command plus --watch. Octane's watcher runs
 		// vendor/laravel/octane/bin/file-watcher.cjs under node (baked into the
 		// image) and resolves the chokidar npm package from the project. Core
 		// appends --poll on hosts where the container can't see host fs events.
 		WorkerReloadEntrypoint: []string{"sh", "-c",
-			`exec php artisan octane:start --server=frankenphp --host=0.0.0.0 --port=8000 --workers=auto --watch`},
+			`exec php artisan octane:frankenphp --host=0.0.0.0 --port=8000 --workers=auto --watch ` + octaneAdminHostArg},
 		SupportsWorker: true,
 	},
 	// Oracle fork: built-in commands intentionally exclude destructive
@@ -1183,6 +1382,9 @@ func GetFramework(name string) (*Framework, bool) {
 		if fw := loadFrameworkYAML(filepath.Join(FrameworksDir(), name+".yaml")); fw != nil {
 			return fw, true
 		}
+		if fw := loadPluginFramework(name); fw != nil {
+			return fw, true
+		}
 		return nil, false
 	}
 
@@ -1231,13 +1433,13 @@ func GetFrameworkForScaffold(name, version string) (*Framework, bool) {
 	// store owns the create command and is free to publish a framework without
 	// one, and that reaches every binary within the day, with nothing gating it
 	// per version. So a name whose built-in can still scaffold keeps it.
-	if base == nil || (base.Create == "" && builtinFramework(name) != nil) {
+	if base == nil || (base.ScaffoldCommand() == "" && builtinFramework(name) != nil) {
 		return GetFramework(name)
 	}
 	// A framework's newest major can ship no project skeleton at all while the
 	// ones before it do. Only a run that pinned that major asked for it, so an
 	// unpinned one starts from the newest definition that can still scaffold.
-	if base.Create == "" && version == "" {
+	if base.ScaffoldCommand() == "" && version == "" {
 		if creatable := newestScaffoldableFramework(name); creatable != nil {
 			base = creatable
 		}
@@ -1257,7 +1459,7 @@ func newestScaffoldableFramework(name string) *Framework {
 		if fw == nil && frameworkFetchHook != nil {
 			fw, _ = frameworkFetchHook(name, v)
 		}
-		if fw != nil && fw.Create != "" {
+		if fw != nil && fw.ScaffoldCommand() != "" {
 			return fw
 		}
 	}
@@ -1272,7 +1474,7 @@ func FrameworkScaffoldSupport(name string) map[string]bool {
 	out := map[string]bool{}
 	for _, path := range versionedFrameworkPaths(name) {
 		if fw := loadFrameworkYAML(path); fw != nil && fw.Version != "" {
-			out[fw.Version] = fw.Create != ""
+			out[fw.Version] = fw.ScaffoldCommand() != ""
 		}
 	}
 	return out
@@ -1391,7 +1593,7 @@ func mergeBuiltinDoctor(fw *Framework) *Framework {
 }
 
 // mergeUserOverlay checks for a user-defined overlay file in FrameworksDir()
-// and merges its workers and setup commands on top of base.
+// and merges its workers, setup, logs, nginx block and requires on top of base.
 // User additions/overrides win. If no overlay exists, base is returned as-is.
 func mergeUserOverlay(base *Framework) *Framework {
 	path := filepath.Join(FrameworksDir(), base.Name+".yaml")
@@ -1420,6 +1622,20 @@ func mergeUserOverlay(base *Framework) *Framework {
 	// Merge logs (overlay replaces the full list if provided).
 	if overlay.Logs != nil {
 		base.Logs = overlay.Logs
+	}
+
+	// The overlay is the user's own file, so unlike a project's .lerd.yaml its
+	// nginx block and required services are trusted; each replaces the base's.
+	if overlay.Nginx != nil {
+		base.Nginx = overlay.Nginx
+	}
+	// An empty list counts as unset: SaveFramework's omitempty drops it, so
+	// honouring it here would make the overlay mean something else once resaved.
+	if len(overlay.Requires) > 0 {
+		base.Requires = overlay.Requires
+	}
+	if overlay.Test != nil {
+		base.Test = overlay.Test
 	}
 
 	return base
@@ -1545,6 +1761,9 @@ func GetFrameworkForDir(name, projectDir string) (*Framework, bool) {
 	if fw := loadFrameworkYAML(filepath.Join(FrameworksDir(), name+".yaml")); fw != nil {
 		return mergeProjectWorkers(mergeStorePackages(fw, projectDir), projectDir), true
 	}
+	if fw := loadPluginFramework(name); fw != nil {
+		return mergeProjectWorkers(mergeStorePackages(fw, projectDir), projectDir), true
+	}
 
 	return nil, false
 }
@@ -1588,6 +1807,9 @@ func GetFrameworkSource(name string) FrameworkSource {
 	matches, _ := filepath.Glob(filepath.Join(StoreFrameworksDir(), name+"@*.yaml"))
 	if len(matches) > 0 {
 		return SourceStore
+	}
+	if loadPluginFramework(name) != nil {
+		return SourcePlugin
 	}
 	return ""
 }
@@ -1689,6 +1911,7 @@ func cloneFrameworkMutable(in *Framework) *Framework {
 		cp.Checks = append([]DoctorCheck(nil), in.Doctor.Checks...)
 		out.Doctor = &cp
 	}
+	out.PackageServices = append([]ServiceSuggestion(nil), in.PackageServices...)
 	return &out
 }
 
@@ -1939,6 +2162,8 @@ func SanitizeProjectFrameworkDef(def *Framework) *Framework {
 		safe.Workers = nil
 	}
 	safe.Commands = nil
+	// The dev server command runs on the host too.
+	safe.DevServer = nil
 	// An nginx snippet is spliced into the site's server block, so it is a
 	// config-injection surface: only the trusted store may declare one.
 	safe.Nginx = nil
@@ -1951,6 +2176,10 @@ func SanitizeProjectFrameworkDef(def *Framework) *Framework {
 	// Injecting arguments into a binary the user asked for is the project
 	// steering a command it does not own, so only the trusted store may.
 	safe.VendorBinArgs = nil
+	// A tool is code lerd downloads and runs, so a cloned repo may not name one.
+	safe.VendorBinTools = nil
+	// What lerd test and the MCP test tool run is not a cloned repo's choice.
+	safe.Test = nil
 	return safe
 }
 
@@ -1998,7 +2227,8 @@ func DetectFramework(dir string) (string, bool) {
 	var matches []string
 	matched := map[string]bool{}
 	seen := map[string]bool{}
-	for _, fwDir := range []string{FrameworksDir(), StoreFrameworksDir()} {
+	bases := map[string]bool{}
+	for _, fwDir := range frameworkDirs() {
 		entries, _ := filepath.Glob(filepath.Join(fwDir, "*.yaml"))
 		// Every major of a framework gets a look, because majors can detect on
 		// entirely different evidence: CodeIgniter 3 keys off
@@ -2012,12 +2242,18 @@ func DetectFramework(dir string) (string, bool) {
 			if fw == nil || seen[fw.Name] {
 				continue
 			}
+			// An overlay without detect rules only adds workers or setup, so it
+			// must leave the store and built-in detection for its name in place.
+			if len(fw.Detect) == 0 {
+				continue
+			}
 			claimed[fw.Name] = true
 			if matched[fw.Name] || !matchesFramework(dir, fw) {
 				continue
 			}
 			matched[fw.Name] = true
 			matches = append(matches, fw.Name)
+			bases[fw.BasedOn] = true
 		}
 		for name := range claimed {
 			seen[name] = true
@@ -2036,6 +2272,7 @@ func DetectFramework(dir string) (string, bool) {
 		}
 		matched[e.Name] = true
 		matches = append(matches, e.Name)
+		bases[e.BasedOn] = true
 	}
 
 	// Built-in Laravel and Symfony as fallbacks.
@@ -2045,6 +2282,9 @@ func DetectFramework(dir string) (string, bool) {
 			matches = append(matches, fw.Name)
 		}
 	}
+
+	// A framework that matched alongside the one built on it gives way to it.
+	matches = slices.DeleteFunc(matches, func(m string) bool { return bases[m] })
 
 	if len(matches) == 0 {
 		return "", false
@@ -2079,7 +2319,7 @@ func ListFrameworks() []*Framework {
 	// User-defined first (unversioned), then store-installed.
 	// For store, include both <name>.yaml and <name>@<version>.yaml.
 	// Deduplicate by name — user-defined wins, then first store version seen.
-	for _, fwDir := range []string{FrameworksDir(), StoreFrameworksDir()} {
+	for _, fwDir := range frameworkDirs() {
 		entries, _ := filepath.Glob(filepath.Join(fwDir, "*.yaml"))
 		// Sort reverse so higher versions appear first.
 		sort.Sort(sort.Reverse(sort.StringSlice(entries)))
@@ -2106,6 +2346,7 @@ const (
 	SourceBuiltIn FrameworkSource = "built-in"
 	SourceUser    FrameworkSource = "user"
 	SourceStore   FrameworkSource = "store"
+	SourcePlugin  FrameworkSource = "plugin"
 )
 
 // FrameworkInfo holds a framework definition together with its source metadata.
@@ -2166,7 +2407,23 @@ func ListFrameworksDetailed() []FrameworkInfo {
 		result = append(result, FrameworkInfo{Framework: fw, Source: SourceUser})
 	}
 
+	for _, name := range pluginDefinitionNames(PluginFrameworks) {
+		if seenName[name] {
+			continue
+		}
+		if fw := loadPluginFramework(name); fw != nil {
+			seenName[name] = true
+			result = append(result, FrameworkInfo{Framework: fw, Source: SourcePlugin})
+		}
+	}
+
 	return result
+}
+
+// frameworkDirs lists the folders definitions are read from, first one winning
+// a name: the user's own, the store's, then each plugin's.
+func frameworkDirs() []string {
+	return append([]string{FrameworksDir(), StoreFrameworksDir()}, PluginDefinitionDirs(PluginFrameworks)...)
 }
 
 // SaveFramework writes a framework definition to FrameworksDir()/{name}.yaml.
@@ -2178,8 +2435,8 @@ func SaveFramework(fw *Framework) error {
 	}
 	toSave := fw
 	if fw.Name == "laravel" {
-		// Only persist workers, setup, and logs — built-in handles everything else
-		toSave = &Framework{Name: fw.Name, Workers: fw.Workers, Setup: fw.Setup, Logs: fw.Logs}
+		// Only persist what mergeUserOverlay reads; the base handles everything else.
+		toSave = &Framework{Name: fw.Name, Workers: fw.Workers, Setup: fw.Setup, Logs: fw.Logs, Nginx: fw.Nginx, Requires: fw.Requires}
 	}
 	data, err := yaml.Marshal(toSave)
 	if err != nil {
@@ -2632,15 +2889,20 @@ func MatchesRule(dir string, rule FrameworkRule) bool {
 	return matchesRule(dir, rule, ComposerHasInstalled)
 }
 
-// MatchesDetectRule is the same rule against the question detection asks, which
-// is what the project is rather than what is installed under it. A composer rule
-// reads the manifest alone here: a library repo testing against Laravel has
-// laravel/framework in its lock, and that must not make it a Laravel site.
+// MatchesDetectRule asks what the project is, not what is installed under it: a
+// composer rule reads the manifest alone, since a library testing on Laravel is
+// no Laravel site, and a package rule is no answer where composer.json is.
 func MatchesDetectRule(dir string, rule FrameworkRule) bool {
+	if rule.Package != nil && composerSections(dir) != nil {
+		rule.Package = nil
+	}
 	return matchesRule(dir, rule, ComposerHasPackage)
 }
 
 func matchesRule(dir string, rule FrameworkRule, hasPackage func(string, string, ...string) bool) bool {
+	if rule.WhenEnv != "" && !envHolds(dir, rule.WhenEnv) {
+		return false
+	}
 	if rule.File != "" {
 		if _, err := os.Stat(filepath.Join(dir, rule.File)); err == nil {
 			return true
@@ -2659,7 +2921,24 @@ func matchesRule(dir string, rule FrameworkRule, hasPackage func(string, string,
 			return true
 		}
 	}
-	return false
+	return rule.Package != nil && rule.Package.matches(dir)
+}
+
+// envHolds reports whether the site's .env sets key to value for a "KEY=value"
+// condition, dropping an inline " # comment" the way dotenv does.
+func envHolds(dir, cond string) bool {
+	key, want, ok := strings.Cut(cond, "=")
+	if !ok {
+		return false
+	}
+	got := envfile.ReadKey(filepath.Join(dir, ".env"), key)
+	for i := 1; i < len(got); i++ {
+		if got[i] == '#' && (got[i-1] == ' ' || got[i-1] == '\t') {
+			got = strings.Trim(strings.TrimSpace(got[:i]), `"'`)
+			break
+		}
+	}
+	return got == want
 }
 
 func matchesFramework(dir string, fw *Framework) bool {
@@ -2696,7 +2975,7 @@ func frameworkDetectRules(frameworkName string) []FrameworkRule {
 		}
 		for _, rule := range fw.Detect {
 			key := strings.Join([]string{
-				rule.File, rule.MissingFile, rule.Composer,
+				rule.File, rule.MissingFile, rule.Composer, fmt.Sprintf("%v", rule.Package),
 				strings.Join(rule.ComposerSections, ","),
 				rule.VersionKey, rule.VersionFile, rule.VersionPattern,
 			}, "\x00")

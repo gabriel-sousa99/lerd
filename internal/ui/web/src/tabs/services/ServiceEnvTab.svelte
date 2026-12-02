@@ -205,8 +205,8 @@
 
   <!-- Read-only: env_vars (Laravel hints) -->
   {#if svc.env_vars && Object.keys(svc.env_vars).length > 0}
-    <div class="p-3 sm:p-5 pt-0 shrink-0">
-      <EnvBlock vars={svc.env_vars} label="dicas .env para o projeto (read-only)" />
-    </div>
+    <EnvBlock vars={svc.env_vars} />
+  {:else}
+    <p class="text-sm text-gray-500 dark:text-gray-400">{m.services_env_none()}</p>
   {/if}
 </div>

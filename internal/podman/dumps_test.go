@@ -86,27 +86,6 @@ func TestWriteDumpBridgeAssets_ReplacesDirectory(t *testing.T) {
 	}
 }
 
-func TestRemoveDumpAssets(t *testing.T) {
-	withTempXDG(t)
-	if err := WriteDumpBridgeAssets(); err != nil {
-		t.Fatal(err)
-	}
-	if err := SetDumpsBridgeFlag(true); err != nil {
-		t.Fatal(err)
-	}
-	if err := RemoveDumpAssets(); err != nil {
-		t.Fatalf("RemoveDumpAssets: %v", err)
-	}
-	for _, p := range []string{config.DumpsBridgeFile(), config.DumpsIniFile(), config.DumpsEnabledFlagFile()} {
-		if _, err := os.Stat(p); !os.IsNotExist(err) {
-			t.Errorf("%s still present: %v", filepath.Base(p), err)
-		}
-	}
-	if err := RemoveDumpAssets(); err != nil {
-		t.Errorf("second remove: %v", err)
-	}
-}
-
 func TestSetDumpsBridgeFlag_TogglesFile(t *testing.T) {
 	withTempXDG(t)
 	if err := SetDumpsBridgeFlag(true); err != nil {
@@ -191,8 +170,10 @@ func TestDumpBridgeIsLegacyPHPCompatible(t *testing.T) {
 		{"dump-bridge-impl.php", bridge},
 		{"devtools-collector.php", collector},
 	} {
+		// preg_match() is PHP 4 and would otherwise trip the match( token.
+		src := strings.ReplaceAll(f.src, "preg_match", "")
 		for tok, desc := range forbidden {
-			if strings.Contains(f.src, tok) {
+			if strings.Contains(src, tok) {
 				t.Errorf("%s contains %q — %s; it must parse on PHP 7.2", f.name, tok, desc)
 			}
 		}
@@ -281,5 +262,53 @@ func TestWriteDumpBridgeAssets_WritesSeamsFile(t *testing.T) {
 	}
 	if !strings.HasPrefix(string(b), "# lerd devtools capture seams") {
 		t.Errorf("seam file missing its header:\n%s", b)
+	}
+}
+
+// TestDevtoolsSeamsConf_RendersPackageCaptures checks a capture seam a package
+// declares reaches the file the extension reads, carrying the kind the store
+// gave it, so a library's own call can be reported without Go naming it.
+func TestDevtoolsSeamsConf_RendersPackageCaptures(t *testing.T) {
+	withTempXDG(t)
+	fwDir := config.StoreFrameworksDir()
+	if err := os.MkdirAll(fwDir, 0o755); err != nil {
+		t.Fatalf("mkdir store frameworks: %v", err)
+	}
+	index := `{"frameworks":[],"packages":[{"name":"acme/ray","latest":""}]}`
+	if err := os.WriteFile(config.StoreIndexFile(), []byte(index), 0o644); err != nil {
+		t.Fatalf("write index: %v", err)
+	}
+	pkg := `package: acme/ray
+devtools:
+  captures:
+    - kind: ray
+      class: Acme\Ray\Ray
+      method: send
+    - kind: ray
+      class: Acme\Ray\Ray
+      method: sendRequest
+    - kind: ray
+      class: Acme\Broken|Pipe
+      method: run
+`
+	path := config.StorePackageFile("acme/ray", "")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir store packages: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(pkg), 0o644); err != nil {
+		t.Fatalf("write package: %v", err)
+	}
+
+	got := DevtoolsSeamsConf()
+	for _, want := range []string{
+		"ray|class|Acme\\Ray\\Ray|send|",
+		"ray|class|Acme\\Ray\\Ray|sendRequest|",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("seam file missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "Acme\\Broken") {
+		t.Errorf("a seam whose target holds the separator must be dropped:\n%s", got)
 	}
 }

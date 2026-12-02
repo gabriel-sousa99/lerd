@@ -23,8 +23,8 @@ import (
 // tracked separately.
 var frankenPHPRuntimeExtensions = []string{
 	"bcmath", "bz2", "calendar", "dba", "exif", "ftp", "gd", "gmp", "intl", "ldap",
-	"mysqli", "opcache", "pcntl", "pdo_mysql", "pdo_pgsql", "shmop", "soap",
-	"sockets", "sysvmsg", "sysvsem", "sysvshm", "xsl", "zip",
+	"mysqli", "odbc", "opcache", "pcntl", "pdo_mysql", "pdo_odbc", "pdo_pgsql",
+	"shmop", "soap", "sockets", "sysvmsg", "sysvsem", "sysvshm", "xsl", "zip",
 	"redis", "igbinary", "imagick", "mongodb",
 }
 
@@ -169,10 +169,11 @@ func buildFrankenPHPImage(version string, force bool, customExts, packages []str
 	}
 
 	exts := append(append([]string{}, frankenPHPRuntimeExtensions...), sanitizeExtNames(customExts)...)
-	containerfile, err := renderFrankenPHPContainerfile(version, exts, packages, mkcertCABlock(tmp))
+	containerfile, err := renderFrankenPHPContainerfile(version, exts, packages, caTrustBlock(tmp, packages))
 	if err != nil {
 		return err
 	}
+	containerfile = trustHostCAsFirst(containerfile, hostAddedCABlock(tmp))
 
 	cfPath := filepath.Join(tmp, "Containerfile")
 	if err := os.WriteFile(cfPath, []byte(containerfile), 0644); err != nil {

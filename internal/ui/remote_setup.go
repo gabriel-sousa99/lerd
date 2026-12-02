@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/certs"
 	"github.com/gabriel-sousa99/lerd/internal/cli"
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	"github.com/gabriel-sousa99/lerd/internal/lanip"
 )
 
 // handleRemoteSetup serves the GET /api/remote-setup endpoint that hands a
@@ -168,60 +168,25 @@ func buildRemoteSetupScript(r *http.Request) (string, error) {
 		return "", fmt.Errorf("could not detect server LAN IP: %w", err)
 	}
 
-	caRoot, err := mkcertCAROOT()
+	caRoot, err := certs.CARoot()
 	if err != nil {
-		return "", fmt.Errorf("locating mkcert CA: %w", err)
+		return "", fmt.Errorf("locating the lerd CA: %w", err)
 	}
 	caBytes, err := os.ReadFile(filepath.Join(caRoot, "rootCA.pem"))
 	if err != nil {
-		return "", fmt.Errorf("reading mkcert root CA: %w", err)
+		return "", fmt.Errorf("reading the lerd root CA: %w", err)
 	}
 	caB64 := base64.StdEncoding.EncodeToString(caBytes)
 
 	return fmt.Sprintf(remoteSetupScriptTemplate, serverIP, tld, caB64), nil
 }
 
-// detectPrimaryLANIP duplicates the logic in cli/dns.go (importing cli from
-// ui would create a cycle later if cli ever needed something from ui). The
-// dial trick discovers which interface the kernel would route a public
-// destination through, without sending any packets.
+// detectPrimaryLANIP returns the host's LAN IPv4, skipping VPN tunnels.
 func detectPrimaryLANIP() (string, error) {
-	conn, err := net.Dial("udp4", "1.1.1.1:80")
-	if err == nil {
-		defer conn.Close()
-		return conn.LocalAddr().(*net.UDPAddr).IP.String(), nil
-	}
-	ifaces, ifErr := net.Interfaces()
-	if ifErr != nil {
-		return "", fmt.Errorf("listing interfaces: %w", ifErr)
-	}
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addrs, _ := iface.Addrs()
-		for _, addr := range addrs {
-			if ipnet, ok := addr.(*net.IPNet); ok {
-				if v4 := ipnet.IP.To4(); v4 != nil && !v4.IsLoopback() {
-					return v4.String(), nil
-				}
-			}
-		}
+	if ip := lanip.Primary(); ip != "" {
+		return ip, nil
 	}
 	return "", fmt.Errorf("no usable IPv4 address found")
-}
-
-// mkcertCAROOT runs `mkcert -CAROOT` to find where the root CA lives.
-func mkcertCAROOT() (string, error) {
-	bin := certs.MkcertPath()
-	if _, err := os.Stat(bin); err != nil {
-		return "", fmt.Errorf("mkcert binary not found at %s — run `lerd install` first", bin)
-	}
-	out, err := exec.Command(bin, "-CAROOT").Output()
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(out)), nil
 }
 
 // remoteSetupScriptTemplate is a bash script with three printf placeholders:

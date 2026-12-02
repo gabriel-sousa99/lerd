@@ -1,18 +1,25 @@
 <script lang="ts">
+  import CoffeeMark from '$components/CoffeeMark.svelte';
+  import BackButton from '$components/BackButton.svelte';
+  import { isDesktop } from '$lib/media';
   import { onDestroy, type Snippet } from 'svelte';
   import StatusPill from '$components/StatusPill.svelte';
   import Icon from '$components/Icon.svelte';
   import ButtonMenu, { type ButtonMenuAction } from '$components/ButtonMenu.svelte';
+  import { idleEnabled, idleServices } from '$stores/idle';
   import ServiceIcon from '$components/ServiceIcon.svelte';
   import SitesPopover from '$components/SitesPopover.svelte';
   import ParentSiteBadge from './ParentSiteBadge.svelte';
   import ServiceDependencies from './ServiceDependencies.svelte';
+  import ExternalDbSettingsModal from './ExternalDbSettingsModal.svelte';
+  import ExternalDbUseModal from './ExternalDbUseModal.svelte';
   import ServiceDeleteModal from './ServiceDeleteModal.svelte';
   import ServiceReinstallModal from './ServiceReinstallModal.svelte';
   import {
     type Service,
     services as allServices,
     serviceLabel,
+    serviceOpenable,
     detailLabel,
     isServiceWorker,
     parentSiteDomain,
@@ -22,6 +29,7 @@
     updateProgress
   } from '$stores/services';
   import { adminServiceFor } from '$stores/presetSuggestions';
+  import { openAdminForEngine } from '$stores/dashboard';
   import { openDashboard, openServiceDashboard } from '$stores/dashboard';
   import { databases } from '$stores/databases';
   import { accessMode } from '$stores/accessMode';
@@ -60,16 +68,36 @@
 
   async function openAdmin() {
     if (!admin) return;
+    // A tool fronting several engines opens on this one rather than on whichever
+    // it would pick for itself, which for a Postgres page was MySQL.
+    if (svc.is_database) {
+      await openAdminForEngine(svc.name);
+      return;
+    }
     await openServiceDashboard(admin);
   }
 
   const isWorker = $derived(isServiceWorker(svc));
+  // With services sleeping when idle, pinning is what keeps one awake, so it
+  // earns a place in the button group instead of the dropdown.
+  const pinInGroup = $derived(!isWorker && $idleEnabled && $idleServices);
+  function pinAction(icon: Snippet): ButtonMenuAction {
+    return {
+      id: 'pin',
+      tone: svc.pinned ? 'warn' : undefined,
+      icon,
+      label: svc.pinned ? m.services_pinned() : m.services_pin(),
+      title: svc.pinned ? m.services_unpinTitle() : m.services_pinTitle(),
+      onclick: () => run(svc.pinned ? 'unpin' : 'pin')
+    };
+  }
   // A worker answers to one site, which reads better stated inline than folded
   // behind a dropdown of one; a service is used by however many, so those
   // collapse into the count control.
   const parent = $derived(isWorker ? parentSiteDomain(svc) : null);
   const siteDomains = $derived(!isWorker && svc.site_domains ? svc.site_domains : []);
   const active = $derived(svc.status === 'active');
+  const openable = $derived(serviceOpenable(svc));
   // When active and a host port is exposed, the status pill shows the port (a
   // moved port reads at a glance) and copies 127.0.0.1:<port> on click; otherwise
   // it falls back to the status word.
@@ -88,7 +116,9 @@
       /* clipboard unavailable; nothing to recover */
     }
   }
-  const pillLabel = $derived(exposedPort ? String(exposedPort) : svc.status);
+  const pillLabel = $derived(
+    exposedPort ? String(exposedPort) : svc.idle_suspended ? m.services_sleeping() : svc.status === 'offline' ? m.externalDb_offline() : svc.status
+  );
   const pillTitle = $derived(
     exposedPort
       ? portCopied
@@ -107,6 +137,8 @@
 
   let localBusy = $state(false);
   let deleteOpen = $state(false);
+  let settingsOpen = $state(false);
+  let useOpen = $state(false);
   let reinstallOpen = $state(false);
   let checking = $state(false);
   let checkMessage = $state<{ text: string; tone: 'ok' | 'info' | 'error' } | null>(null);
@@ -240,7 +272,7 @@
         ? { id: a.id, tone: a.tone, icon: a.icon, disabled: true, label: `${a.label} · ${m.services_hostOnly()}`, title: m.services_hostOnly() }
         : a;
 
-    if (active && admin) {
+    if (openable && admin) {
       const adminLabel = m.services_openAdmin({ name: serviceLabel(admin.name) });
       rest.push(openAct({
         id: 'admin',
@@ -250,7 +282,7 @@
         title: adminLabel,
         onclick: openAdmin
       }));
-    } else if (active && svc.dashboard) {
+    } else if (openable && svc.dashboard) {
       rest.push(openAct({
         id: 'dashboard',
         icon: icons.external,
@@ -268,7 +300,7 @@
       }));
     }
 
-    if (!isWorker && !active && !updating) {
+    if (!isWorker && !active && !updating && svc.status !== 'offline') {
       rest.push({
         id: 'start',
         tone: 'primary',
@@ -278,7 +310,7 @@
       });
     }
 
-    if (active && !isWorker) {
+    if (active && !isWorker && !svc.external) {
       rest.push({
         id: 'restart',
         icon: icons.restart,
@@ -288,7 +320,7 @@
       });
     }
 
-    if (active) {
+    if (active && !svc.external) {
       rest.push({
         id: 'stop',
         icon: icons.stop,
@@ -297,18 +329,11 @@
       });
     }
 
-    if (!isWorker) {
-      rest.push({
-        id: 'pin',
-        tone: svc.pinned ? 'warn' : 'secondary',
-        icon: icons.pin,
-        label: svc.pinned ? m.services_pinned() : m.services_pin(),
-        title: svc.pinned ? m.services_unpinTitle() : m.services_pinTitle(),
-        onclick: () => run(svc.pinned ? 'unpin' : 'pin')
-      });
+    if (!isWorker && !pinInGroup && !svc.external) {
+      rest.push({ ...pinAction(icons.pin), tone: svc.pinned ? 'warn' : 'secondary' });
     }
 
-    if (!isWorker && !updating) {
+    if (!isWorker && !updating && !svc.external) {
       rest.push({
         id: 'check-updates',
         tone: 'secondary',
@@ -319,7 +344,7 @@
       });
     }
 
-    if (!isWorker && !updating) {
+    if (!isWorker && !updating && !svc.external) {
       rest.push({
         id: 'reinstall',
         tone: 'secondary',
@@ -343,7 +368,7 @@
     }
 
     if (!isWorker) {
-      const removeLabel = svc.is_default ? m.common_remove() : m.services_removeCustom();
+      const removeLabel = svc.is_default || svc.external ? m.common_remove() : m.services_removeCustom();
       rest.push({
         id: 'remove',
         tone: 'danger',
@@ -359,9 +384,10 @@
 </script>
 
 <div
-  class="flex flex-wrap items-center justify-between gap-y-2 px-3 pt-2.5 shrink-0"
+  class="flex flex-wrap items-center justify-between gap-y-2 px-3 py-1.5 page-header shrink-0"
 >
   <div class="flex items-center gap-3">
+    {#if !$isDesktop}<span class="-ml-1"><BackButton /></span>{/if}
     <!-- A worker has no mark of its own and would draw the generic fallback
          glyph, which says less than the label already does. -->
     {#if !isWorker}
@@ -380,8 +406,11 @@
         {#if svc.version && !isWorker}
           <span class="text-xs font-normal tabular-nums text-gray-500 dark:text-gray-400">{svc.version}</span>
         {/if}
+        {#if svc.plugin}
+          <span class="text-xs font-normal text-gray-500 dark:text-gray-400">{m.services_fromPlugin({ name: svc.plugin })}</span>
+        {/if}
         <StatusPill
-          tone={active ? 'ok' : 'muted'}
+          tone={active ? 'ok' : svc.idle_suspended ? 'asleep' : 'muted'}
           label={pillLabel}
           title={pillTitle}
           onclick={exposedPort ? copyExposedAddr : undefined}
@@ -462,18 +491,7 @@
       <polyline points="3 4 3 10 9 10"/>
     </svg>
   {/snippet}
-  {#snippet pinIcon()}
-    {#if svc.pinned}
-      <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor">
-        <path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76z"/>
-      </svg>
-    {:else}
-      <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <line x1="12" y1="17" x2="12" y2="22"/>
-        <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76z"/>
-      </svg>
-    {/if}
-  {/snippet}
+  {#snippet pinIcon()}<CoffeeMark class="w-3.5 h-3.5" />{/snippet}
   {#snippet trashIcon()}
     <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
       <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
@@ -499,26 +517,9 @@
     </svg>
   {/snippet}
 
-  <div class="flex flex-col items-end gap-1.5">
-    <div class="flex items-center gap-2">
-      <SitesPopover domains={siteDomains} />
-      <ButtonMenu
-        actions={buildActions({
-          external: externalIcon,
-          start: startIcon,
-          stop: stopIcon,
-          restart: restartIcon,
-          update: updateIcon,
-          upgrade: upgradeIcon,
-          migrate: migrateIcon,
-          rollback: rollbackIcon,
-          pin: pinIcon,
-          trash: trashIcon,
-          checkUpdates: checkUpdatesIcon
-        })}
-        {busy}
-      />
-    </div>
+  <!-- The notice shares the button row: on a line of its own it made the
+       header taller whenever an update was out. -->
+  <div class="flex items-center gap-2 min-w-0">
     {#if updating}
       <span
         class="text-[11px] text-gray-500 dark:text-gray-400 truncate max-w-[32ch]"
@@ -540,6 +541,31 @@
         {m.system_lerd_available({ version: svc.latest_version })}
       </span>
     {/if}
+    <SitesPopover
+      domains={siteDomains}
+      showPinned={$idleEnabled && $idleServices}
+      onadd={svc.external ? () => (useOpen = true) : undefined}
+      addLabel={m.externalDb_useTitle()}
+    />
+    <ButtonMenu
+      actions={buildActions({
+        external: externalIcon,
+        start: startIcon,
+        stop: stopIcon,
+        restart: restartIcon,
+        update: updateIcon,
+        upgrade: upgradeIcon,
+        migrate: migrateIcon,
+        rollback: rollbackIcon,
+        pin: pinIcon,
+        trash: trashIcon,
+        checkUpdates: checkUpdatesIcon
+      })}
+      inline={pinInGroup && !svc.external ? pinAction(pinIcon) : undefined}
+      onSettings={svc.external ? () => (settingsOpen = true) : undefined}
+      settingsTitle={m.externalDb_settings()}
+      {busy}
+    />
   </div>
 </div>
 
@@ -549,6 +575,11 @@
   onclose={() => (deleteOpen = false)}
   onconfirm={confirmDelete}
 />
+
+{#if svc.external}
+  <ExternalDbSettingsModal open={settingsOpen} {svc} onclose={() => (settingsOpen = false)} />
+  <ExternalDbUseModal open={useOpen} {svc} onclose={() => (useOpen = false)} />
+{/if}
 
 <ServiceReinstallModal
   open={reinstallOpen}

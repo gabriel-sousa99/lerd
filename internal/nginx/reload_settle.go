@@ -1,7 +1,6 @@
 package nginx
 
 import (
-	"os"
 	"strings"
 	"time"
 
@@ -19,7 +18,10 @@ const settleInterval = 100 * time.Millisecond
 // nginxWorkerPIDs lists the pids of the workers currently serving. Swappable
 // for tests.
 var nginxWorkerPIDs = func() ([]string, error) {
-	out, err := podman.Run("exec", "lerd-nginx", "sh", "-c",
+	if OnHost() {
+		return hostWorkerPIDs()
+	}
+	out, err := podman.Run("exec", podman.WebServerUnit, "sh", "-c",
 		"ps -o pid,args | grep 'nginx: worker' | grep -v grep | awk '{print $1}'")
 	if err != nil {
 		return nil, err
@@ -42,12 +44,6 @@ var nginxWorkerPIDs = func() ([]string, error) {
 // reporting as done.
 func ReloadAndSettle() error {
 	return reloadAndSettle(Reload, nginxWorkerPIDs, settleTimeout, time.Sleep)
-}
-
-// ReloadAndSettleOrWarn is ReloadAndSettle with ReloadOrWarn's error handling:
-// a failed reload prints one warning line rather than failing the command.
-func ReloadAndSettleOrWarn(indent string) {
-	reloadOrWarn(ReloadAndSettle, os.Stdout, indent)
 }
 
 // reloadAndSettle is ReloadAndSettle with its dependencies injected. Running out

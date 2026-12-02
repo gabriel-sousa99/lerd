@@ -75,3 +75,74 @@ func TestMatchesRule_EmptyRuleNeverMatches(t *testing.T) {
 		t.Error("an empty rule must not match")
 	}
 }
+
+// A framework whose project is installed by a command of its own declares it as
+// an install block, which carries the file that command writes.
+func TestFramework_InstallYAML(t *testing.T) {
+	src := []byte(`
+name: drupal
+version: "11"
+install:
+  label: Install Drupal
+  command: php vendor/bin/drush site:install --yes
+  missing_file: web/sites/default/settings.php
+`)
+	var fw Framework
+	if err := yaml.Unmarshal(src, &fw); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if fw.Install == nil {
+		t.Fatal("install block not bound")
+	}
+	if fw.Install.Label != "Install Drupal" || fw.Install.MissingFile != "web/sites/default/settings.php" {
+		t.Errorf("install block bound wrong: %+v", fw.Install)
+	}
+}
+
+// Horizon only reads Redis, so its worker and the queue worker it replaces are
+// gated on QUEUE_CONNECTION as well as the package. when_env narrows a rule: it
+// must hold in the site's .env on top of the rule's own match.
+func TestMatchesRule_WhenEnv(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "artisan"), "")
+	rule := FrameworkRule{File: "artisan", WhenEnv: "QUEUE_CONNECTION=redis"}
+
+	if MatchesRule(dir, rule) {
+		t.Error("when_env should fail with no .env")
+	}
+	writeFile(t, filepath.Join(dir, ".env"), "QUEUE_CONNECTION=database\n")
+	if MatchesRule(dir, rule) {
+		t.Error("when_env should fail when the value differs")
+	}
+	writeFile(t, filepath.Join(dir, ".env"), "QUEUE_CONNECTION=redis\n")
+	if !MatchesRule(dir, rule) {
+		t.Error("when_env should pass when the value matches")
+	}
+	if MatchesRule(dir, FrameworkRule{File: "missing", WhenEnv: "QUEUE_CONNECTION=redis"}) {
+		t.Error("when_env must not make a failing rule match")
+	}
+}
+
+// A rule holding only when_env is empty to an older binary, which drops the key,
+// and would hide whatever it gates there. It never matches here either, so the
+// store has no reason to write one.
+func TestMatchesRule_WhenEnvAloneNeverMatches(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, ".env"), "QUEUE_CONNECTION=redis\n")
+	if MatchesRule(dir, FrameworkRule{WhenEnv: "QUEUE_CONNECTION=redis"}) {
+		t.Error("a rule with only when_env must not match")
+	}
+}
+
+// dotenv drops an inline comment after an unquoted value, so a site annotating
+// its queue connection still runs on Redis.
+func TestMatchesRule_WhenEnvIgnoresInlineComment(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "artisan"), "")
+	for _, line := range []string{"QUEUE_CONNECTION=redis # local queue", `QUEUE_CONNECTION="redis" # local queue`} {
+		writeFile(t, filepath.Join(dir, ".env"), line+"\n")
+		if !MatchesRule(dir, FrameworkRule{File: "artisan", WhenEnv: "QUEUE_CONNECTION=redis"}) {
+			t.Errorf("%s should read as redis", line)
+		}
+	}
+}

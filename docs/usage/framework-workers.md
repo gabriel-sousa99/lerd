@@ -64,6 +64,7 @@ workers:
       default_port: 8080            # starting port for auto-assignment
       upstream: container           # where the server listens: container (default) or host
       port: pinned                  # optional: lerd owns the port instead of .env
+      subdomain: ws                 # optional: also serve it on ws.<site domain>
 ```
 
 A server that answers on more than one path lists them all under `paths`, and each gets its own location block on the same port. Reverb is the case in point: the WebSocket connection lands on `/app` while the HTTP broadcasting API a server-side `ShouldBroadcast` event posts to lives on `/apps/{app_id}/events`, and a path left out falls through to PHP and answers 404. Where both are set, `paths` is the list that gets proxied and `path` is ignored, so a definition keeps `path` alongside it and still proxies on lerd versions released before `paths` existed.
@@ -82,6 +83,12 @@ Port assignment scans all proxy port env keys across all sites to prevent collis
 
 The generated nginx location anchors on `path`, so `/app` proxies `/app` and everything under it without also swallowing an unrelated route that merely starts with the same letters (`/appstore`, say). Write `path` as a literal URL path and lerd normalises it, so `/app`, `/app/` and `app` all anchor identically; a `path` of `/` mounts the worker at the site root and proxies everything. Regex-special characters are escaped (a literal `.` in something like `/socket.io`, for instance) before the path reaches nginx's location block, so write it exactly as the URL reads. A `proxy` block with no `path` names nothing to proxy and is ignored.
 
+**Serving a worker on its own subdomain**: `subdomain` serves the worker on `<subdomain>.<site primary domain>` instead of under a path, with the whole host (WebSocket upgrades included) proxied to the worker's port. A proxy with only `subdomain` adds nothing to the site's own vhost; one with both `path` and `subdomain` gets both. The port and the upstream resolve exactly as they do for a path. The label takes what a worktree branch sanitises to: lowercase letters, digits and single inner hyphens, at most 50 characters. Anything else is refused with a message naming it, never reshaped. A secured site serves the subdomain under its own certificate, which already covers `*.<site domain>`, and the vhost follows the site through secure, unsecure, domain and TLD changes, PHP switches and unlink. While the site is paused, or waits on a sleeping service, the subdomain falls back to the site's landing page, and a request to it wakes the site the way one to the site's own domain does. Two workers of one site cannot share a label: the first in worker name order keeps it and the other is refused with a message naming both. The site doctor reports a worker subdomain vhost that is missing, out of date or left over from a removed label, and regenerating the vhost repairs it. Only a site served by PHP-FPM serves worker subdomains: on a FrankenPHP, custom container or host-proxy site `subdomain` is ignored, the label stays free for worktrees and secondaries, and switching a site to one of those runtimes removes its worker vhosts.
+
+A worker subdomain shares its namespace with [worktrees](../features/git-worktrees.md) and [site group](site-groups.md) secondaries. A registered site always keeps its host: a secondary already on the label wins and the worker subdomain is not served. Grouping a site under a label one of the main site's workers serves on is refused, as it is for a label a worktree uses. A worker subdomain wins over a worktree: a branch whose subdomain matches it is not served, the same way a secondary reserves its label, and a worktree vhost already on that host is removed when the worker claims it.
+
+lerd versions released before `subdomain` existed see a proxy with only a subdomain as one with no path, and ignore it.
+
 Anchoring also turns the location into a regex, and nginx runs regex locations in file order ahead of the prefix location it would otherwise have picked, so the proxy takes precedence over lerd's own PHP handling and dotfile deny for anything under `path`. That's the right call for a worker mounted on its own path, but it means a `.php` file or dotfile living under `path` is proxied rather than served by lerd.
 
 **Server health probe**: A worker whose process can outlive its server (a Vite dev server that dies under `npm` while the Node process lingers) declares a `health` block, so lerd probes reachability rather than mere process liveness:
@@ -99,7 +106,7 @@ workers:
 
 A missing `url_file` is never itself a failure, only a signal lerd cannot use: the worker keeps the process-only check. Plenty of healthy setups never write one, from a Vite config with a custom `hotFile` to `vite build --watch`, and idle-suspend clears `public/hot` while the unit is briefly still up. The failure the probe exists to catch is a *stale* file whose advertised port refuses a connection, which is what a dev server that died behind a live unit leaves behind. A file older than the unit's last activation is a leftover from a previous run and is not dialled.
 
-**Host workers**: Workers that need to run on the host instead of inside the PHP-FPM container set `host: true`. The command runs via fnm at the project's pinned Node.js version. This is used for tools like Vite that need direct filesystem access for HMR:
+**Host workers**: Workers that need to run on the host instead of inside the PHP-FPM container set `host: true`. The command runs through the Node version manager at the project's pinned Node.js version. This is used for tools like Vite that need direct filesystem access for HMR:
 
 ```yaml
 workers:
@@ -112,17 +119,19 @@ workers:
       file: vite.config.js
 ```
 
+On Linux a host worker gets 10 seconds to exit once it is stopped, slept or restarted before systemd kills what is left, so a dev server that misses the signal while it is still starting cannot hold the stop for systemd's default 90 seconds.
+
 The `command` is wrapped in `/bin/sh -c` so shell features (`&&`, `|`, env-var expansion, redirects) work as written. A composite command like `npm run build && npm run preview` runs end-to-end without quoting tricks.
 
 Host workers auto-start in three places:
 
-- when a worktree is created, with per-worktree units (`lerd-vite-<site>-<branch>`, supervised by systemd on Linux and launchd on macOS) so multiple Vite instances can run simultaneously with auto-incremented ports.
+- when a worktree is created, with per-worktree units (`lerd-vite-<site>-<branch>`, supervised by systemd on Linux and lerd-supervisor on macOS) so multiple Vite instances can run simultaneously with auto-incremented ports.
 - at daemon boot, so worktree units recover after a host reboot or `lerd stop && lerd start` even when fsnotify hasn't fired.
 - on `lerd worktree remove`, the matching unit is stopped and its file removed; without this the unit would restart-loop against the deleted `WorkingDirectory`.
 
-Host workers run with lerd's bin dir prepended to `PATH`, so subprocesses spawned by `npm run dev` (for example Inertia's wayfinder Vite plugin shelling out to `php artisan`) reach lerd's `php`, `composer` and `laravel` shims and route into the containerised runtime. Stopping a host worker via the UI or `lerd worker stop` is now sticky: a HEAD-write event (commit, checkout, rebase, branch rename) inside a worktree no longer resurrects it, and on macOS the heal loop respects a missing plist as a user-stop signal instead of recreating it.
+Host workers run with lerd's bin dir prepended to `PATH`, so subprocesses spawned by `npm run dev` (for example Inertia's wayfinder Vite plugin shelling out to `php artisan`) reach lerd's `php`, `composer` and `laravel` shims and route into the containerised runtime. Stopping a host worker via the UI or `lerd worker stop` is now sticky: a HEAD-write event (commit, checkout, rebase, branch rename) inside a worktree no longer resurrects it.
 
-On macOS the unit is a launchd plist (`~/Library/LaunchAgents/lerd-<worker>-<site>[-<branch>].plist`) backed by a guard script under `~/.local/share/lerd/run/workers/` that `cd`s into the site/worktree and `fnm exec`s the command. The guard records its own pid, which is the process group leader, and stopping the worker signals that whole group: launchd only signals the leader, so a worker that hands off to a launcher (`npm` to `electron-vite` to Electron) would otherwise leave the app running, reparented to init, with no unit left to stop it. The watcher self-heals the unit independently of the worker exec mode, host workers always need launchd-level supervision because they aren't behind podman's `--restart=always`. Scheduled workers (`schedule != ""`) still aren't supported on macOS; launchd's `StartCalendarInterval` isn't wired through the unit translator yet.
+On macOS the unit is a runner unit (`~/.local/share/lerd/runner/lerd-<worker>-<site>[-<branch>].service`) that lerd-supervisor runs, backed by a guard script under `~/.local/share/lerd/run/workers/` that `cd`s into the site/worktree and runs the command through the Node version manager. The worker runs in its own process group and stopping it signals that whole group, so a worker that hands off to a launcher (`npm` to `electron-vite` to Electron) doesn't leave the app running with nothing left to stop it. See [how workers are supervised](worker-runtime.md#how-workers-are-supervised). Scheduled workers (`schedule != ""`) still aren't supported on macOS; launchd's `StartCalendarInterval` isn't wired through the unit translator yet.
 
 **Declaring the dev server a worker starts**: lerd recognises a dev server by reading the worker's command, following one level of `npm run`. A framework that starts the same tool through its own console command is invisible to that, so the worker can say so instead:
 
@@ -152,23 +161,27 @@ That file carries the site's origin, the hosts the server may answer for, the or
 
 **Dev servers on the site's own domain**: A dev server normally advertises its own address, so a Vite app renders asset URLs pointing at `localhost:5173`. That address means nothing to anyone else, so the page arrives unstyled over a share tunnel, over [LAN sharing](/usage/lan-sharing), or on any host other than the one that started it.
 
-lerd puts a supported dev server behind the site's own domain instead. Everything the tool serves lives under one prefix (`/@lerd-vite/`), which the site's vhost proxies to it, so the assets and the hot-reload websocket both travel on whatever hostname the visitor actually used. Nothing needs rewriting, because the client derives its host, port and protocol from the URL it was loaded from.
+lerd puts a supported dev server behind the site's own domain instead. Everything the tool serves lives under one prefix (`/@lerd-vite/`), which the site's vhost proxies to it, so the assets and the hot-reload websocket both travel on whatever hostname the visitor actually used. Nothing needs rewriting, because the client derives its host, port and protocol from the URL it was loaded from. PHP-FPM, FrankenPHP and custom container sites all get the prefix, ahead of whatever else their vhost serves.
 
-This needs no configuration and no framework definition. A host worker qualifies when the project has the tool installed and the worker command starts it directly, following one level of `npm run` indirection. A command that only reaches the tool through a runner such as `concurrently` is left alone, since the flags lerd appends would land on the wrong process.
+This needs no configuration and no framework definition. A host worker qualifies when the project has the tool installed and the worker command starts it directly, following one level of `npm run` indirection. [Vite+](https://viteplus.dev/) counts too: its `vp dev` starts Vite and forwards lerd's flags to it, so a project whose dev script is `vp dev` gets the same treatment as one that runs `vite`. A command that only reaches the tool through a runner such as `concurrently` is left alone, since the flags lerd appends would land on the wrong process.
 
-Nothing in the project is edited. lerd writes a generated config to `node_modules/.lerd/` that merges in the base, origin and allowed hosts for `serve` only, then starts the tool against it. The project's own config is not imported there, it is handed back to the tool's own loader: a config's module format decides which build of every plugin it pulls in, and importing it into a generated file would resolve those plugins differently than a plain run of the same command does. A plugin whose ESM and CommonJS builds are not interchangeable would otherwise fail under lerd alone. That file is rewritten on every start, since a worktree seeds `node_modules` from its parent and would otherwise inherit the parent's domain. A project with no config file for the tool, or one that tracks the generated path in git rather than ignoring it, keeps its dev server exactly as it was.
+Nothing in the project is edited. lerd writes a generated config to `node_modules/.lerd/` that merges in the base, origin and allowed hosts for `serve` only, then starts the tool against it. The project's own config is not imported there, it is handed back to the tool's own loader: a config's module format decides which build of every plugin it pulls in, and importing it into a generated file would resolve those plugins differently than a plain run of the same command does. A plugin whose ESM and CommonJS builds are not interchangeable would otherwise fail under lerd alone. That file is rewritten on every start, since a worktree seeds `node_modules` from its parent and would otherwise inherit the parent's domain. Reinstalling the packages, with `npm ci` in a terminal or the JS install of a dashboard pull or branch switch, deletes it along with the rest of `node_modules`, so the worker writes it back before every start, and lerd restarts a running dev server within a few seconds of the install finishing, which puts it on the new packages instead of the bundles it built before. A project with no config file for the tool, or one that tracks the generated path in git rather than ignoring it, keeps its dev server exactly as it was. The generated config also keeps the watcher out of `<project>/<project>-*/`, where lerd checks worktrees out: each carries its own `vendor` and `node_modules`, and watching them runs the host out of inotify watches until the parent's dev server dies.
 
 Framework plugins released before Vite grew `server.origin` ignore it and publish whatever address the server bound to, writing it to the file the app reads to find its dev server. That address is a wildcard nothing can route to, and on a secured site the browser blocks the plain-HTTP request as mixed content and drops the padlock, so the page arrives unstyled. The generated config catches that one value as it is written and stores the site's own URL instead, which is what a current plugin writes there anyway. Upgrading the plugin remains worthwhile, but an old one no longer breaks the page.
+
+Vite restarts itself when `.env` changes, and a change that lands while it is still starting, say right after idle-suspend wakes the site and a plugin is still generating types, used to restart it before its first listen. The restart took the port, the original startup then failed to take it again, and the process stayed up serving nothing, so supervision never stepped in and every page hung. The generated config holds such a restart until the server is listening, so the change still applies once startup is done.
 
 The port is pinned, because the vhost proxies to it and the tool would otherwise drift to the next free one whenever several sites run. It is kept clear of other sites, of the site's own worktrees, and of whatever else the machine is holding, and a pin something has since taken is re-picked rather than left to fail. Each worktree pins its own port and takes its origin from its own subdomain.
 
 The tool reads those addresses once, when it starts, so lerd writes them back and restarts the dev server whenever they move: `lerd secure` and `lerd unsecure`, `lerd domain add` and `lerd domain remove`, and grouping a site under a main. A dev server that is not running is left down, and a change that leaves the addresses exactly as they were restarts nothing.
 
-A site with more than one domain serves its assets from the primary one, since a dev server can advertise only a single origin. The generated config lists every domain, both as a host the server answers for (along with its subdomains, matching the vhost's wildcard) and as an origin allowed to fetch from it, so a page opened on a second domain loads normally instead of having its assets refused.
+A site with more than one domain serves its assets from the primary one, since a dev server can advertise only a single origin. The generated config lists every domain, each along with its subdomains to match the vhost's wildcard, both as a host the server answers for and as an origin allowed to fetch from it, so a page opened on a second domain or on a tenant subdomain such as `acme.myapp.test` loads normally instead of having its assets refused.
 
 Some plugin middleware registers itself ahead of the tool's own base handling and only answers unprefixed, which would 404 on URLs it advertised itself. nginx retries any 404 under the prefix once with the prefix removed, so those routes work without anything having to name them.
 
-When [idle-suspend](/usage/idle-suspend) is enabled it stops every one of a site's workers once the site has been idle, so workers carry no special configuration for it. A worker marked `per_worktree: true` (Vite is the only one by default) is suspended per worktree, on each worktree's own idle timer.
+Stopping a worker that declares a `health.url_file`, whether the framework's or one of a project's own `custom_workers`, removes that file, so a Vite site falls back to its built assets instead of pointing at a server that is gone. A request under the prefix that still reaches a stopped dev server, say from a `public/hot` an app wrote some other way, gets a 502 saying nothing is listening on the dev server port and carries `Access-Control-Allow-Origin`, so a page on another of the site's domains shows that error in its console rather than a CORS failure.
+
+When [idle-suspend](/usage/idle-suspend) is enabled it stops every one of a site's workers once the site has been idle, so workers carry no special configuration for it. A worker running for a git worktree, Vite or one you switched on there, is suspended per worktree, on each worktree's own idle timer.
 
 ## Workers a package brings
 
@@ -206,6 +219,31 @@ custom_workers:
       path: /.well-known/mercure
       port_env_key: MERCURE_PORT
       default_port: 3000
+```
+
+A custom worker running a dev server on the host can take a subdomain of its own, here a VitePress docs site on `docs.<site domain>`:
+
+```yaml
+custom_workers:
+  docs:
+    label: Docs
+    command: npx vitepress dev . --host --port "$DOCS_PORT" --strictPort
+    restart: always
+    host: true
+    proxy:
+      subdomain: docs
+      upstream: host
+      port: pinned
+      port_env_key: DOCS_PORT
+      default_port: 5180
+```
+
+Vite answers 403 to a host it does not know, and `--host` only changes the address it listens on, so a Vite based server has to allow the subdomain in its own config. For VitePress that is `.vitepress/config.mjs`:
+
+```js
+export default {
+  vite: { server: { allowedHosts: ['.test'] } },
+}
 ```
 
 Custom workers are merged with the framework's workers at runtime. They are committed to git so teammates get the same setup.
@@ -305,6 +343,19 @@ lerd site:doctor --fix     # disables and removes them
 ```
 
 The unit is never removed silently, because it may still be running something you want. A worker whose `check` rule simply stopped matching is not stale: the definition still names it, and the next branch checkout brings it back.
+
+## Workers held back by an env value
+
+A `check` rule can carry `when_env`, so Horizon only runs on `QUEUE_CONNECTION=redis`. When a worker listed in `.lerd.yaml` passes everything except that value, `lerd site:doctor` reports it under **Worker Env**, naming the value it needs and the one the site has. lerd never changes the queue driver on its own, since `sync` or `database` may be what the project wants.
+
+When the wanted value points at a service the site declares (the framework's env detect rules say `QUEUE_CONNECTION=redis` belongs to `redis`), the finding comes with a fix that writes the value into `.env` and starts the worker:
+
+```bash
+lerd site:doctor           # horizon needs QUEUE_CONNECTION=redis (currently sync)
+lerd site:doctor --fix     # sets it and starts horizon
+```
+
+Without that service the finding has no fix, since switching the driver would only move the failure to a service the site does not run.
 
 ## Web UI (worker toggles)
 

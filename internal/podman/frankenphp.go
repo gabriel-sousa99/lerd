@@ -2,10 +2,14 @@ package podman
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 
+	"github.com/gabriel-sousa99/lerd/internal/composer"
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	"github.com/gabriel-sousa99/lerd/internal/freeport"
+	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
 )
 
 // FrankenPHPContainerName returns the Podman container name for a site's
@@ -33,6 +37,38 @@ func FrankenPHPBaseImage(phpVersion string) string {
 // fixed so the nginx proxy target and framework entrypoints stay in sync.
 const FrankenPHPPort = 8000
 
+// frankenPHPHostPortBase is where the loopback ports for FrankenPHP containers start.
+const frankenPHPHostPortBase = 18000
+
+// Seams so a test claims no port in the developer's own registry.
+var (
+	claimFrankenPHPHostPortFn = config.ClaimFrankenPHPHostPort
+	frankenPHPPortBindable    = freeport.Bindable
+)
+
+// FrankenPHPHostPort returns the loopback port a FrankenPHP site's container is
+// published on, claiming one on first use. An nginx on the host proxies to it,
+// since it cannot resolve the container by name.
+func FrankenPHPHostPort(siteName string) (int, error) {
+	return claimFrankenPHPHostPortFn(siteName, func(taken map[int]bool) int {
+		reserved := config.ReservedHostPorts()
+		return freeport.FirstFree(frankenPHPHostPortBase, func(p int) bool {
+			return taken[p] || reserved[p] || !frankenPHPPortBindable(p)
+		})
+	})
+}
+
+// frankenPHPQuadletHostPort is the loopback port a site's quadlet publishes:
+// claimed only while nginx runs on the host, the one nginx that proxies to it.
+// A site not yet in the registry has none; it is published once it is.
+func frankenPHPQuadletHostPort(siteName string) int {
+	if !config.NginxOnHost() {
+		return 0
+	}
+	port, _ := FrankenPHPHostPort(siteName)
+	return port
+}
+
 // GenerateFrankenPHPQuadlet builds a quadlet .container file for a per-site
 // FrankenPHP container. The container mounts the project at its host path,
 // joins the lerd network, and runs the framework's declared entrypoint. Any
@@ -42,6 +78,11 @@ const FrankenPHPPort = 8000
 // without its Volume= line, which would leave the container serving nothing
 // (#884).
 func GenerateFrankenPHPQuadlet(siteName, projectPath, phpVersion string, entrypoint []string, env map[string]string) (string, error) {
+	return generateFrankenPHPQuadlet(siteName, projectPath, phpVersion, entrypoint, env, 0)
+}
+
+// generateFrankenPHPQuadlet publishes the container on hostPort at loopback when it is set.
+func generateFrankenPHPQuadlet(siteName, projectPath, phpVersion string, entrypoint []string, env map[string]string, hostPort int) (string, error) {
 	if !bindMountable(projectPath) {
 		return "", fmt.Errorf("invalid project path %q for site %s: cannot be bind-mounted into a container", projectPath, siteName)
 	}
@@ -57,8 +98,13 @@ func GenerateFrankenPHPQuadlet(siteName, projectPath, phpVersion string, entrypo
 	fmt.Fprintf(&b, "Image=%s\n", image)
 	fmt.Fprintf(&b, "ContainerName=%s\n", containerName)
 	b.WriteString("Network=lerd\n")
+	if hostPort > 0 {
+		fmt.Fprintf(&b, "PublishPort=127.0.0.1:%d:%d\n", hostPort, FrankenPHPPort)
+	}
 	fmt.Fprintf(&b, "Volume=%s:/etc/hosts:ro,z\n", config.ContainerHostsFile())
 	fmt.Fprintf(&b, "Volume=%s:%s:rw\n", projectPath, projectPath)
+	b.WriteString(frankenPHPWorktreeMounts(projectPath))
+	b.WriteString(frankenPHPComposerMounts())
 	// Debug tooling: bind-mount the same conf.d inis, bridge assets, and runtime
 	// socket dir the FPM container gets, so dump()/dd(), the Debug window
 	// (lerd_devtools), and Xdebug work for requests Octane serves from this
@@ -79,6 +125,15 @@ func GenerateFrankenPHPQuadlet(siteName, projectPath, phpVersion string, entrypo
 	// still wins. Mounted here too so a site switched FPM->FrankenPHP keeps the
 	// shared baseline instead of silently losing it.
 	fmt.Fprintf(&b, "Volume=%s:/usr/local/etc/php/conf.d/95-lerd-shared.ini:ro\n", config.SharedIniFile())
+	// unixODBC's driver registry, plus the directory each registered driver lives
+	// in: this container mounts the project, not the whole home, so a driver named
+	// in the registry would otherwise be a path it cannot see.
+	if line := odbcInstMountLine(); line != "" {
+		fmt.Fprintf(&b, "%s\n", line)
+		for _, dir := range ODBCDriverDirs() {
+			fmt.Fprintf(&b, "Volume=%s:%s:ro\n", dir, dir)
+		}
+	}
 	fmt.Fprintf(&b, "Volume=%s:%s:rw\n", config.RunDir(), config.RunDir())
 	fmt.Fprintf(&b, "PodmanArgs=--security-opt=label=disable --workdir=%s\n", projectPath)
 	for _, k := range sortedKeys(env) {
@@ -126,6 +181,18 @@ func RestartSiteContainersForVersion(version string) {
 	}
 }
 
+// RefreshFrankenPHPQuadlet rewrites a site's quadlet from its current state, so
+// its worktree mounts match what is on disk, building and printing nothing. It
+// reports a change so the caller can restart; a gone mount source fails a start.
+func RefreshFrankenPHPQuadlet(site config.Site) (bool, error) {
+	entrypoint, env := site.FrankenPHPQuadletSpec()
+	changed, err := WriteFrankenPHPQuadletDiff(site.Name, site.Path, site.PHPVersion, entrypoint, env)
+	if err == nil && changed {
+		_ = DaemonReloadFn()
+	}
+	return changed, err
+}
+
 // WriteFrankenPHPQuadlet writes the quadlet for a FrankenPHP site.
 func WriteFrankenPHPQuadlet(siteName, projectPath, phpVersion string, entrypoint []string, env map[string]string) error {
 	_, err := WriteFrankenPHPQuadletDiff(siteName, projectPath, phpVersion, entrypoint, env)
@@ -142,15 +209,52 @@ func WriteFrankenPHPQuadlet(siteName, projectPath, phpVersion string, entrypoint
 func WriteFrankenPHPQuadletDiff(siteName, projectPath, phpVersion string, entrypoint []string, env map[string]string) (bool, error) {
 	_ = EnsureSitePHPUserIni(siteName)
 	_ = EnsureSharedIni()
+	_ = EnsureOdbcInst()
 	_ = EnsureXdebugIni(phpVersion)
 	_ = EnsureDumpAssets()
 	_ = EnsureDevtoolsAssets()
 	_ = EnsureMailAssets()
-	content, err := GenerateFrankenPHPQuadlet(siteName, projectPath, phpVersion, entrypoint, env)
+	// Created rather than left out, so `composer global` in the container writes
+	// to the host's home instead of one that vanishes with the container.
+	if home := composer.HomeDir(); bindMountable(home) {
+		_ = os.MkdirAll(home, 0o755)
+	}
+	content, err := generateFrankenPHPQuadlet(siteName, projectPath, phpVersion, entrypoint, env, frankenPHPQuadletHostPort(siteName))
 	if err != nil {
 		return false, err
 	}
 	return WriteQuadletDiff(FrankenPHPContainerName(siteName), content)
+}
+
+// frankenPHPComposerMounts gives the container lerd's composer and composer's
+// home at their host paths: under the native runtime the site's commands run
+// here, and composer is invoked by that path. A phar not downloaded is left out.
+func frankenPHPComposerMounts() string {
+	var b strings.Builder
+	if phar := composer.PharPath(); bindMountable(phar) {
+		if info, err := os.Stat(phar); err == nil && !info.IsDir() {
+			fmt.Fprintf(&b, "Volume=%s:%s:ro\n", phar, phar)
+		}
+	}
+	if home := composer.HomeDir(); bindMountable(home) {
+		fmt.Fprintf(&b, "Volume=%s:%s:rw\n", home, home)
+	}
+	return b.String()
+}
+
+// frankenPHPWorktreeMounts mounts the project's worktrees checked out beside
+// it, so a command run in one under the native runtime finds its directory
+// here. A worktree inside the project is already covered by its mount.
+func frankenPHPWorktreeMounts(projectPath string) string {
+	worktrees, _ := gitpkg.DetectWorktrees(projectPath, "")
+	var b strings.Builder
+	for _, wt := range worktrees {
+		if !bindMountable(wt.Path) || config.PathWithin(wt.Path, projectPath) {
+			continue
+		}
+		fmt.Fprintf(&b, "Volume=%s:%s:rw\n", wt.Path, wt.Path)
+	}
+	return b.String()
 }
 
 func sortedKeys(m map[string]string) []string {

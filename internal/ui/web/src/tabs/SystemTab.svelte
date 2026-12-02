@@ -8,7 +8,7 @@
   import { routeRest, goToTab } from '$stores/route';
   import { status, statusLoaded, lerdStatusColor, allCoreRunning } from '$stores/status';
   import { phpVersions } from '$stores/phpVersions';
-  import { nodeVersions } from '$stores/nodeVersions';
+  import { nodeVersions, nodeVersionStatuses } from '$stores/nodeVersions';
   import { sitesByNode } from '$stores/sites';
   import { version } from '$stores/version';
   import { accessMode } from '$stores/accessMode';
@@ -60,7 +60,7 @@
       disabled={$lerdStarting || $lerdStopping}
       loading={$lerdStopping}
     >
-      <Icon name="stop" class="w-3.5 h-3.5" />
+      <Icon name="power" class="w-3.5 h-3.5" />
     </ActionButton>
   {/if}
 {/snippet}
@@ -75,13 +75,21 @@
     {/if}
 
     {#snippet nginxDot()}<StatusDot color={$status.nginx.running ? 'green' : 'gray'} />{/snippet}
-    <ListRow active={selected === 'nginx'} onclick={() => select('nginx')} leading={nginxDot}>{m.system_nginx()}</ListRow>
+    {#snippet nginxTrailing()}
+      {#if $status.nginx.update_available}
+        <span class="ml-auto text-xs font-medium text-yellow-600 dark:text-yellow-400">{m.system_lerd_updateTag()}</span>
+      {/if}
+    {/snippet}
+    <ListRow active={selected === 'nginx'} onclick={() => select('nginx')} leading={nginxDot} trailing={nginxTrailing}>{m.system_nginx()}</ListRow>
 
     {#if $phpVersions.length > 0}
       {@const phpSelected = selected === 'php' || selected.startsWith('php-')}
       {@const anyFpmRunning = $status.php_fpms.some((f) => f.running)}
       {#snippet phpLeading()}<StatusDot color={anyFpmRunning ? 'green' : 'gray'} />{/snippet}
       {#snippet phpTrailing()}
+        {#if $status.php_fpms.some((f) => f.update_available)}
+          <span class="ml-auto text-xs font-medium text-yellow-600 dark:text-yellow-400">{m.system_lerd_updateTag()}</span>
+        {/if}
         <span class="text-[10px] font-medium tabular-nums shrink-0 {phpSelected ? 'text-lerd-red/70' : 'text-gray-400 dark:text-gray-600'}">{$phpVersions.length}</span>
       {/snippet}
       <ListRow active={phpSelected} onclick={() => select('php')} leading={phpLeading} trailing={phpTrailing}>PHP</ListRow>
@@ -92,6 +100,9 @@
       {#if $status.using_system_bun}
         <span class="text-[10px] font-medium shrink-0 text-amber-600 dark:text-amber-400">🥟 {$status.bun_version}</span>
       {:else}
+        {#if $nodeVersionStatuses.some((s) => s.update_available)}
+          <span class="ml-auto text-xs font-medium text-yellow-600 dark:text-yellow-400">{m.system_lerd_updateTag()}</span>
+        {/if}
         <span class="text-[10px] font-medium tabular-nums shrink-0 {selected === 'node' ? 'text-lerd-red/70' : 'text-gray-400 dark:text-gray-600'}">{$nodeVersions.length}</span>
       {/if}
     {/snippet}
@@ -109,6 +120,7 @@
     <ListRow active={selected === 'tools'} onclick={() => select('tools')} leading={toolsDot} trailing={toolsTrailing}>
       {m.system_tools_title()}
     </ListRow>
+
 
     {#snippet notifyDot()}<StatusDot color={notifyEffectiveOn ? 'green' : 'red'} />{/snippet}
     <ListRow active={selected === 'notifications'} onclick={() => select('notifications')} leading={notifyDot}>

@@ -10,9 +10,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gabriel-sousa99/lerd/internal/podman"
-
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	"github.com/gabriel-sousa99/lerd/internal/pfredirect"
+	"github.com/gabriel-sousa99/lerd/internal/podman"
+	"github.com/gabriel-sousa99/lerd/internal/portforward"
 )
 
 // TestHasNonZeroExitCode covers the failure-detection helper for both
@@ -390,7 +391,16 @@ func TestStripSELinuxVolOpts(t *testing.T) {
 	}
 }
 
+// noLoopbackForward hides the host's real pf rule and launchd jobs.
+func noLoopbackForward(t *testing.T) {
+	t.Helper()
+	prev, prevDir := pfredirect.AnchorPath, portforward.PlistDir
+	pfredirect.AnchorPath, portforward.PlistDir = filepath.Join(t.TempDir(), "missing"), t.TempDir()
+	t.Cleanup(func() { pfredirect.AnchorPath, portforward.PlistDir = prev, prevDir })
+}
+
 func TestContainerToPodmanArgs(t *testing.T) {
+	noLoopbackForward(t)
 	c := map[string][]string{
 		"ContainerName": {"lerd-nginx"},
 		"Image":         {"docker.io/library/nginx:latest"},
@@ -490,16 +500,16 @@ func TestWriteAndRemoveServiceUnit(t *testing.T) {
 	mgr := &darwinServiceManager{}
 	content := "[Service]\nExecStart=/bin/sh --flag\n"
 
-	if err := mgr.WriteServiceUnit("lerd-watcher", content); err != nil {
+	if err := mgr.WriteServiceUnit(SupervisorUnit, content); err != nil {
 		t.Fatalf("WriteServiceUnit: %v", err)
 	}
 
-	path := filepath.Join(tmp, "Library", "LaunchAgents", "lerd-watcher.plist")
+	path := filepath.Join(tmp, "Library", "LaunchAgents", SupervisorUnit+".plist")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("plist not written: %v", err)
 	}
-	if !strings.Contains(string(data), "com.lerd.lerd-watcher") {
+	if !strings.Contains(string(data), "com.lerd."+SupervisorUnit) {
 		t.Error("plist missing expected label")
 	}
 	if !strings.Contains(string(data), "/bin/sh") {
@@ -508,12 +518,12 @@ func TestWriteAndRemoveServiceUnit(t *testing.T) {
 
 	// ListServiceUnits should find it
 	units := mgr.ListServiceUnits("lerd-*")
-	if len(units) != 1 || units[0] != "lerd-watcher" {
-		t.Errorf("ListServiceUnits = %v, want [lerd-watcher]", units)
+	if len(units) != 1 || units[0] != SupervisorUnit {
+		t.Errorf("ListServiceUnits = %v, want [%s]", units, SupervisorUnit)
 	}
 
 	// Remove
-	if err := mgr.RemoveServiceUnit("lerd-watcher"); err != nil {
+	if err := mgr.RemoveServiceUnit(SupervisorUnit); err != nil {
 		t.Fatalf("RemoveServiceUnit: %v", err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -538,40 +548,6 @@ func TestWriteServiceUnitIfChangedNoChange(t *testing.T) {
 	}
 	if changed {
 		t.Error("expected no change on identical content")
-	}
-}
-
-func TestWriteContainerUnit(t *testing.T) {
-	tmp := t.TempDir()
-	t.Setenv("HOME", tmp)
-	os.MkdirAll(filepath.Join(tmp, "Library", "LaunchAgents"), 0755)
-	os.MkdirAll(filepath.Join(tmp, "Library", "Logs", "lerd"), 0755)
-
-	mgr := &darwinServiceManager{}
-	content := "[Container]\nContainerName=lerd-nginx\nImage=nginx:latest\nPublishPort=80:80\n"
-
-	if err := mgr.WriteContainerUnit("lerd-nginx", content); err != nil {
-		t.Fatalf("WriteContainerUnit: %v", err)
-	}
-
-	path := filepath.Join(tmp, "Library", "LaunchAgents", "lerd-nginx.plist")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("plist not written: %v", err)
-	}
-	plist := string(data)
-	if !strings.Contains(plist, "podman") {
-		t.Error("container plist should contain podman command")
-	}
-	if !strings.Contains(plist, "nginx:latest") {
-		t.Error("container plist should contain image name")
-	}
-
-	if !mgr.ContainerUnitInstalled("lerd-nginx") {
-		t.Error("ContainerUnitInstalled should return true")
-	}
-	if mgr.ContainerUnitInstalled("lerd-nonexistent") {
-		t.Error("ContainerUnitInstalled should return false for missing unit")
 	}
 }
 
@@ -707,6 +683,7 @@ func TestStripIPv6PublishPorts(t *testing.T) {
 // with no -p flags, so nothing reached the host. The published ports must survive
 // as -p entries in the final podman run args.
 func TestLANExposedPublishPortsSurvive(t *testing.T) {
+	noLoopbackForward(t)
 	content := "[Container]\n" +
 		"Image=docker.io/library/nginx:alpine\n" +
 		"Network=lerd\n" +
@@ -842,5 +819,37 @@ func TestContainerToPodmanArgs_StopTimeoutAppearsOnce(t *testing.T) {
 	}
 	if !slices.Contains(args, "--init") {
 		t.Errorf("the other PodmanArgs must still pass through: %v", args)
+	}
+}
+
+// A loopback bind the pf redirect covers moves to its high port, which gvproxy
+// can hold on 127.0.0.1, instead of being widened to every interface. A wide
+// bind keeps the high port too, or loopback 80 would redirect to nothing.
+func TestPublishArgsMovesRedirectedLoopbackPorts(t *testing.T) {
+	redirected := map[int]bool{80: true, 443: true}
+	cases := map[string][]string{
+		"127.0.0.1:80:80":       {"127.0.0.1:17080:80"},
+		"127.0.0.1:443:443/tcp": {"127.0.0.1:17443:443/tcp"},
+		"80:80":                 {"80:80", "127.0.0.1:17080:80"},
+		"0.0.0.0:443:443":       {"443:443", "127.0.0.1:17443:443"},
+		"127.0.0.1:25:25":       {"25:25"},
+		"127.0.0.1:3306:3306":   {"127.0.0.1:3306:3306"},
+	}
+	for in, want := range cases {
+		if got := publishArgs(in, redirected, false); !slices.Equal(got, want) {
+			t.Errorf("publishArgs(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := publishArgs("127.0.0.1:80:80", nil, false); !slices.Equal(got, []string{"80:80"}) {
+		t.Errorf("without a redirect the bind must stay reachable, got %q", got)
+	}
+}
+
+// The launchd jobs hold 80 and 443 on every interface as root, so a wide
+// publish there could never bind; the forward serves the LAN instead.
+func TestPublishArgsLeavesTheLANToTheLaunchdForward(t *testing.T) {
+	redirected := map[int]bool{80: true}
+	if got := publishArgs("0.0.0.0:80:80", redirected, true); !slices.Equal(got, []string{"127.0.0.1:17080:80"}) {
+		t.Errorf("publishArgs = %q, want only the loopback target", got)
 	}
 }

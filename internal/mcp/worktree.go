@@ -11,6 +11,8 @@ import (
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
+	"github.com/gabriel-sousa99/lerd/internal/lifecycle"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 // worktreeTool returns the MCP tool descriptor for the worktree dispatcher.
@@ -21,19 +23,22 @@ import (
 func worktreeTool() mcpTool {
 	return mcpTool{
 		Name:        "worktree",
-		Description: "Manage git worktrees. list / add / remove / wait / db_isolate (empty|main|<branch>) / db_share. Watcher auto-installs deps on add; add waits for that and reports provisioned, and wait does the same for a worktree made with plain git. Never judge readiness from tree contents, they read as finished mid-install. add also presents a unified asset-worker / npm-build prompt (replaces_build+per_worktree workers alongside npm scripts; picks start with persist=false). Worktrees on secured sites get *.branch.domain.test wildcard cert SANs and nginx server_name automatically. .lerd.yaml env_overrides ({{domain}}/{{scheme}}/{{site}} placeholders) layers per-worktree env vars on top of the APP_URL rewrite. Workers with per_worktree:true run under lerd-<wname>-<site>-<wt> units. Remove keeps isolated DB unless keep_db=false.",
+		Description: "Manage git worktrees; use this, not git worktree add. add waits for the watcher's dep install, then runs the asset build and database setup (build/db params) and reports provisioned and ready; wait is that install check alone for a plain-git worktree. Never judge readiness from tree contents. Secured sites get per-worktree wildcard certs. .lerd.yaml env_overrides ({{domain}}/{{scheme}}/{{site}}) layers per-worktree env vars on the APP_URL rewrite. Workers with per_worktree:true run as lerd-<wname>-<site>-<wt>. Remove keeps isolated DB unless keep_db=false. SQLite: add copies main's db file.",
 		InputSchema: mcpSchema{
 			Type: "object",
 			Properties: map[string]mcpProp{
 				"action":          {Type: "string", Enum: []string{"list", "add", "remove", "wait", "db_isolate", "db_share"}},
 				"site":            {Type: "string", Description: "Defaults to cwd's site."},
 				"branch":          {Type: "string"},
+				"base":            {Type: "string", Description: "add: new branch start point."},
 				"git_args":        {Type: "array", Items: stringItems, Description: "Forwarded to git worktree."},
 				"force":           {Type: "boolean", Description: "remove: --force."},
 				"keep_db":         {Type: "boolean", Description: "remove: preserve DB (default true)."},
 				"source":          {Type: "string", Description: "db_isolate seed."},
 				"wait":            {Type: "boolean", Description: "add: wait for setup (default true)."},
 				"timeout_seconds": {Type: "integer", Description: "add/wait: seconds, default 300."},
+				"build":           {Type: "string", Description: "add: auto|skip|worker:<n>|script:<n>."},
+				"db":              {Type: "string", Description: "add: share|empty|clone-main|clone-<branch>."},
 			},
 			Required: []string{"action"},
 		},
@@ -140,25 +145,48 @@ func execWorktreeAdd(args map[string]any) (any, *rpcError) {
 	if errResp != nil {
 		return errResp, nil
 	}
-	gitArgs := []string{"worktree", "add"}
+	if err := webserver.RefuseWorktree(*site); err != nil {
+		return toolErr(err.Error()), nil
+	}
+	var addArgs []string
 	extra, _ := args["git_args"].([]any)
+	branch, base := strArg(args, "branch"), strArg(args, "base")
+	if len(extra) > 0 && (branch != "" || base != "") {
+		return toolErr("pass branch (and optionally base) or git_args, not both"), nil
+	}
 	if len(extra) == 0 {
-		branch := strArg(args, "branch")
-		if branch == "" {
+		switch {
+		case branch == "":
 			return toolErr("branch or git_args required"), nil
+		case !gitpkg.BranchExists(site.Path, branch):
+			addArgs = []string{"-b", branch}
+			if base != "" {
+				addArgs = append(addArgs, base)
+			}
+		case base != "":
+			return toolErr(fmt.Sprintf("branch %q already exists, so base does not apply; drop base to check it out", branch)), nil
+		default:
+			addArgs = []string{branch}
 		}
-		gitArgs = append(gitArgs, branch)
 	} else {
 		for _, v := range extra {
-			gitArgs = append(gitArgs, fmt.Sprint(v))
+			addArgs = append(addArgs, fmt.Sprint(v))
 		}
 	}
+	addArgs, err := gitpkg.DeriveWorktreeAddArgs(site.Path, addArgs)
+	if err != nil {
+		return toolErr(err.Error()), nil
+	}
+	gitArgs := append([]string{"worktree", "add"}, addArgs...)
 	before := worktreePaths(site)
 	out, err := runIn(site.Path, "git", gitArgs...)
 	if err != nil {
 		return toolErr("git " + strings.Join(gitArgs, " ") + ": " + out), nil
 	}
 	resp := map[string]any{"ok": true, "site": site.Name, "output": out}
+	if err := gitpkg.EnsureNestedWorktreeExclude(site.Path); err != nil {
+		resp["exclude_warning"] = err.Error()
+	}
 	// The watcher starts installing the moment git writes the worktree entry, so
 	// returning here would hand back a tree being written underneath the caller.
 	// Waiting is the default because acting on the tree is the whole point of
@@ -180,6 +208,19 @@ func execWorktreeAdd(args map[string]any) (any, *rpcError) {
 				if waitOut != "" {
 					resp["wait_output"] = waitOut
 				}
+				break
+			}
+			build := strArg(args, "build")
+			if build == "" {
+				build = "auto"
+			}
+			setupOut, err := worktreeSetupFn(path, build, strArg(args, "db"))
+			resp["ready"] = err == nil
+			if setupOut != "" {
+				resp["setup_output"] = setupOut
+			}
+			if err != nil {
+				resp["note"] = "dependencies are installed but setup failed: " + err.Error()
 			}
 		}
 	}
@@ -239,29 +280,48 @@ func execWorktreeRemove(args map[string]any) (any, *rpcError) {
 	// disk to find the branch in the registry. After git removes the
 	// worktree the path is gone, so a deferred drop wouldn't work.
 	dbDropped := false
+	dbError := ""
 	if !keepDB {
 		if wtPath := worktreePathFor(site, sanitized); wtPath != "" {
-			if _, err := runIn(wtPath, lerdSelf(), "db:share"); err == nil {
+			out, err := worktreeDBShareFn(wtPath)
+			if err != nil {
+				dbError = out
+				if dbError == "" {
+					dbError = err.Error()
+				}
+			} else {
 				dbDropped = true
 			}
 		}
 	}
 
+	// git knows worktrees by path, and a detached one's name here is synthetic.
+	wtPath := worktreePathFor(site, sanitized)
+	if wtPath == "" {
+		return toolErr(fmt.Sprintf("no worktree for branch %q on site %q", branch, site.Name)), nil
+	}
 	gitArgs := []string{"worktree", "remove"}
 	if boolArg(args, "force") {
 		gitArgs = append(gitArgs, "--force")
 	}
-	gitArgs = append(gitArgs, branch)
+	gitArgs = append(gitArgs, wtPath)
+	// A worker still running writes into the tree git is deleting (Vite's
+	// cache) and makes the removal fail; the watcher removes the units after.
+	lifecycle.StopWorktreeWorkerUnits(site.Name, filepath.Base(wtPath))
 	out, err := runIn(site.Path, "git", gitArgs...)
 	if err != nil {
 		return toolErr("git " + strings.Join(gitArgs, " ") + ": " + out), nil
 	}
-	return toolJSON(map[string]any{
+	resp := map[string]any{
 		"ok":                  true,
 		"site":                site.Name,
 		"output":              out,
 		"isolated_db_dropped": dbDropped,
-	}), nil
+	}
+	if dbError != "" {
+		resp["isolated_db_error"] = dbError
+	}
+	return toolJSON(resp), nil
 }
 
 func execWorktreeDBIsolate(args map[string]any) (any, *rpcError) {
@@ -331,9 +391,25 @@ func runIn(dir, name string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
+// worktreeDBShareFn drops a worktree's isolated database through db:share; a
+// seam so tests need no lerd binary.
+var worktreeDBShareFn = func(wtPath string) (string, error) {
+	return runIn(wtPath, lerdSelf(), "db:share")
+}
+
 // worktreeWaitFn is the seam the wait goes through, so tests need neither a
 // lerd binary on PATH nor a running watcher.
 var worktreeWaitFn = shellWorktreeWait
+
+// worktreeSetupFn finishes an installed worktree: asset build, database and the
+// framework's setup commands. A seam so tests don't shell out to the binary.
+var worktreeSetupFn = func(worktreePath, build, db string) (string, error) {
+	args := []string{"worktree", "setup", "--build", build}
+	if db != "" {
+		args = append(args, "--db", db)
+	}
+	return runIn(worktreePath, lerdSelf(), args...)
+}
 
 // watcherRunningFn reports whether the watcher is up. A seam so tests don't
 // depend on the caller's systemd state.
@@ -424,7 +500,7 @@ func branchFromArgs(args map[string]any, site *config.Site) string {
 	abs, _ := filepath.Abs(cwd)
 	wts, _ := gitpkg.DetectWorktrees(site.Path, site.PrimaryDomain())
 	for _, wt := range wts {
-		if wt.Path == abs {
+		if config.SamePath(wt.Path, abs) {
 			return wt.Branch
 		}
 	}

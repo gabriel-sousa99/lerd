@@ -20,6 +20,7 @@ make install     # build + install to ~/.local/bin/lerd
 make test        # go test ./...
 make test-ui     # run Vitest suite for the web UI
 make test-all    # test + test-ui + test-installer (bats)
+make dupes       # copy-paste report for Go, TS and Svelte, opened in the browser
 make clean       # remove ./build/ and internal/ui/web/dist/
 ```
 
@@ -28,6 +29,10 @@ Tests must isolate lerd's state before they touch it, with `t.Setenv("XDG_CONFIG
 On macOS the launchd units in `~/Library/LaunchAgents` follow `HOME` instead, so a test that writes or removes one needs `t.Setenv("HOME", t.TempDir())` on top of the XDG pair, guarded by `runtime.GOOS == "darwin"`. Moving `HOME` on Linux would relocate podman's container storage into the temp dir, which the test then cannot clean up. The guard names whichever var applies when it fires.
 
 Isolating `HOME` moves the plist file but not the launchd domain it is bootstrapped into, which has no per-test equivalent. Starting, stopping or restarting a unit is therefore refused outright under test unless the test installs its own stub in `podman.UnitLifecycle`; the platform manager macOS registers at init counts as the real system, not a stub. A test that needs the lifecycle to run should assign a fake and assert against what it recorded.
+
+## Platform-specific code
+
+Code that behaves differently per OS lives in `_linux.go`, `_darwin.go` or `_windows.go` files behind a function the shared code calls. A file that builds for more than one OS may read `runtime.GOOS` as data, passing it to a lookup or showing it to the user, but may not compare or switch on it. A plain fact about the host, like whether containers run inside a VM or which command opens a URL, goes in `platform.Current`, which each OS sets in its own `caps_<os>.go`. WSL is Linux to the compiler, so `caps_linux.go` tells it apart once, as `TrayHost` and `WindowsSide`, and shared code never calls `wsl.IsWSL()` itself. `internal/platform/seams_test.go` fails on any branch like that, a `wsl.IsWSL()` call included. CI also cross-builds for macOS on the Linux job, so a per-OS function missing from the darwin side fails there first.
 
 ## Cross-compile for arm64
 
@@ -38,6 +43,10 @@ CGO_ENABLED=0 GOARCH=arm64 GOOS=linux go build -tags nogui -o ./build/lerd-arm64
 ```
 
 The UI only needs to be built once per source-tree state; the emitted `dist/` is architecture-independent.
+
+## Signing lerd.exe
+
+Releases build `lerd.exe` before GoReleaser with `.github/scripts/build-windows.sh`, which `make release` and `make release-snapshot` run too, and which embeds the product name Lerd and the release version that SignPath requires. Running the Release workflow by hand from the Actions tab is a dry run: it sends both builds to SignPath with the test certificate, packages the signed copies, and fails if the `lerd.exe` in an archive carries no signature. Tagged releases ship `lerd.exe` unsigned until the production certificate is issued. The rules SignPath enforces are in `.signpath/artifact-configuration.xml`, and the [code signing policy](https://github.com/lerd-env/lerd/blob/main/CODE_SIGNING_POLICY.md) covers who approves a request.
 
 ## Developing the web UI
 
@@ -61,3 +70,18 @@ bash install.sh --local ./build/lerd
 ```
 
 This runs the full installer flow (prerequisite checks, PATH setup, `lerd install`) using your locally built binary instead of downloading from GitHub.
+
+## Going back to a release binary
+
+On macOS, delete the installed binary before copying another one into its place:
+
+```bash
+rm ~/.local/bin/lerd
+cp ./lerd ~/.local/bin/lerd
+```
+
+A `cp` straight over the existing file writes into it in place, and macOS can kill the new binary on launch (`zsh: killed`, exit status 137) because the code signature it remembers belongs to the old contents. Your sites stay down until the file is deleted and copied again. Do the same for `lerd-tray` if you replace it too. `make install`, the installer and `lerd update` with its rollback are unaffected, since they put a new file in place rather than writing into the old one.
+
+## Translating the landing page
+
+The landing page at lerd.sh speaks the dashboard's languages. Its copy lives in `docs/.vitepress/theme/i18n/<code>.js`, one file per language, each shaped exactly like `en.js`; commands, links and product names stay in `landing-data.js`. To add a language, copy `en.js`, translate the strings, register it in `i18n/locales.js` and `i18n/index.js`, and add `docs/<path>/index.md` with `layout: landing`. `npm test` in `docs/` fails if a translation misses or adds a string. Visitors to `/` are sent to their browser's language until they pick one from the header.

@@ -1,7 +1,6 @@
 // Package tools resolves the pinned versions and download URLs of the host
-// tools lerd installs (composer, fnm, mkcert). tools.yaml is the source of
-// truth: embedded at build time as the offline fallback, and fetched from
-// GitHub before use so a bad pin can be fixed without a binary release.
+// tools lerd installs from tools.yaml, which is embedded as the offline fallback
+// and fetched from GitHub before use so a bad pin is fixable without a release.
 package tools
 
 import (
@@ -16,10 +15,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	"github.com/gabriel-sousa99/lerd/internal/node"
 	"github.com/gabriel-sousa99/lerd/internal/origin"
 	"gopkg.in/yaml.v3"
 )
@@ -49,6 +51,15 @@ type Tool struct {
 	// Sizes is the asset's byte count per GOOS/GOARCH, so a command can say what
 	// it is about to fetch before it starts. Optional, like Digests.
 	Sizes map[string]int64 `yaml:"sizes,omitempty"`
+	// Published dates the build behind this pin, per GOOS/GOARCH like the two
+	// above. A rebuild that replaces what a version ships without changing the
+	// version itself moves this and nothing else, so it is what says an install
+	// is holding the older one. Optional, like the two above.
+	Published map[string]string `yaml:"published,omitempty"`
+	// OnDemand marks a tool lerd fetches only when a site needs it, such as a
+	// phar a framework definition names in vendor_bin_tools. It is never
+	// installed up front and shows on the Tools page once it has been fetched.
+	OnDemand bool `yaml:"on_demand,omitempty"`
 }
 
 // Manifest is the parsed tools.yaml.
@@ -75,10 +86,10 @@ var downloadHosts = []string{
 	"raw.githubusercontent.com",
 }
 
-// allowedDownloadHost reports whether an https URL points somewhere a tool may
+// AllowedDownloadHost reports whether an https URL points somewhere a tool may
 // be fetched from. A bare suffix match would let evil-github.com through, so the
 // host is compared whole.
-func allowedDownloadHost(rawURL string) bool {
+func AllowedDownloadHost(rawURL string) bool {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return false
@@ -96,7 +107,7 @@ func allowedDownloadHost(rawURL string) bool {
 // version string, an https template pointing at an allowed host, and, where the
 // manifest gives one, a well-formed sha256 per asset.
 func (t Tool) valid() bool {
-	if !versionRe.MatchString(t.Version) || !allowedDownloadHost(t.URL) {
+	if !versionRe.MatchString(t.Version) || !AllowedDownloadHost(t.URL) {
 		return false
 	}
 	for _, d := range t.Digests {
@@ -116,6 +127,13 @@ func (t Tool) valid() bool {
 // pins none for this platform.
 func (m *Manifest) Digest(name, goos, goarch string) string {
 	return m.Tools[name].Digests[goos+"/"+goarch]
+}
+
+// PublishedAt returns when an asset was built, empty when the manifest carries
+// no date for it. A pin whose version is unchanged still names a different
+// build when this moves.
+func (m *Manifest) PublishedAt(name, goos, goarch string) string {
+	return m.Tools[name].Published[goos+"/"+goarch]
 }
 
 // Size returns the published byte count for an asset, zero when the manifest
@@ -255,20 +273,151 @@ func fetchPublished(ctx context.Context, urls []string) (map[string]Tool, []byte
 }
 
 // Names lists the managed tools in display order.
-func Names() []string { return []string{"composer", "fnm", "mkcert"} }
+func Names() []string { return []string{"composer", "mise", "fnm"} }
+
+// Path is where the named tool lives once lerd has fetched it.
+func Path(name string) string { return binPath(name) }
+
+// Managed resolves name to the tool the Tools page lists and may update: one
+// lerd installs up front, or an on-demand one already fetched. The returned
+// name is lerd's own copy, so a name from a request never reaches a path.
+func Managed(name string) (string, bool) {
+	for _, n := range Names() {
+		if n == name {
+			return n, true
+		}
+	}
+	for _, n := range onDemandNames() {
+		if n == name && fileExists(binPath(n)) {
+			return n, true
+		}
+	}
+	return "", false
+}
+
+// OnDemand reports whether this binary ships the tool as on-demand. Read from
+// the embedded pins only: a tool a newer published manifest adds is unknown.
+func OnDemand(name string) bool {
+	return slices.Contains(onDemandNames(), name)
+}
+
+// onDemandNames lists the on-demand tools in a stable order, parsed once.
+var onDemandNames = sync.OnceValue(func() []string {
+	var out []string
+	for name, t := range embeddedManifest().Tools {
+		if t.OnDemand {
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out
+})
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// PharDir holds the on-demand tools, the PHP ones lerd runs inside a site.
+func PharDir() string {
+	return filepath.Join(config.DataDir(), "phars")
+}
 
 func binPath(name string) string {
-	bin := name
-	if name == "composer" {
-		bin = "composer.phar"
+	// Off lerd's bin dir, which is on PATH: no host PHP runs a phar directly.
+	if OnDemand(name) {
+		return filepath.Join(PharDir(), name+".phar")
 	}
-	return filepath.Join(config.BinDir(), bin)
+	switch name {
+	case "composer":
+		return filepath.Join(config.BinDir(), "composer.phar")
+	case "mise":
+		// mise's own install location, where lerd puts it too so the user's
+		// shell runs the same mise lerd drives.
+		home, _ := os.UserHomeDir()
+		return filepath.Join(home, ".local", "bin", "mise")
+	}
+	return filepath.Join(config.BinDir(), name)
 }
+
+// stampPath is the version sidecar. mise's stays in lerd's bin dir rather than
+// beside a binary in the user's ~/.local/bin.
+func stampPath(name string) string {
+	if name == "mise" {
+		return filepath.Join(config.BinDir(), "mise.version")
+	}
+	return binPath(name) + ".version"
+}
+
+// LerdOwned reports whether lerd may replace the tool. A mise the user
+// installed sits exactly where lerd's would, so only the stamp lerd writes when
+// it installs one marks that copy as lerd's.
+func LerdOwned(name string) bool {
+	if name == "fnm" {
+		// lerd no longer installs fnm, so its own is the one in its bin dir.
+		return fileExists(binPath(name))
+	}
+	if name != "mise" {
+		return true
+	}
+	_, err := os.Stat(stampPath(name))
+	return err == nil
+}
+
+// OnStampWritten runs after a tool install is recorded. The CLI tells lerd-ui,
+// and lerd-ui drops its cached update answers. Nil in tests and other binaries.
+var OnStampWritten func()
 
 // WriteStamp records the installed version of a tool in its sidecar, so
 // status can report it without executing anything.
 func WriteStamp(name, version string) error {
-	return os.WriteFile(binPath(name)+".version", []byte(version+"\n"), 0o644)
+	if err := recordStamp(name, version); err != nil {
+		return err
+	}
+	if OnStampWritten != nil {
+		OnStampWritten()
+	}
+	return nil
+}
+
+// recordStamp writes the version without announcing an install, for a version
+// read off a binary that was already there.
+func recordStamp(name, version string) error {
+	path := stampPath(name)
+	// mise's stamp is not beside its binary, so its dir may not exist yet.
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(version+"\n"), 0o644)
+}
+
+// WritePublished records when the build now on disk was published, and clears
+// the record when the pin carries no date. Kept beside the version stamp rather
+// than inside it, so a binary that predates the field reads as having no date
+// rather than as having an unparseable version.
+func WritePublished(name, published string) error {
+	path := binPath(name) + ".published"
+	if published == "" {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	return os.WriteFile(path, []byte(published+"\n"), 0o644)
+}
+
+// InstalledPublished reports the publish date recorded for an installed tool,
+// empty when the binary is gone or nothing was recorded.
+func InstalledPublished(name string) string {
+	path := binPath(name)
+	if _, err := os.Stat(path); err != nil {
+		return ""
+	}
+	b, err := os.ReadFile(path + ".published")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 // InstalledVersion reports the version of an installed tool: the stamp
@@ -283,14 +432,20 @@ func WriteStamp(name, version string) error {
 // unknown forever and, because the update check needs a known version, was
 // never offered an update either.
 func InstalledVersion(name string) string {
+	if !LerdOwned(name) {
+		return ""
+	}
 	path := binPath(name)
 	binInfo, err := os.Stat(path)
 	if err != nil {
 		return ""
 	}
-	if stampInfo, err := os.Stat(path + ".version"); err == nil &&
+	stamp := stampPath(name)
+	// mise updates itself in place, often right after lerd installs it, so its
+	// stamp says nothing about the binary; asking it costs one quick exec.
+	if stampInfo, err := os.Stat(stamp); err == nil && name != "mise" &&
 		!binInfo.ModTime().After(stampInfo.ModTime().Add(time.Minute)) {
-		if b, err := os.ReadFile(path + ".version"); err == nil {
+		if b, err := os.ReadFile(stamp); err == nil {
 			if v := strings.TrimSpace(string(b)); versionRe.MatchString(v) {
 				return v
 			}
@@ -298,7 +453,9 @@ func InstalledVersion(name string) string {
 	}
 	v := probeVersion(name, path)
 	if v != "" {
-		_ = WriteStamp(name, v)
+		// Not an install: announcing one made lerd-ui rebuild its status, which
+		// reads mise's version again, in a loop while a dashboard was open.
+		_ = recordStamp(name, v)
 	}
 	return v
 }
@@ -346,10 +503,8 @@ func composerVersion(path string) string {
 func probeVersion(name, path string) string {
 	var arg string
 	switch name {
-	case "fnm":
+	case "fnm", "mise":
 		arg = "--version"
-	case "mkcert":
-		arg = "-version"
 	case "composer":
 		return composerVersion(path)
 	default:
@@ -374,13 +529,22 @@ type ToolStatus struct {
 	Pinned          string `json:"pinned"`
 	Present         bool   `json:"present"`
 	UpdateAvailable bool   `json:"update_available"`
+	// External marks a tool lerd uses but did not install: shown, never pinned
+	// or updated.
+	External bool `json:"external,omitempty"`
 }
 
-// StatusAll compares each installed tool with its pin.
+// StatusAll compares each installed tool with its pin, then adds the Node
+// manager lerd drives if the user installed it, so the report covers what lerd
+// actually runs.
 func StatusAll(ctx context.Context) []ToolStatus {
 	m := Load(ctx)
 	out := make([]ToolStatus, 0, len(Names()))
 	for _, name := range Names() {
+		// lerd's own fnm is listed only while it drives Node.
+		if !LerdOwned(name) || (name == "fnm" && node.Active().Name() != "fnm") {
+			continue
+		}
 		pin := m.Tools[name].Version
 		installed := InstalledVersion(name)
 		_, err := os.Stat(binPath(name))
@@ -390,7 +554,52 @@ func StatusAll(ctx context.Context) []ToolStatus {
 			UpdateAvailable: present && installed != "" && pin != "" && !sameVersion(installed, pin),
 		})
 	}
+	for _, name := range onDemandNames() {
+		if !fileExists(binPath(name)) {
+			continue
+		}
+		pin, installed := m.Tools[name].Version, InstalledVersion(name)
+		out = append(out, ToolStatus{
+			Name: name, Installed: installed, Pinned: pin, Present: true,
+			UpdateAvailable: installed != "" && pin != "" && !sameVersion(installed, pin),
+		})
+	}
+	if s, ok := externalManager(); ok {
+		out = append(out, s)
+	}
+	if s, ok := hostNginxStatus(); ok {
+		out = append(out, s)
+	}
+	if s, ok := podmanStatus(); ok {
+		out = append(out, s)
+	}
 	return out
+}
+
+// externalManager reports the active Node manager when it is the user's own.
+// mise is probed directly: InstalledVersion would stamp it, and the stamp is
+// what marks a mise as lerd's to replace.
+func externalManager() (ToolStatus, bool) {
+	switch node.Active().Name() {
+	case "mise":
+		bin := node.MiseBinary()
+		if bin == "" || LerdOwned("mise") {
+			return ToolStatus{}, false
+		}
+		return ToolStatus{Name: "mise", Installed: probeVersion("mise", bin), Present: true, External: true}, true
+	case "fnm":
+		bin := node.UserFnm()
+		if bin == "" {
+			return ToolStatus{}, false
+		}
+		return ToolStatus{Name: "fnm", Installed: probeVersion("fnm", bin), Present: true, External: true}, true
+	case "nvm":
+		if !node.ScriptPresent() {
+			return ToolStatus{}, false
+		}
+		return ToolStatus{Name: "nvm", Installed: node.NvmVersion(), Present: true, External: true}, true
+	}
+	return ToolStatus{}, false
 }
 
 func sameVersion(a, b string) bool {
@@ -416,4 +625,19 @@ func (m *Manifest) URL(name, goos, goarch string) (string, error) {
 		return "", fmt.Errorf("unresolved placeholder in %s URL %q", name, url)
 	}
 	return url, nil
+}
+
+// BuildIsStale reports whether the published build is not the one on disk: a
+// different version, or the same version rebuilt since it was fetched. A
+// rebuild that replaces what a version ships keeps the version it already had,
+// so the publish date is the only thing separating the two, and an install that
+// predates the date being published has none recorded and takes it once.
+//
+// Shared so the CLI's fetch and the dashboard's update badge cannot disagree
+// about what counts as an update.
+func BuildIsStale(pinned, installed, publishedAt, installedPublished string) bool {
+	if installed != pinned {
+		return true
+	}
+	return publishedAt != "" && publishedAt != installedPublished
 }

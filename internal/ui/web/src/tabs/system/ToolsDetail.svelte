@@ -1,11 +1,18 @@
 <script lang="ts">
-  import { status, checkToolUpdates } from '$stores/status';
+  import DetailHeader from '$components/DetailHeader.svelte';
+  import { status, checkToolUpdates, type ToolStatus } from '$stores/status';
+  import { accessMode } from '$stores/accessMode';
   import ToolCard from '$components/ToolCard.svelte';
+  import ToolsUpdateModal from '$components/ToolsUpdateModal.svelte';
+  import DetailButton from '$components/DetailButton.svelte';
   import CheckUpdatesButton from '$components/CheckUpdatesButton.svelte';
   import { notifyLocalInfo } from '$lib/notify';
   import { m } from '../../paraglide/messages.js';
 
   const tools = $derived($status.tools ?? []);
+  const outdated = $derived(tools.filter((t) => t.update_available));
+  // What was outdated when the dialog opened, null while it is closed.
+  let updateBatch = $state<ToolStatus[] | null>(null);
 
   let checking = $state(false);
 
@@ -33,10 +40,16 @@
 </script>
 
 <div class="flex-1 overflow-y-auto">
-  <div class="flex flex-wrap items-center justify-between gap-y-2 p-3 border-b border-gray-100 dark:border-lerd-border">
-    <span class="font-semibold text-gray-900 dark:text-white text-base">{m.system_tools_title()}</span>
-    <CheckUpdatesButton onclick={runCheck} {checking} title={m.system_tools_checkTitle()} />
-  </div>
+  <DetailHeader title={m.system_tools_title()}>
+    {#snippet trailing()}
+      <div class="flex items-center gap-2">
+        {#if outdated.length > 0 && $accessMode.localControl}
+          <DetailButton tone="success" onclick={() => (updateBatch = [...outdated])}>{m.services_updateAll()}</DetailButton>
+        {/if}
+        <CheckUpdatesButton onclick={runCheck} {checking} title={m.system_tools_checkTitle()} />
+      </div>
+    {/snippet}
+  </DetailHeader>
 
   <div class="p-3 space-y-3">
     <p class="text-xs text-gray-500 dark:text-gray-400">{m.system_tools_description()}</p>
@@ -48,3 +61,7 @@
     </div>
   </div>
 </div>
+
+{#if updateBatch}
+  <ToolsUpdateModal tools={updateBatch} onclose={() => (updateBatch = null)} />
+{/if}

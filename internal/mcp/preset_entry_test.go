@@ -14,13 +14,21 @@ import (
 func TestPresetEntry_carriesDiscoveryMetadata(t *testing.T) {
 	got := newPresetEntry(config.PresetMeta{
 		Name:        "phpmyadmin",
+		Label:       "phpMyAdmin",
 		Description: "MySQL/MariaDB web admin",
 		Category:    "admin",
 		Icon:        "database",
 		AdminFor:    []string{"mysql", "mariadb"},
+		SuggestFor:  []string{"mailpit"},
 		DependsOn:   []string{"mysql"},
 	})
+	if len(got.SuggestFor) != 1 || got.SuggestFor[0] != "mailpit" {
+		t.Errorf("suggest_for = %v, want [mailpit]", got.SuggestFor)
+	}
 
+	if got.Label != "phpMyAdmin" {
+		t.Errorf("label = %q, want phpMyAdmin", got.Label)
+	}
 	if got.Category != "admin" {
 		t.Errorf("category = %q, want admin", got.Category)
 	}

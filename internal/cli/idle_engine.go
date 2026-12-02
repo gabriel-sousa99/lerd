@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -10,11 +11,10 @@ import (
 	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
 	nodeDet "github.com/gabriel-sousa99/lerd/internal/node"
-	phpDet "github.com/gabriel-sousa99/lerd/internal/php"
 	"github.com/gabriel-sousa99/lerd/internal/siteinfo"
 	"github.com/gabriel-sousa99/lerd/internal/siteops"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 // unitStatesOKFn snapshots every lerd-* unit's state plus a trust flag; a var so
@@ -59,9 +59,9 @@ func SuspendWorkersForIdle(site *config.Site) []string {
 			// suspended forever. collectRunningWorkers includes such orphans.
 			continue
 		}
-		stopWorkerByName(site, w)
 		suspended = append(suspended, w)
 	}
+	stopWorkersByName(site, suspended)
 	final := appendLostSuspended(site, suspended)
 	// A host-proxy site's dev server is its only request-serving process, so once
 	// idle-suspend stops it the proxy vhost 502s. Swap to the waking page instead.
@@ -103,16 +103,16 @@ func appendLostSuspended(site *config.Site, suspended []string) []string {
 	return suspended
 }
 
-// idleWorkerResumable reports whether ResumeWorkersForIdle (resumeWorkerByName)
+// idleWorkerResumable reports whether ResumeWorkersForIdle (resumeWorkersByName)
 // can bring a worker back. Idle-suspend must never stop a worker it can't
 // restart, or the worker is stranded suspended forever. Mirrors the branches of
-// resumeWorkerByName so the two stay in lockstep.
+// resumeWorkersByName so the two stay in lockstep.
 func idleWorkerResumable(site *config.Site, workerName string) bool {
 	switch workerName {
 	case "stripe":
 		return true
 	case hostProxyWorkerName:
-		// resumeWorkerByName only restarts the host-proxy worker when the project
+		// resumeWorkersByName only restarts the host-proxy worker when the project
 		// still declares a proxy command; without this guard a site whose proxy
 		// block was removed would be suspended but never resumed.
 		proj, _ := config.LoadProjectConfig(site.Path)
@@ -131,12 +131,10 @@ func idleWorkerResumable(site *config.Site, workerName string) bool {
 // engine self-heal stale suspended state after a `lerd start` restarted them.
 func ResumeWorkersForIdle(site *config.Site, workers []string) {
 	phpVersion := site.PHPVersion
-	if detected, err := phpDet.DetectVersion(site.Path); err == nil && detected != "" {
-		phpVersion = detected
+	if resolved, err := phpVersionForDir(site.Path); err == nil && resolved != "" {
+		phpVersion = resolved
 	}
-	for _, w := range workers {
-		resumeWorkerByName(site, w, phpVersion)
-	}
+	resumeWorkersByName(site, workers, phpVersion)
 	// Restore the host-proxy proxy vhost the suspend swapped to the waking page,
 	// once the dev server is listening again.
 	restoreHostProxyVhostAfterIdle(site, workers)
@@ -160,15 +158,11 @@ func swapHostProxyVhostToWaking(site *config.Site, suspended []string) {
 	if !hostProxyVhostSwapApplies(site.IsHostProxy(), suspended) {
 		return
 	}
-	if err := writeWakingHTML(site); err != nil {
-		fmt.Printf("[WARN] idle-suspend waking page %s: %v\n", site.Name, err)
-		return
-	}
-	if err := nginx.GenerateWakingVhost(*site); err != nil {
+	if err := swapSiteToWaking(site); err != nil {
 		fmt.Printf("[WARN] idle-suspend waking vhost %s: %v\n", site.Name, err)
 		return
 	}
-	nginx.ReloadOrWarn("")
+	webserver.ReloadOrWarn("")
 }
 
 // restoreHostProxyVhostAfterIdle restores a host-proxy site's proxy vhost after
@@ -192,7 +186,7 @@ func restoreHostProxyVhostAfterIdle(site *config.Site, workers []string) {
 		fmt.Printf("[WARN] idle-resume host-proxy vhost %s: %v\n", site.Name, err)
 		return
 	}
-	nginx.ReloadOrWarn("")
+	webserver.ReloadOrWarn("")
 }
 
 // hostProxyResumeWaitPort returns the host port idle-resume waits on before
@@ -212,7 +206,13 @@ func hostProxyResumeWaitPort(site *config.Site) int {
 // timeout elapses, polling cheaply. Gates the host-proxy proxy-vhost restore on
 // the dev server actually accepting connections again.
 func waitForHostPort(port int, timeout time.Duration) {
-	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	// Dial where the dev server was told to bind: Linux gives it the gateway
+	// address, which loopback never reaches.
+	host := hostProxyBindAddr()
+	if host == "0.0.0.0" {
+		host = "127.0.0.1"
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
@@ -223,12 +223,9 @@ func waitForHostPort(port int, timeout time.Duration) {
 	}
 }
 
-// SuspendWorktreeWorkersForIdle stops a git worktree's own per-worktree workers
-// (for Laravel that's just vite) by their worktree unit names and returns the
-// names stopped, for the caller to persist. Mirrors SuspendWorkersForIdle but
-// targets lerd-<w>-<site>-<wtBase> units and runs the vite build in the worktree
-// checkout so a sleeping worktree serves built assets. wtPath is the worktree's
-// checkout directory.
+// SuspendWorktreeWorkersForIdle stops the workers running for the worktree at
+// wtPath and returns their names to persist. Vite builds in the worktree's own
+// checkout first, so a sleeping worktree still serves built assets.
 func SuspendWorktreeWorkersForIdle(site *config.Site, wtPath string) []string {
 	running := collectRunningWorktreeWorkers(site, wtPath)
 
@@ -252,15 +249,12 @@ func SuspendWorktreeWorkersForIdle(site *config.Site, wtPath string) []string {
 // workers. Idempotent, like ResumeWorkersForIdle.
 func ResumeWorktreeWorkersForIdle(site *config.Site, wtPath string, workers []string) {
 	phpVersion := site.PHPVersion
-	if detected, err := phpDet.DetectVersion(wtPath); err == nil && detected != "" {
-		phpVersion = detected
+	if resolved, err := phpVersionForDir(wtPath); err == nil && resolved != "" {
+		phpVersion = resolved
 	}
-	fw, ok := config.GetFrameworkForDir(site.Framework, site.Path)
-	if !ok || fw.Workers == nil {
-		return
-	}
+	defs := worktreeWorkerDefs(site, wtPath)
 	for _, w := range workers {
-		worker, ok := fw.Workers[w]
+		worker, ok := defs[w]
 		if !ok {
 			continue
 		}
@@ -268,24 +262,41 @@ func ResumeWorktreeWorkersForIdle(site *config.Site, wtPath string, workers []st
 	}
 }
 
-// IdleSuspendStateIsStale reports whether a site's persisted idle-suspended set
-// has drifted from reality: a worker it claims to have suspended is actually
-// running. That happens when the workers were (re)started outside the idle engine
-// by an install or relink with an older lerd that didn't reconcile the list. Left
-// uncorrected it wedges the engine into believing the site is asleep forever, so
-// its idle workers never get re-suspended. The engine calls this at startup to
-// discard a stale list rather than seed itself from it.
+// IdleSuspendStateIsStale reports whether a site's idle-suspended set has drifted:
+// a listed worker runs, or one suspend would stop runs unlisted. Trusting it would
+// leave the engine believing the site asleep while those workers run for good.
 func IdleSuspendStateIsStale(site *config.Site) bool {
 	if len(site.IdleSuspendedWorkers) == 0 {
 		return false
 	}
-	running := collectRunningWorkers(site)
-	for _, w := range site.IdleSuspendedWorkers {
-		if containsString(running, w) {
+	for _, w := range collectRunningWorkers(site) {
+		if containsString(site.IdleSuspendedWorkers, w) {
+			return true
+		}
+		// One started since the site went to sleep, a dev command added to
+		// .lerd.yaml say, means it is awake. Suspend leaves vite without a build
+		// and orphaned units running on purpose, so those are not drift.
+		if w == "vite" && !viteManifestExists(site.Path, sitePublicDir(site)) {
+			continue
+		}
+		if idleWorkerResumable(site, w) {
 			return true
 		}
 	}
 	return false
+}
+
+// IdleWorkersStillAsleep is the part of a site's idle-suspended set that is
+// not running, the workers a stale set must not forget.
+func IdleWorkersStillAsleep(site *config.Site) []string {
+	running := collectRunningWorkers(site)
+	var asleep []string
+	for _, w := range site.IdleSuspendedWorkers {
+		if !containsString(running, w) {
+			asleep = append(asleep, w)
+		}
+	}
+	return asleep
 }
 
 // WorktreeIdleSuspendStateIsStale is IdleSuspendStateIsStale for a single git
@@ -298,9 +309,10 @@ func WorktreeIdleSuspendStateIsStale(site *config.Site, wtBase string, suspended
 	if len(suspended) == 0 {
 		return false
 	}
-	running := collectRunningWorktreeWorkersByBase(site, wtBase)
+	states := siteinfo.AllUnitStates()
 	for _, w := range suspended {
-		if containsString(running, w) {
+		unit := "lerd-" + w + "-" + site.Name + "-" + wtBase
+		if unitIsActiveOrActivating(unit) || timerIsActive(states, unit) {
 			return true
 		}
 	}
@@ -418,7 +430,7 @@ func ClearIdleSuspendOnStart(siteName, sitePath, workerName string) {
 	if err != nil {
 		return
 	}
-	if sitePath != "" && sitePath != site.Path {
+	if sitePath != "" && !config.SamePath(sitePath, site.Path) {
 		wtBase := config.WorktreeUnitSlug(filepath.Base(sitePath))
 		if next, changed := removeWorker(site.WorktreeIdleSuspended[wtBase], workerName); changed {
 			_ = config.SetWorktreeIdleSuspendedWorkers(siteName, wtBase, next)
@@ -435,4 +447,17 @@ func lastBytes(b []byte, n int) []byte {
 		return b
 	}
 	return b[len(b)-n:]
+}
+
+// worktreeWorkerDefs is every worker a worktree can run: main's, which auto-start
+// reads, with the branch's own definitions over them, so a worker either side
+// declares sleeps and wakes with the branch's command where it has one.
+func worktreeWorkerDefs(site *config.Site, wtPath string) map[string]config.FrameworkWorker {
+	defs := map[string]config.FrameworkWorker{}
+	for _, dir := range []string{site.Path, wtPath} {
+		if fw, ok := config.GetFrameworkForDir(site.Framework, dir); ok {
+			maps.Copy(defs, fw.Workers)
+		}
+	}
+	return defs
 }

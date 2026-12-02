@@ -8,12 +8,13 @@
   import BuildLog from '$components/BuildLog.svelte';
   import WizardStart from './wizard/WizardStart.svelte';
   import WizardBrowse from './wizard/WizardBrowse.svelte';
+  import { finishProjectName } from '$lib/projectName';
   import WizardCreate from './wizard/WizardCreate.svelte';
   import WizardQuestions from './wizard/WizardQuestions.svelte';
   import WizardSetup from './wizard/WizardSetup.svelte';
   import WizardBusy from './wizard/WizardBusy.svelte';
   import { closeModal } from '$stores/modals';
-  import { sites, loadSites } from '$stores/sites';
+  import { sites, loadSites, openSiteInBrowser } from '$stores/sites';
   import { goToTab } from '$stores/route';
   import {
     projectQuestions,
@@ -29,7 +30,7 @@
     type RunRequest,
     type SetupStep
   } from '$stores/wizard';
-  import { clearWizardState, loadWizardState, saveWizardState } from '$lib/wizardState';
+  import { clearWizardState, lastSitesFolder, loadWizardState, saveWizardState, setSitesFolder } from '$lib/wizardState';
   import { m } from '../paraglide/messages.js';
 
   type Step = 'start' | 'browse' | 'parent' | 'create' | 'questions' | 'setup' | 'done';
@@ -37,9 +38,12 @@
   let step = $state<Step>('start');
   let dir = $state('');
   let parent = $state('');
+  let sitesFolder = $state(lastSitesFolder());
+  let rememberFolder = $state(lastSitesFolder() !== '');
   let name = $state('');
   let framework = $state('');
   let frameworkVersion = $state('');
+  let starter = $state('');
 
   let questions = $state<ProjectQuestions | null>(null);
   let answers = $state<ProjectAnswers | null>(null);
@@ -65,7 +69,8 @@
   let resuming = $state(true);
   let error = $state('');
   let warning = $state('');
-  const domain = $derived($sites.find((s) => s.path === dir)?.domain ?? '');
+  const site = $derived($sites.find((s) => s.path === dir));
+  const domain = $derived(site?.domain ?? '');
 
   // Directories that are already sites, so the browser can mark them and the
   // wizard can offer the site instead of linking it a second time.
@@ -107,6 +112,7 @@
       name,
       framework,
       frameworkVersion,
+      starter,
       queue,
       runId: runId || undefined,
       runKind: runKind || undefined
@@ -217,13 +223,13 @@
   }
 
   async function scaffold() {
-    if (!name.trim()) return;
+    if (!finishProjectName(name)) return;
     // The target is known before the run starts, and persisting it now is what
     // lets a resume carry on into the questions even after the finished run has
     // aged out of the registry.
-    dir = joinPath(parent, name.trim());
+    dir = joinPath(parent, finishProjectName(name));
     const ok = await runAndWait(
-      { kind: 'scaffold', dir: parent, name: name.trim(), framework, framework_version: frameworkVersion },
+      { kind: 'scaffold', dir: parent, name: finishProjectName(name), framework, framework_version: frameworkVersion, starter },
       m.siteWizard_scaffolding()
     );
     if (!ok) return;
@@ -330,6 +336,13 @@
     if (target) goToTab('sites', target);
   }
 
+  // Opened inside the click, before finish awaits anything, so the browser keeps
+  // it a tab the user asked for rather than blocking it as a popup.
+  function openInBrowser() {
+    if (site) openSiteInBrowser(site);
+    finish();
+  }
+
   function cancel() {
     clearWizardState();
     closeModal();
@@ -351,6 +364,30 @@
     if (target) goToTab('sites', target);
   }
 
+  // A linked project is remembered by the folder holding it, so the next add
+  // opens beside it with its siblings in view.
+  function saveSitesFolder(folder: string) {
+    setSitesFolder(rememberFolder ? folder : '');
+  }
+
+  // A remembered folder that was moved or deleted would leave an empty browser
+  // with nothing to pick, so it is forgotten and the browser reopens at home.
+  function browseFailed(msg: string) {
+    const current = step === 'parent' ? parent : dir;
+    if (sitesFolder && !current) {
+      setSitesFolder('');
+      rememberFolder = false;
+      sitesFolder = '';
+      return;
+    }
+    error = msg;
+  }
+
+  function folderOf(path: string): string {
+    const cut = path.replace(/\/+$/, '').lastIndexOf('/');
+    return cut > 0 ? path.slice(0, cut) : '/';
+  }
+
   function chooseMode(next: 'link' | 'create') {
     step = next === 'create' ? 'parent' : 'browse';
     persist();
@@ -369,6 +406,7 @@
       name = saved.name ?? '';
       framework = saved.framework ?? '';
       frameworkVersion = saved.frameworkVersion ?? '';
+      starter = saved.starter ?? '';
       queue = saved.queue ?? [];
       runId = saved.runId ?? '';
       runKind = saved.runKind ?? '';
@@ -430,8 +468,16 @@
   });
 </script>
 
+{#snippet finishButtons()}
+  {#if site && !site.paused}
+    <DetailButton onclick={openInBrowser}>{m.sites_openInBrowser()}</DetailButton>
+  {/if}
+  <DetailButton tone="primary" onclick={finish}>{m.siteWizard_finish()}</DetailButton>
+{/snippet}
+
 <Modal open {title} onclose={running ? park : cancel} size={step === 'questions' ? 'xl' : 'lg'}>
-  {#if step !== 'start' && dir}
+  <!-- The browse steps show their own directory. -->
+  {#if step !== 'start' && step !== 'browse' && step !== 'parent' && dir}
     <div class="px-5 py-3 border-b border-gray-100 dark:border-lerd-border" transition:slide={{ duration: 160 }}>
       <div class="text-xs text-gray-400 mb-1">{m.link_directory()}</div>
       <div class="text-sm font-mono text-gray-700 dark:text-gray-300 truncate">{dir}</div>
@@ -461,21 +507,29 @@
           {(step === 'parent' ? parent : dir) || '...'}
         </div>
       </div>
-      <WizardBrowse
-        dir={step === 'parent' ? parent : dir}
-        onnavigate={(d) => (step === 'parent' ? (parent = d) : (dir = d))}
-        onerror={(msg) => (error = msg)}
-      />
+      {#key sitesFolder}
+        <WizardBrowse
+          dir={(step === 'parent' ? parent : dir) || sitesFolder}
+          onnavigate={(d) => (step === 'parent' ? (parent = d) : (dir = d))}
+          onerror={browseFailed}
+        />
+      {/key}
+      <label class="flex items-center gap-2 px-5 py-2 text-xs text-gray-600 dark:text-gray-400 border-t border-gray-100 dark:border-lerd-border">
+        <input type="checkbox" bind:checked={rememberFolder} class="rounded-sm border-gray-300 dark:border-lerd-border" />
+        {m.siteWizard_rememberFolder()}
+      </label>
     {:else if step === 'create'}
       <WizardCreate
         {parent}
         {name}
         {framework}
         {frameworkVersion}
+        {starter}
         onchange={(v) => {
           name = v.name;
           framework = v.framework;
           frameworkVersion = v.frameworkVersion;
+          starter = v.starter;
         }}
         onerror={(msg) => (error = msg)}
       />
@@ -523,7 +577,15 @@
           {m.siteWizard_openExisting({ domain })}
         </DetailButton>
       {:else}
-        <DetailButton tone="primary" onclick={loadQuestions} disabled={!dir || busy} loading={busy}>
+        <DetailButton
+          tone="primary"
+          onclick={() => {
+            saveSitesFolder(folderOf(dir));
+            void loadQuestions();
+          }}
+          disabled={!dir || busy}
+          loading={busy}
+        >
           {m.link_linkThisDir()}
         </DetailButton>
       {/if}
@@ -532,6 +594,7 @@
       <DetailButton
         tone="primary"
         onclick={() => {
+          saveSitesFolder(parent);
           step = 'create';
           persist();
         }}
@@ -548,7 +611,7 @@
       >
         {m.siteWizard_back()}
       </DetailButton>
-      <DetailButton tone="primary" onclick={scaffold} disabled={!name.trim() || !framework}>
+      <DetailButton tone="primary" onclick={scaffold} disabled={!finishProjectName(name) || !framework}>
         {m.siteWizard_create()}
       </DetailButton>
     {:else if step === 'questions'}
@@ -557,16 +620,16 @@
         {m.siteWizard_continue()}
       </DetailButton>
     {:else if step === 'setup'}
-      {#if finishedSteps.length > 0 || steps.length === 0}
-        <DetailButton tone="primary" onclick={finish}>{m.siteWizard_finish()}</DetailButton>
+      {#if finishedSteps.length > 0 || selectedSteps.length === 0}
+        {@render finishButtons()}
       {:else}
         <DetailButton onclick={finish}>{m.siteWizard_skipSetup()}</DetailButton>
-        <DetailButton tone="primary" onclick={runSetup} disabled={selectedSteps.length === 0}>
+        <DetailButton tone="primary" onclick={runSetup}>
           {m.siteWizard_runSetup()}
         </DetailButton>
       {/if}
     {:else if step === 'done'}
-      <DetailButton tone="primary" onclick={finish}>{m.siteWizard_finish()}</DetailButton>
+      {@render finishButtons()}
     {/if}
   {/snippet}
 </Modal>

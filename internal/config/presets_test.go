@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -202,6 +204,21 @@ func TestLoadPreset_Typesense(t *testing.T) {
 	}
 	if p.Default {
 		t.Errorf("typesense is an opt-in add-on preset and must not be default")
+	}
+}
+
+// Mailpit warns on every start about MP_DATA_FILE; MP_DATABASE replaces it and
+// has to keep the same file, or existing mail is left behind.
+func TestLoadPreset_MailpitDatabaseEnv(t *testing.T) {
+	p, err := LoadPreset("mailpit")
+	if err != nil {
+		t.Fatalf("LoadPreset(mailpit) error = %v", err)
+	}
+	if _, ok := p.Environment["MP_DATA_FILE"]; ok {
+		t.Error("mailpit still sets the deprecated MP_DATA_FILE")
+	}
+	if got := p.Environment["MP_DATABASE"]; got != "/data/mailpit.db" {
+		t.Errorf("MP_DATABASE = %q, want /data/mailpit.db", got)
 	}
 }
 
@@ -443,7 +460,7 @@ func TestResolveDynamicEnv_DiscoverFamily(t *testing.T) {
 
 	svc := &CustomService{
 		Name:  "phpmyadmin",
-		Image: "phpmyadmin:latest",
+		Image: "docker.io/library/phpmyadmin:latest",
 		DynamicEnv: map[string]string{
 			"PMA_HOSTS": "discover_family:mysql",
 		},
@@ -590,7 +607,7 @@ func TestResolveDynamicEnv_RepeatFamily(t *testing.T) {
 
 	svc := &CustomService{
 		Name:  "phpmyadmin",
-		Image: "phpmyadmin:latest",
+		Image: "docker.io/library/phpmyadmin:latest",
 		DynamicEnv: map[string]string{
 			"PMA_HOSTS":     "discover_family:mysql,mariadb",
 			"PMA_USERS":     "repeat_family:mysql,mariadb=root",
@@ -1660,5 +1677,142 @@ func TestRewriteDependencyHosts_StopsAtANameBoundary(t *testing.T) {
 	}
 	if got := svc.Environment["URL"]; got != "mysql://lerd-mariadb-11-8:3306/app" {
 		t.Errorf("URL = %q, want the host rewritten in place", got)
+	}
+}
+
+func TestResolveDynamicEnv_DiscoverFirst(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	t.Setenv("XDG_DATA_HOME", tmp)
+	if err := SaveCustomService(&CustomService{Name: "spamassassin", Image: "x", Family: "spamassassin"}); err != nil {
+		t.Fatalf("SaveCustomService: %v", err)
+	}
+
+	svc := &CustomService{
+		Name: "mailpit", Image: "x",
+		DynamicEnv: map[string]string{
+			"MP_ENABLE_SPAMASSASSIN": "discover_first:spamassassin={host}:783",
+		},
+	}
+	if err := ResolveDynamicEnv(svc); err != nil {
+		t.Fatalf("ResolveDynamicEnv: %v", err)
+	}
+	if got := svc.Environment["MP_ENABLE_SPAMASSASSIN"]; got != "lerd-spamassassin:783" {
+		t.Errorf("MP_ENABLE_SPAMASSASSIN = %q, want lerd-spamassassin:783", got)
+	}
+}
+
+func TestResolveDynamicEnv_DiscoverFirst_NoMemberClearsValue(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	t.Setenv("XDG_DATA_HOME", tmp)
+
+	svc := &CustomService{
+		Name: "mailpit", Image: "x",
+		Environment: map[string]string{"MP_ENABLE_SPAMASSASSIN": "stale:783"},
+		DynamicEnv: map[string]string{
+			"MP_ENABLE_SPAMASSASSIN": "discover_first:spamassassin={host}:783",
+		},
+	}
+	if err := ResolveDynamicEnv(svc); err != nil {
+		t.Fatalf("ResolveDynamicEnv: %v", err)
+	}
+	if got, ok := svc.Environment["MP_ENABLE_SPAMASSASSIN"]; ok {
+		t.Errorf("MP_ENABLE_SPAMASSASSIN = %q, want the key dropped when no member is installed", got)
+	}
+}
+
+func TestMailpitPresetScoresThroughSpamassassin(t *testing.T) {
+	p, err := LoadPreset("mailpit")
+	if err != nil {
+		t.Fatalf("LoadPreset: %v", err)
+	}
+	svc, err := p.Resolve("")
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if got := svc.DynamicEnv["MP_ENABLE_SPAMASSASSIN"]; got != "discover_first:spamassassin={host}:783" {
+		t.Errorf("MP_ENABLE_SPAMASSASSIN directive = %q, want the spamassassin discovery", got)
+	}
+}
+
+// TestPresetMeta_CarriesAdminRank checks the tie-break a preset declares reaches
+// the UI, which is what stops the alphabet deciding between two admin tools.
+func TestPresetMeta_CarriesAdminRank(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", dir)
+	presets := filepath.Join(dir, "lerd", "service-presets")
+	if err := os.MkdirAll(presets, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	yaml := "name: adminer\nimage: x\nadmin_for:\n  - mysql\nadmin_rank: 10\n"
+	if err := os.WriteFile(filepath.Join(presets, "adminer.yaml"), []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := LoadPreset("adminer")
+	if err != nil {
+		t.Fatalf("LoadPreset: %v", err)
+	}
+	if p.AdminRank != 10 {
+		t.Errorf("preset AdminRank = %d, want 10", p.AdminRank)
+	}
+	svc, err := p.Resolve("")
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if svc.AdminRank != 10 {
+		t.Errorf("resolved service AdminRank = %d, want 10", svc.AdminRank)
+	}
+}
+
+// suggest_for names the services whose page should offer this preset, which is
+// how a scoring backend reaches Mailpit's page without being its admin UI.
+func TestPresetMeta_CarriesSuggestFor(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", dir)
+	presets := filepath.Join(dir, "lerd", "service-presets")
+	if err := os.MkdirAll(presets, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	yaml := "name: spamassassin\nimage: x\nsuggest_for:\n  - mailpit\n"
+	if err := os.WriteFile(filepath.Join(presets, "spamassassin.yaml"), []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	metas, err := ListPresets()
+	if err != nil {
+		t.Fatalf("ListPresets: %v", err)
+	}
+	for _, m := range metas {
+		if m.Name == "spamassassin" {
+			if len(m.SuggestFor) != 1 || m.SuggestFor[0] != "mailpit" {
+				t.Errorf("SuggestFor = %v, want [mailpit]", m.SuggestFor)
+			}
+			return
+		}
+	}
+	t.Fatal("spamassassin missing from ListPresets")
+}
+
+// A drop-in fills the role its env_role names, or its family when it has none.
+func TestPresetFillsRole(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	for _, c := range []struct {
+		preset, role string
+		want         bool
+	}{
+		{"mariadb", "mysql", true},
+		{"mariadb", "mariadb", true},
+		{"postgres-pgvector", "postgres", true},
+		{"valkey", "redis", true},
+		{"mariadb", "postgres", false},
+		{"postgres", "mysql", false},
+	} {
+		p, err := LoadPreset(c.preset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := p.FillsRole(c.role); got != c.want {
+			t.Errorf("%s.FillsRole(%q) = %v, want %v", c.preset, c.role, got, c.want)
+		}
 	}
 }

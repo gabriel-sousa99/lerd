@@ -11,7 +11,7 @@ Useful for the things you'd otherwise do in `php artisan tinker` or a `bin/conso
 The Run button POSTs your code to `lerd-ui`, which executes it inside the site's PHP container and returns the captured output. The execution mode is driven by the framework definition's `tinker:` block (see [framework definitions](#framework-defined-repl) below):
 
 - **Framework-defined REPL**: when the active framework declares a `tinker:` block in its YAML and the declared `requires_package` / `requires_file` checks pass, lerd runs the framework's REPL. For Laravel that's `php artisan tinker --execute=...`, so the app is bootstrapped: `User::count()`, `Route::getRoutes()`, `Cache::get('foo')` all just work. The `mode` field in the response is set to the framework name (e.g. `"laravel"`).
-- **Plain `php` fallback**: any site without a satisfied framework REPL (Symfony, vanilla PHP, Laravel without `laravel/tinker` installed). The code is written to a temp script inside the site, with `vendor/autoload.php` auto-required if it exists, and executed via `php {file}`. `mode` is `"php"`.
+- **Plain `php` fallback**: any site without a satisfied framework REPL (vanilla PHP, Laravel without `laravel/tinker` installed, WordPress without wp-cli). The code is written to a temp script inside the site, with `vendor/autoload.php` auto-required if it exists, and executed via `php {file}`. `mode` is `"php"`.
 
 The active mode is shown as a small badge in the toolbar.
 
@@ -34,22 +34,30 @@ Resolution rules:
 2. If `requires_package` is set and `vendor/<package>` is missing, the framework's REPL is skipped.
 3. Otherwise, lerd runs `podman exec ... php <Command…>` and either appends `<execute_flag>=<code>` or pipes the code via stdin.
 
-To add Tinker support for another framework, ship a `tinker:` block in its YAML, no Go changes needed. Examples:
+To add Tinker support for another framework, ship a `tinker:` block in its YAML, no Go changes needed. What the store's frameworks run today:
+
+| Framework | Runs | In scope |
+|---|---|---|
+| Laravel, Lumen, Statamic, Winter, October | `artisan tinker --execute` | the booted app, facades, models |
+| WordPress, Bedrock | `wp eval` | WordPress loaded, `get_bloginfo()`, `WP_Query` |
+| Drupal | `drush php:eval` | the bootstrapped site, `\Drupal::service()` |
+| Symfony, Sulu | `php -r` with the autoloader | project and vendor classes |
+| Tempest | `php -r` after `Tempest::boot()` | the container, through `Tempest\Container\get()` |
+| Yii 2 | `php -r` after building the console app | `Yii::$app` |
+| Yii 3 | `php -r` after building the DI container | `$container` |
+
+A framework that ships no REPL of its own boots itself in a `php -r` script that then evaluates the code tinker pipes in on stdin. This is the Yii 2 block, trimmed:
 
 ```yaml
-# A hypothetical Symfony with psysh installed
 tinker:
-  command: ["vendor/bin/psysh"]
-  requires_package: psy/psysh
+  command:
+    - "-r"
+    - "require 'vendor/autoload.php'; require 'vendor/yiisoft/yii2/Yii.php'; new yii\\console\\Application(require 'config/console.php'); eval(stream_get_contents(STDIN));"
+  requires_package: yiisoft/yii2
+  requires_file: config/console.php
 ```
 
-```yaml
-# A Drupal-with-drush setup
-tinker:
-  command: ["vendor/bin/drush", "php-eval"]
-  execute_flag: ""    # piped via stdin
-  requires_file: drush.php
-```
+A framework that installs its own error handler, as Tempest and WordPress do, should hand fatals back to PHP in that script, or a run that fails comes back blank.
 
 ## Snippets
 
@@ -89,17 +97,17 @@ The output panel is styled like a read-only editor: bordered box, monospace, lin
 
 ## Editor
 
-The [Monaco editor](https://microsoft.github.io/monaco-editor/) (the engine behind VS Code) with PHP syntax highlighting, line numbers, bracket matching, undo/redo, and line wrapping. Light/dark theme follows the Lerd theme. Monaco is lazy-loaded the first time you open any editor surface, so it never weighs down the initial dashboard load.
+The [Monaco editor](https://microsoft.github.io/monaco-editor/) (the engine behind VS Code) with PHP syntax highlighting, line numbers, bracket matching, undo/redo, and line wrapping. The editor and the result pane wear the chosen Lerd theme: they sit on the theme's surface in light and dark mode, and keywords take its accent colour. The **Aa** button in the toolbar opens a text size control that scales the editor and the result pane together. The size is shared with the `.env` editor and the git diff, which carry the same button, and every other code editor in the dashboard follows it, remembered per browser. Monaco is lazy-loaded the first time you open any editor surface, so it never weighs down the initial dashboard load.
 
 ### Language intelligence (phpantom_lsp)
 
-Autocomplete, diagnostics, hover, and signature help are powered by [phpantom_lsp](https://github.com/PHPantom-dev/phpantom_lsp), a fast, self-contained Rust PHP language server. It bundles phpstorm-stubs and the Mago parser, so it needs no PHP runtime to analyze a project, lerd runs it on the host (managed binary in `~/.local/share/lerd/bin/phpantom_lsp`, like `fnm`/`mkcert`/`composer`) pointed at the site's project directory.
+Autocomplete, diagnostics, hover, and signature help are powered by [phpantom_lsp](https://github.com/PHPantom-dev/phpantom_lsp), a fast, self-contained Rust PHP language server. It bundles phpstorm-stubs and the Mago parser, so it needs no PHP runtime to analyze a project, lerd runs it on the host (managed binary in `~/.local/share/lerd/bin/phpantom_lsp`, like `mkcert`/`composer`) pointed at the site's project directory.
 
 Because it analyzes the real project, completions are genuinely project-aware: your Eloquent models, relationships, scopes, casts and Builder chains resolve end-to-end, alongside framework facades, vendor classes, and the PHP standard library. Hover a symbol for its docblock; type `(` inside a call for signature help.
 
 Quick fixes and imports are wired in too: the "Class not found" diagnostic offers an **Import `App\Models\X`** action, and accepting a class from the completion list brings its `use` statement along. Imports land at the top of the buffer with a blank line separating them from your code. Document formatting runs through phpantom on `Shift+Alt+F` and automatically on paste.
 
-Highlighting comes from Monaco's own PHP grammar, registered to start inside PHP because tinker buffers carry no `<?php` opener, with phpantom's semantic tokens layered over it for what a grammar cannot know, such as a static call or a closure parameter. The grammar colours the buffer on its own when the server is unavailable.
+Highlighting comes from Monaco's own PHP grammar, registered to start inside PHP because tinker buffers carry no `<?php` opener, with phpantom's full semantic token stream layered over it, so classes, functions, methods and properties are coloured by what they resolve to. Lerd starts phpantom with its own global `.phpantom.toml` asking for `mode = "full"`, since phpantom's default only adds the tokens an editor grammar cannot infer and Monaco's grammar cannot tell those identifiers apart; a project's own `.phpantom.toml` still overrides it. The grammar colours the buffer on its own when the server is unavailable.
 
 The browser connects to the server over a WebSocket (`/api/lsp/php`). `lerd-ui` spawns one `phpantom_lsp` process per connection, rooted at the site (or worktree) path, and bridges its stdio LSP traffic to Monaco. Tinker buffers are headerless PHP, so the bridge presents the document to the server with a synthetic leading `<?php` line (and offsets positions accordingly), you keep typing bare snippets while the server still parses valid PHP.
 
@@ -128,6 +136,7 @@ The editor contents are saved to `localStorage` under `tinker:{domain}:draft`, s
 | Duration | Shown after a run, in milliseconds. |
 | Snippets | Opens the snippets menu: load one into the editor, save the editor contents as a new or updated snippet, or delete one. See [Snippets](#snippets). |
 | Split direction | Flips the editor and output between side by side and stacked. Hidden on narrow screens, where stacked is the only sensible layout. The choice is remembered across sessions under `tinker:splitDir`. |
+| Divider | Drag the bar between the editor and output to resize them, left and right or top and bottom. Double click it to go back to an even split. The size is remembered across sessions under `tinker:splitRatio`. |
 | Full screen | Expands the editor and output to fill the viewport, hiding the surrounding navigation. The site domain, and the branch when you are on a worktree, appear next to the mode badge so you can see what you are running against. Press `Esc` or click the button again to leave. |
 | `Copy code` | Copies the editor contents to the clipboard. |
 | Clear | Wipes both the editor and the output. |

@@ -1,6 +1,11 @@
 <script lang="ts">
+  import CoffeeMark from '$components/CoffeeMark.svelte';
+  import { pollWhileVisible } from '$lib/pollWhileVisible';
   import { onMount, onDestroy } from 'svelte';
   import Badge from '$components/Badge.svelte';
+  import BackButton from '$components/BackButton.svelte';
+  import { isDesktop } from '$lib/media';
+  import { sidePanelHidden } from '$stores/sidePanel';
   import FrameworkMark from '$components/FrameworkMark.svelte';
   import { frameworkMarks } from '$stores/frameworkMarks';
   import {
@@ -11,9 +16,10 @@
     pinSite,
     unpinSite,
     restartSite,
+    initGit,
     openSiteInBrowser,
     openTerminal,
-    openEditor,
+    openInEditor,
     openFolder,
     loadSites,
     activeWorktreeDomain,
@@ -28,23 +34,37 @@
     openGroupModal,
     openSiteUnlinkModal,
     openWorktreeAddModal,
+    openBranchSwitchModal,
     openWorktreeRemoveModal
   } from '$stores/modals';
+  import GitChangesButton from '$components/GitChangesButton.svelte';
   import Icon from '$components/Icon.svelte';
   import { tooltip } from '$lib/tooltip';
   import { accessMode } from '$stores/accessMode';
+  import { editors, loadEditors } from '$stores/editors';
   import { idleEnabled } from '$stores/idle';
   import { status, loadStatus } from '$stores/status';
   import { xdebugOn, xdebugOff, type XdebugMode } from '$stores/xdebug';
   import { apiBase } from '$lib/api';
+  import { notifyLocalFailure } from '$lib/notify';
   import { homeShorten } from '$lib/path';
   import DomainMorePill from './DomainMorePill.svelte';
   import ShareLink from './ShareLink.svelte';
   import ShareMenu from './ShareMenu.svelte';
-  import WorkspacePicker from './WorkspacePicker.svelte';
+  import WorkspaceMenuItems from './WorkspaceMenuItems.svelte';
+  import GitStatusBadge from '$components/GitStatusBadge.svelte';
+  import GitSync from '$components/GitSync.svelte';
+  import BrowserLogsSiteToggle from '$components/BrowserLogsSiteToggle.svelte';
+  import DumpBridgeToggle from '$components/DumpBridgeToggle.svelte';
+  import ProfilerToggle from '$components/ProfilerToggle.svelte';
+  import PagePluginsMenu from '$components/PagePluginsMenu.svelte';
+  import { debugCaptureEnabled } from '$stores/queries';
+  import { loadGitStatus, checkoutFor, gitDirty, noRepoBySite, refreshNoRepo, type GitCheckout } from '$lib/gitStatus';
+  import { marquee } from '$lib/marquee';
   import { m } from '../../paraglide/messages.js';
 
   import type { Snippet } from 'svelte';
+  import { tablist } from '$lib/tablist';
 
   interface Props {
     site: Site;
@@ -112,21 +132,76 @@
   const activePathLabel = $derived(homeShorten(activePath, $status.home));
   const activeFrameworkLabel = $derived(activeWorktree?.framework_label || site.framework_label);
 
-  type TabEntry = { branch: string; domain: string; isMain: boolean };
+  type TabEntry = { branch: string; gitBranch: string; domain: string; path: string; isMain: boolean };
   const tabEntries = $derived.by<TabEntry[]>(() => {
     const main: TabEntry = {
       branch: site.branch || 'main',
+      gitBranch: site.branch || 'main',
       domain: site.domain,
+      path: site.path || '',
       isMain: true
     };
     const wts: TabEntry[] = (site.worktrees || []).map((wt) => ({
       branch: wt.branch || '',
+      gitBranch: wt.git_branch || wt.branch || '',
       domain: wt.domain || '',
+      path: wt.path || '',
       isMain: false
     }));
     return [main, ...wts];
   });
   const showWorktreeTabs = $derived(Boolean(site.branch) && !site.paused);
+  const activeEntry = $derived(
+    tabEntries.find((e) => (e.isMain ? activeWorktreeBranch === '' : e.branch === activeWorktreeBranch))
+  );
+
+  // Git state changes outside lerd (an editor, a terminal), so it is polled while
+  // the site is open and re-read when the window regains focus.
+  // The last answer stays up until the next one lands: clearing it on every rerun
+  // made the marker blink. Keyed by domain so another site's state never shows.
+  let gitLast = $state<{ domain: string; checkouts: GitCheckout[] }>({ domain: '', checkouts: [] });
+  const gitCheckouts = $derived(gitLast.domain === site.domain ? gitLast.checkouts : []);
+  // Keyed on a string, not the site object every snapshot replaces: rerunning
+  // the effect restarts the poll, and a restart reads git at once.
+  const gitPollDomain = $derived(showWorktreeTabs ? site.domain : '');
+  $effect(() => {
+    const domain = gitPollDomain;
+    if (!domain) return;
+    return pollWhileVisible(() => {
+      loadGitStatus(domain)
+        .then((checkouts) => (gitLast = { domain, checkouts }))
+        .catch(() => {});
+    }, 10_000);
+  });
+  // No branch can also mean a subfolder of a bigger repo, where a nested init
+  // would shadow the parent. Keyed on the values that matter, not the site
+  // object every list refresh replaces, and re-asked like the tabs' state.
+  const repoCheckFor = $derived(site.branch || site.paused ? '' : site.domain);
+  const noRepo = $derived(repoCheckFor !== '' && $noRepoBySite[repoCheckFor] === true);
+  $effect(() => {
+    const domain = repoCheckFor;
+    if (!domain) return;
+    return pollWhileVisible(() => void refreshNoRepo(domain).catch(() => {}), 10_000);
+  });
+  // Pull is fast-forward only, so a failure means git refused and its own words say why.
+  function refreshGit() {
+    const domain = site.domain;
+    loadGitStatus(domain)
+      .then((checkouts) => (gitLast = { domain, checkouts }))
+      .catch(() => {});
+  }
+  let initingGit = $state(false);
+  async function runInitGit() {
+    initingGit = true;
+    const res = await initGit(site.domain);
+    initingGit = false;
+    if (!res.ok) {
+      openErrorModal(res.error || m.common_requestFailed(), m.sites_initGit());
+      return;
+    }
+    await loadSites();
+  }
+
   const urlEditable = $derived(!site.paused && !activeWorktreeBranch);
   // HTTPS toggle no longer gated on dns.enabled: the mkcert CA is installed
   // regardless of the DNS choice (see oracle.19), and .localhost domains
@@ -200,7 +275,8 @@
   async function togglePause() {
     pauseBusy = true;
     try {
-      await (site.paused ? resumeSite(site.domain) : pauseSite(site.domain));
+      const res = await (site.paused ? resumeSite(site.domain) : pauseSite(site.domain));
+      if (!res.ok) notifyLocalFailure('site_pause', site.domain, res.error || m.common_failed());
       await loadSites();
     } finally {
       pauseBusy = false;
@@ -253,6 +329,14 @@
       ev.stopPropagation();
     }
   }
+  // Only the host may read the editor choice; a remote session would get a 403.
+  $effect(() => {
+    if ($accessMode.local) loadEditors();
+  });
+  async function openEditor() {
+    const res = await openInEditor(site.domain, activeWorktreeBranch);
+    if (!res.ok) openErrorModal(res.error ?? '');
+  }
   onMount(() => {
     document.addEventListener('click', onDocClick, true);
     document.addEventListener('keydown', onDocKey);
@@ -265,26 +349,28 @@
 
 <div class="border-b border-gray-100 dark:border-lerd-border shrink-0 @container flex flex-col">
   {#if showWorktreeTabs}
-    <div class="flex items-end bg-gray-50/60 dark:bg-white/[0.02]">
-      <div class="flex items-center gap-0.5 px-3 pt-3 overflow-x-auto flex-1 min-w-0">
+    <div class="flex items-center page-header">
+      <div class="flex items-center gap-1 px-3 py-1 -my-1 overflow-x-auto flex-1 min-w-0">
+      {#if !$isDesktop}<BackButton />{/if}
       {#each tabEntries as e (e.isMain ? '__main__' : e.branch)}
         {@const isActive = e.isMain ? activeWorktreeBranch === '' : e.branch === activeWorktreeBranch}
+        {@const git = checkoutFor(gitCheckouts, e)}
         <div
-          class="group flex items-center rounded-t-md border-t border-l border-r transition-colors max-w-56 shrink-0 {isActive
-            ? 'bg-white dark:bg-lerd-bg border-gray-200 dark:border-lerd-border'
-            : 'bg-transparent border-transparent hover:bg-gray-100/60 dark:hover:bg-white/5'}"
+          class="group flex items-center rounded-lg transition-colors max-w-56 shrink-0 {isActive
+            ? 'bg-white dark:bg-white/10 shadow-sm dark:shadow-none'
+            : 'hover:bg-gray-200/60 dark:hover:bg-white/5'}"
         >
           <button
             type="button"
             onclick={() => pickWorktree(e)}
-            use:tooltip={e.domain}
-            class="flex items-center gap-1.5 pl-3 pr-3 py-2.5 text-xs min-w-0 {isActive
+            use:tooltip={`${e.gitBranch} · ${e.domain}`}
+            class="flex items-center gap-1.5 pl-3 pr-3 py-2 text-xs min-w-0 {isActive
               ? 'text-gray-800 dark:text-gray-100 font-medium'
               : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'}"
           >
             {#if e.isMain}
               <svg
-                class="w-3.5 h-3.5 shrink-0 {isActive ? 'text-lerd-red' : 'text-gray-400 dark:text-gray-500'}"
+                class="w-3.5 h-3.5 shrink-0 {isActive ? 'text-lerd-red' : 'text-gray-500 dark:text-gray-400'}"
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2"
@@ -308,7 +394,8 @@
                 <path d="M6 3v12M15 6a3 3 0 1 0 6 0a3 3 0 1 0-6 0M3 18a3 3 0 1 0 6 0a3 3 0 1 0-6 0M18 9a9 9 0 0 1-9 9" />
               </svg>
             {/if}
-            <span class="font-mono truncate leading-none">{e.branch}</span>
+            <span class="font-mono truncate leading-none" use:marquee><span>{e.branch}</span></span>
+            {#if git}<GitStatusBadge status={git} />{/if}
           </button>
           {#if !e.isMain}
             <button
@@ -325,6 +412,21 @@
                 <path d="M6 18L18 6M6 6l12 12" />
               </svg>
             </button>
+          {:else if $accessMode.localControl}
+            <button
+              type="button"
+              onclick={(ev) => {
+                ev.stopPropagation();
+                openBranchSwitchModal(site);
+              }}
+              use:tooltip={m.sites_switchBranch()}
+              aria-label={m.sites_switchBranch()}
+              class="shrink-0 mr-1 w-4 h-4 flex items-center justify-center rounded-sm text-gray-400 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/10 transition-colors"
+            >
+              <svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">
+                <path d="M8 9l4-4 4 4M16 15l-4 4-4-4" />
+              </svg>
+            </button>
           {/if}
         </div>
       {/each}
@@ -332,7 +434,7 @@
         <button
           type="button"
           onclick={() => openWorktreeAddModal(site)}
-          class="ml-1 mb-0.5 w-6 h-6 flex items-center justify-center rounded-md text-gray-400 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors shrink-0"
+          class="ml-1 w-6 h-6 flex items-center justify-center rounded-md text-gray-400 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors shrink-0"
           use:tooltip={m.worktreeMgr_add()}
           aria-label={m.worktreeMgr_add()}
         >
@@ -342,10 +444,52 @@
         </button>
       {/if}
       </div>
+      {#if activeEntry}
+        {@const git = checkoutFor(gitCheckouts, activeEntry)}
+        {@const syncs = git?.upstream || git?.publishable}
+        {#if git && (syncs || gitDirty(git)) && $accessMode.localControl}
+          <div class="shrink-0 mr-3 flex items-center gap-0.5">
+            {#if gitDirty(git)}
+              <GitChangesButton domain={site.domain} path={git.path} branchLabel={activeEntry.branch} />
+            {/if}
+            {#if syncs}
+              <GitSync
+                domain={site.domain}
+                branch={activeEntry.isMain ? '' : activeEntry.branch}
+                branchLabel={activeEntry.branch}
+                path={git.path}
+                status={git}
+                onDone={refreshGit}
+              />
+            {/if}
+          </div>
+        {/if}
+      {/if}
     </div>
+  {:else if noRepo && !site.paused}
+    <div class="flex items-center page-header">
+      <div class="px-3">
+      <button
+        type="button"
+        onclick={runInitGit}
+        disabled={initingGit}
+        use:tooltip={m.sites_initGitHint()}
+        class="flex items-center gap-1.5 px-3 py-2 text-xs rounded-lg bg-white dark:bg-white/10 shadow-sm dark:shadow-none text-gray-800 dark:text-gray-100 font-medium opacity-60 hover:opacity-100 transition-opacity disabled:opacity-40"
+      >
+        <svg class="w-3.5 h-3.5 shrink-0 text-lerd-red" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">
+          <path d="M6 3v12M15 6a3 3 0 1 0 6 0a3 3 0 1 0-6 0M3 18a3 3 0 1 0 6 0a3 3 0 1 0-6 0M18 9a9 9 0 0 1-9 9" />
+        </svg>
+        <span>{m.sites_initGit()}</span>
+      </button>
+      </div>
+    </div>
+  {:else if $sidePanelHidden && $isDesktop}
+    <!-- The list's restore button pins to this strip; without it it would cover the address row. -->
+    <div class="page-header"></div>
   {/if}
 
   <div class="p-3 flex items-center gap-3">
+    {#if !$isDesktop && !showWorktreeTabs}<BackButton />{/if}
     <div
       class="group flex-1 min-w-0 flex items-center gap-2 h-8 pl-3 pr-2 rounded-full border bg-gray-50 dark:bg-white/[0.03] transition-colors {site.paused
         ? 'border-gray-200 dark:border-lerd-border opacity-70'
@@ -360,7 +504,7 @@
           use:tooltip={site.tls ? m.sites_controls_httpsToggle_on() : m.sites_controls_httpsToggle_off()}
           class="shrink-0 -ml-1 p-1 rounded-sm transition-colors disabled:opacity-50 {site.tls
             ? 'text-emerald-500 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-900/20'
-            : 'text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300 hover:bg-gray-100 dark:hover:bg-white/5'}"
+            : 'text-gray-500 dark:text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 hover:bg-gray-100 dark:hover:bg-white/5'}"
         >
           {#if tlsBusy}
             <svg class="animate-spin w-3.5 h-3.5" fill="none" viewBox="0 0 24 24">
@@ -405,7 +549,7 @@
         must fall through to the ordinary "TLS off" padlock below.
       -->
       {:else}
-        <span class="shrink-0 -ml-1 p-1 inline-flex items-center text-gray-400 dark:text-gray-500" aria-label={m.sites_tls_off()}>
+        <span class="shrink-0 -ml-1 p-1 inline-flex items-center text-gray-500 dark:text-gray-400" aria-label={m.sites_tls_off()}>
           <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
               stroke-linecap="round"
@@ -426,7 +570,7 @@
         />
       {:else}
         <svg
-          class="w-4 h-4 shrink-0 text-gray-400 dark:text-gray-500"
+          class="w-4 h-4 shrink-0 text-gray-500 dark:text-gray-400"
           fill="none"
           stroke="currentColor"
           viewBox="0 0 24 24"
@@ -448,12 +592,12 @@
           aria-label={m.sites_manageDomains()}
           class="flex items-center min-w-0 flex-1 font-mono cursor-text text-left pt-1.5"
         >
-          <span class="text-sm text-gray-400 dark:text-gray-500 shrink-0 leading-none">{scheme}</span>
+          <span class="text-sm text-gray-500 dark:text-gray-400 shrink-0 leading-none">{scheme}</span>
           <span class="text-sm font-semibold text-gray-800 dark:text-gray-100 truncate leading-none">{activeDomain}</span>
         </button>
       {:else}
         <span title={scheme + activeDomain} class="flex items-baseline min-w-0 flex-1 font-mono pt-1.5">
-          <span class="text-sm text-gray-400 dark:text-gray-500 shrink-0 leading-none">{scheme}</span>
+          <span class="text-sm text-gray-500 dark:text-gray-400 shrink-0 leading-none">{scheme}</span>
           <span class="text-sm font-semibold text-gray-800 dark:text-gray-100 truncate leading-none">{activeDomain}</span>
         </span>
       {/if}
@@ -465,12 +609,24 @@
           <!-- A worktree reports its own framework_label but never a framework
                name of its own, so the mark and the tone come from the site. -->
           {@const framework = site.framework}
-          <span class="hidden @md:inline-flex">
+          <span
+            class="@2xl:hidden inline-flex w-4 h-4"
+            role="img"
+            aria-label={activeFrameworkLabel}
+            use:tooltip={activeFrameworkLabel}><FrameworkMark name={framework} /></span
+          >
+          <span class="hidden @2xl:inline-flex">
             <Badge tone="framework" brand={framework ? $frameworkMarks[framework]?.color : undefined}>
               <FrameworkMark name={framework} tint={false} />
               {activeFrameworkLabel}
             </Badge>
           </span>
+        {/if}
+        {#if site.runtime === 'frankenphp'}
+          <Badge tone="frankenphp" title={m.sites_badges_frankenphpTip()}>
+            {m.sites_badges_frankenphp()}{#if site.runtime_worker}
+              · {m.sites_badges_frankenphpWorker()}{/if}
+          </Badge>
         {/if}
         {#if lanOn && lanURL}
           <span class="hidden @md:inline-flex items-center gap-1 text-[10px] text-teal-600 dark:text-teal-400">
@@ -506,7 +662,7 @@
           onclick={onOpenNginx}
           aria-label={m.sites_nginx_editTitle()}
           use:tooltip={m.sites_nginx_editTitle()}
-          class="shrink-0 -mr-1 p-1 rounded-sm text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300 hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
+          class="shrink-0 -mr-1 p-1 rounded-sm text-gray-500 dark:text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
         >
           <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">
             <line x1="3" y1="8" x2="21" y2="8" />
@@ -561,24 +717,18 @@
         </button>
       {/if}
 
-      {#if !activeWorktreeBranch && !site.host_proxy}
+      {#if !activeWorktreeBranch}
         <button
           type="button"
           onclick={() => openGroupModal(site)}
           aria-label={m.group_manage()}
           use:tooltip={site.group ? 'Manage group' : 'Group with another site'}
-          class="w-8 h-8 flex items-center justify-center rounded-md transition-colors hover:bg-gray-100 dark:hover:bg-white/5 {site.group
+          class="hidden @2xl:flex w-8 h-8 items-center justify-center rounded-md transition-colors hover:bg-gray-100 dark:hover:bg-white/5 {site.group
             ? 'text-lerd-red'
             : 'text-gray-500 dark:text-gray-400 hover:text-lerd-red'}"
         >
           <Icon name="group" class="w-4 h-4" />
         </button>
-      {/if}
-
-      <!-- A group secondary shows its main's workspace and moves with it, so it
-           has nothing of its own to pick. -->
-      {#if $accessMode.localControl && !activeWorktreeBranch && !site.group_subdomain}
-        <WorkspacePicker {site} />
       {/if}
 
       {#if showLanToggle}
@@ -589,8 +739,16 @@
           {lanBusy}
           lanUrl={lanURL}
           onToggleLan={flipLAN}
-          visibleClass="hidden @md:flex"
+          visibleClass="hidden @2xl:flex"
         />
+      {/if}
+
+      <!-- These switches sit in the site list's header; with the list hidden they come here, beside Xdebug. -->
+      {#if $sidePanelHidden && $isDesktop && $accessMode.localControl}
+        <div class="hidden @md:flex items-center">
+          <span class="w-8 h-8 flex items-center justify-center"><DumpBridgeToggle /></span>
+          <span class="w-8 h-8 flex items-center justify-center"><ProfilerToggle /></span>
+        </div>
       {/if}
 
       {#if showXdebug && !site.paused}
@@ -620,6 +778,29 @@
         </button>
       {/if}
 
+      <!-- Pages carry the script only while debug capture is on, and FrankenPHP
+           sites are not covered yet. -->
+      {#if $accessMode.localControl && $debugCaptureEnabled && !site.paused && site.runtime !== 'frankenphp'}
+        <BrowserLogsSiteToggle site={site.name ?? site.domain} class="hidden @md:flex" />
+      {/if}
+      {#if $accessMode.localControl && !site.paused && site.runtime !== 'frankenphp'}
+        <PagePluginsMenu site={site.name ?? site.domain} class="hidden @md:flex" />
+      {/if}
+
+      {#if $accessMode.local && $editors.global}
+        <button
+          type="button"
+          onclick={() => openEditor()}
+          aria-label={m.sites_openInEditor()}
+          use:tooltip={m.sites_openInEditor()}
+          class="hidden @md:flex w-8 h-8 items-center justify-center rounded-md text-gray-500 dark:text-gray-400 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
+        >
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4" />
+          </svg>
+        </button>
+      {/if}
+
       {#if $accessMode.localControl}
         <button
           type="button"
@@ -637,28 +818,20 @@
             />
           </svg>
         </button>
-        <!-- Open in editor (VS Code / Cursor / JetBrains / $EDITOR_GUI). Fork
-             addition; lives next to the terminal button so the pair reads as
-             "abrir terminal aqui" + "abrir editor aqui". Same loopback-only
-             gating because both spawn host-side GUI apps. -->
+
+      {/if}
+
+      <!-- Pinning lives in the overflow menu; only a pinned site earns a switch here. -->
+      {#if $idleEnabled && site.pinned && !site.paused && !activeWorktreeBranch}
         <button
           type="button"
-          onclick={() => openEditor(site.domain, activeWorktreeBranch)}
-          title="Abrir no editor (VS Code, Cursor, PhpStorm, …)"
-          aria-label="Abrir no editor"
-          class="hidden @md:flex w-8 h-8 items-center justify-center rounded-md text-gray-500 dark:text-gray-400 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
-        >
-          <!-- Code-style angle brackets icon — generic enough to not look
-               like the official VS Code logo (avoids trademark friction). -->
-          <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              stroke-width="2"
-              d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"
-            />
-          </svg>
-        </button>
+          onclick={togglePin}
+          disabled={pinBusy}
+          aria-label={m.sites_unpin()}
+          aria-pressed="true"
+          use:tooltip={m.sites_pinned()}
+          class="w-8 h-8 flex items-center justify-center rounded-md transition-colors disabled:opacity-50 text-emerald-500 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-900/20"
+        ><CoffeeMark class="w-4 h-4" /></button>
       {/if}
 
       <div class="relative" bind:this={overflowEl}>
@@ -718,9 +891,7 @@
                   ? 'text-amber-600 dark:text-amber-400'
                   : 'text-gray-700 dark:text-gray-200'}"
               >
-                <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill={site.pinned ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="2" stroke-linejoin="round">
-                  <path d="M16 9V4h1a1 1 0 0 0 0-2H7a1 1 0 0 0 0 2h1v5l-2 3v2h5v5l1 1 1-1v-5h5v-2l-2-3z" />
-                </svg>
+                <CoffeeMark class="w-3.5 h-3.5 shrink-0" />
                 {pinBusy ? '...' : site.pinned ? m.sites_unpin() : m.sites_pin()}
               </button>
             {/if}
@@ -765,25 +936,7 @@
                 </svg>
                 {m.common_terminal()}
               </button>
-              <button
-                type="button"
-                role="menuitem"
-                onclick={() => {
-                  overflowOpen = false;
-                  openEditor(site.domain, activeWorktreeBranch);
-                }}
-                class="w-full px-3 py-1.5 text-xs text-left flex items-center gap-2 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-white/5 transition-colors"
-              >
-                <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="2"
-                    d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"
-                  />
-                </svg>
-                Abrir no editor
-              </button>
+
             {/if}
             {#if !site.paused && !activeWorktreeBranch}
               <button
@@ -806,6 +959,22 @@
                 {m.sites_manageDomains()}
               </button>
             {/if}
+            {#if !activeWorktreeBranch}
+              <button
+                type="button"
+                role="menuitem"
+                onclick={() => {
+                  overflowOpen = false;
+                  openGroupModal(site);
+                }}
+                class="@2xl:hidden w-full px-3 py-1.5 text-xs text-left flex items-center gap-2 transition-colors hover:bg-gray-50 dark:hover:bg-white/5 {site.group
+                  ? 'text-lerd-red'
+                  : 'text-gray-700 dark:text-gray-200'}"
+              >
+                <Icon name="group" class="w-3.5 h-3.5 shrink-0" />
+                {site.group ? 'Manage group' : 'Group with another site'}
+              </button>
+            {/if}
             {#if showLanToggle}
               <button
                 type="button"
@@ -815,7 +984,7 @@
                   flipLAN();
                 }}
                 disabled={lanBusy}
-                class="@md:hidden w-full px-3 py-1.5 text-xs text-left flex items-center gap-2 hover:bg-gray-50 dark:hover:bg-white/5 transition-colors disabled:opacity-50 {lanOn ? 'text-teal-600 dark:text-teal-400' : 'text-gray-700 dark:text-gray-200'}"
+                class="@2xl:hidden w-full px-3 py-1.5 text-xs text-left flex items-center gap-2 hover:bg-gray-50 dark:hover:bg-white/5 transition-colors disabled:opacity-50 {lanOn ? 'text-teal-600 dark:text-teal-400' : 'text-gray-700 dark:text-gray-200'}"
               >
                 <Icon name="wifi" class="w-3.5 h-3.5 shrink-0" />
                 {lanOn ? m.sites_controls_lanToggle_on() : m.sites_controls_lanToggle_off()}
@@ -831,7 +1000,7 @@
                   else startTunnelAuto();
                 }}
                 disabled={tunnelBusy}
-                class="@md:hidden w-full px-3 py-1.5 text-xs text-left flex items-center gap-2 hover:bg-gray-50 dark:hover:bg-white/5 transition-colors disabled:opacity-50 {tunnelURL ? 'text-violet-600 dark:text-violet-400' : 'text-gray-700 dark:text-gray-200'}"
+                class="@2xl:hidden w-full px-3 py-1.5 text-xs text-left flex items-center gap-2 hover:bg-gray-50 dark:hover:bg-white/5 transition-colors disabled:opacity-50 {tunnelURL ? 'text-violet-600 dark:text-violet-400' : 'text-gray-700 dark:text-gray-200'}"
               >
                 <Icon name="globe" class="w-3.5 h-3.5 shrink-0" />
                 {tunnelBusy ? '...' : tunnelURL ? m.share_stopTunnel() : m.share_viaTunnel()}
@@ -855,6 +1024,14 @@
                 </svg>
                 {xdebugEnabled ? m.sites_badges_xdebugOn({ mode: xdebugMode }) : m.sites_badges_xdebugDisabled()}
               </button>
+            {/if}
+            <!-- A group secondary shows its main's workspace and moves with it, so it
+                 has nothing of its own to pick. -->
+            {#if $accessMode.localControl && !activeWorktreeBranch && !site.group_subdomain}
+              <div class="border-t border-gray-100 dark:border-lerd-border my-1 py-1">
+                <p class="px-3 pt-0.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400">{m.workspaces_pickerLabel()}</p>
+                <WorkspaceMenuItems {site} onDone={() => (overflowOpen = false)} />
+              </div>
             {/if}
             {#if !site.paused || !activeWorktreeBranch}
               <div class="my-1 border-t border-gray-100 dark:border-lerd-border"></div>
@@ -926,7 +1103,7 @@
 
   {#if tabs}
     <div class="px-3 flex items-end justify-between gap-4 -mb-px pt-1">
-      <div class="flex items-end gap-4 min-w-0 overflow-x-auto">{@render tabs()}</div>
+      <div use:tablist role="tablist" class="flex items-end gap-4 min-w-0 overflow-x-auto">{@render tabs()}</div>
       {#if activePath}
         <div class="self-center min-w-0 max-w-[50%] flex items-center text-[11px] leading-none text-gray-500 dark:text-gray-400">
           {@render pathLabel()}

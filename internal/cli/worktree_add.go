@@ -15,6 +15,7 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 	"github.com/spf13/cobra"
 )
 
@@ -29,6 +30,7 @@ func NewWorktreeCmd() *cobra.Command {
 	cmd.AddCommand(newWorktreeAddCmd())
 	cmd.AddCommand(newWorktreeRemoveCmd())
 	cmd.AddCommand(newWorktreeWaitCmd())
+	cmd.AddCommand(newWorktreeSetupCmd())
 	return cmd
 }
 
@@ -58,13 +60,22 @@ func newWorktreeAddCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("not inside a registered lerd site (cwd=%s)", cwd)
 			}
+			if err := webserver.RefuseWorktree(*site); err != nil {
+				return err
+			}
 
-			args = deriveWorktreeAddArgs(cwd, args)
+			args, err = gitpkg.DeriveWorktreeAddArgs(cwd, args)
+			if err != nil {
+				return err
+			}
 			gitArgs := append([]string{"worktree", "add"}, args...)
 			feedback.Begin()
 			feedback.Line("git " + strings.Join(gitArgs, " "))
 			if err := gitpkg.RunTTY("", gitArgs...); err != nil {
 				return fmt.Errorf("git worktree add: %w", err)
+			}
+			if err := gitpkg.EnsureNestedWorktreeExclude(site.Path); err != nil {
+				feedback.Warn("writing .git/info/exclude: %v", err)
 			}
 
 			worktreePath, branch, err := newestWorktree(cwd)
@@ -84,23 +95,14 @@ func newWorktreeAddCmd() *cobra.Command {
 			if optedIn := OptedInHostWorkers(site, worktreePath); len(optedIn) > 0 {
 				feedback.Note("auto-starting opted-in workers: " + strings.Join(optedIn, ", "))
 			}
-			ApplyWorktreeBuildChoice(site, worktreePath, promptWorktreeBuild(site, worktreePath), os.Stdout)
-
-			fw, hasFramework := config.GetFrameworkForDir(site.Framework, site.Path)
-
-			// A framework whose deployment state lives in the database cannot share
-			// the parent's, so its definition picks the choice instead of prompting.
-			if forced := requiredWorktreeDBChoice(fw); hasFramework && forced != "" {
-				feedback.Note(site.Framework + " worktrees need their own database; using " + forced)
-				if err := ApplyWorktreeDBChoice(site, branch, forced, os.Stdout); err != nil {
-					feedback.Warn("DB setup failed: %v", err)
+			// Without a terminal the prompts cannot be answered, and skipping them
+			// left a tree with no asset build that failed its first request.
+			if !promptableTTY() {
+				if err := RunWorktreeSetup(site, worktreePath, branch, "auto", "", os.Stdout); err != nil {
+					feedback.Warn("%v", err)
 				}
-			} else if err := promptDBIsolation(site, branch); err != nil {
-				feedback.Warn("DB setup skipped: %v", err)
-			}
-
-			if hasFramework {
-				runWorktreeSetupCommands(fw, worktreePath, os.Stdout)
+			} else {
+				promptWorktreeSetup(site, worktreePath, branch)
 			}
 
 			scheme := "http"
@@ -112,6 +114,29 @@ func newWorktreeAddCmd() *cobra.Command {
 		},
 	}
 	return cmd
+}
+
+// promptWorktreeSetup asks for the asset build and database choices, then runs
+// the framework's setup commands.
+func promptWorktreeSetup(site *config.Site, worktreePath, branch string) {
+	ApplyWorktreeBuildChoice(site, worktreePath, promptWorktreeBuild(site, worktreePath), os.Stdout)
+
+	fw, hasFramework := config.GetFrameworkForDir(site.Framework, site.Path)
+
+	// A framework whose deployment state lives in the database cannot share
+	// the parent's, so its definition picks the choice instead of prompting.
+	if forced := requiredWorktreeDBChoice(fw); hasFramework && forced != "" {
+		feedback.Note(site.Framework + " worktrees need their own database; using " + forced)
+		if err := ApplyWorktreeDBChoice(site, branch, forced, os.Stdout); err != nil {
+			feedback.Warn("DB setup failed: %v", err)
+		}
+	} else if err := promptDBIsolation(site, branch); err != nil {
+		feedback.Warn("DB setup skipped: %v", err)
+	}
+
+	if hasFramework {
+		runWorktreeSetupCommands(fw, worktreePath, os.Stdout)
+	}
 }
 
 // worktreeBuildChoice tags the user's pick from promptWorktreeBuild so the
@@ -308,10 +333,13 @@ func newestWorktree(sitePath string) (string, string, error) {
 func WaitForWorktreeReady(worktreePath string, deadline time.Duration) error {
 	end := time.Now().Add(deadline)
 	envFile := worktreeEnvFile(worktreePath)
+	if parentLacksEnvFile(worktreePath, envFile) {
+		envFile = ""
+	}
 	hasComposer := fileExistsAt(filepath.Join(worktreePath, "composer.json"))
-	hasJS := fileExistsAt(filepath.Join(worktreePath, "package.json"))
+	hasJS := gitpkg.HasJSPackages(worktreePath)
 	for time.Now().Before(end) {
-		if worktreeArtifactsPresent(worktreePath, envFile, hasComposer, hasJS) && !installInFlight(worktreePath) {
+		if worktreeArtifactsPresent(worktreePath, envFile, hasComposer, hasJS) && worktreeServed(worktreePath) && !installInFlight(worktreePath) {
 			return nil
 		}
 		time.Sleep(2 * time.Second)
@@ -344,11 +372,36 @@ func worktreeEnvFile(worktreePath string) string {
 	return file
 }
 
+// worktreeServed reports whether the watcher has written the worktree's vhost.
+// Before it has, the domain falls through to the parent's wildcard and answers
+// with the parent's code. A path lerd cannot place or serve is not held up.
+func worktreeServed(worktreePath string) bool {
+	site, ok := config.ParentSiteForWorktreeDir(worktreePath)
+	if !ok || site.PrimaryDomain() == "" {
+		return true
+	}
+	abs, _ := filepath.Abs(worktreePath)
+	wts, _ := gitpkg.ServableWorktrees(site.Path, site.PrimaryDomain())
+	for _, wt := range wts {
+		if config.SamePath(wt.Path, abs) {
+			return fileExistsAt(filepath.Join(config.NginxConfD(), wt.Domain+".conf"))
+		}
+	}
+	return true
+}
+
+// parentLacksEnvFile reports a parent with no env file to seed from: the seed is
+// a copy of the parent's, so on a plain PHP site none is ever coming.
+func parentLacksEnvFile(worktreePath, envFile string) bool {
+	site, ok := config.ParentSiteForWorktreeDir(worktreePath)
+	return ok && !fileExistsAt(filepath.Join(site.Path, envFile))
+}
+
 // worktreeArtifactsPresent reports whether the pipeline's outputs are on disk.
 // Necessary but not sufficient on its own: node_modules exists as soon as the
 // first package is extracted, so a live npm ci already satisfies it.
 func worktreeArtifactsPresent(worktreePath, envFile string, hasComposer, hasJS bool) bool {
-	if !fileExistsAt(filepath.Join(worktreePath, envFile)) {
+	if envFile != "" && !fileExistsAt(filepath.Join(worktreePath, envFile)) {
 		return false
 	}
 	if hasComposer && !fileExistsAt(filepath.Join(worktreePath, "vendor", "autoload.php")) {
@@ -377,6 +430,10 @@ func fileExistsAt(path string) bool {
 // configured. Default: share the parent's database (no isolation). The other
 // options call into the same helpers the dashboard toggle uses.
 func promptDBIsolation(site *config.Site, branch string) error {
+	if WorktreeUsesSQLite(site) {
+		feedback.Note("SQLite project, the worktree has its own copy of main's database")
+		return nil
+	}
 	// The documented default is sharing the parent's database, so that is what a
 	// run with no terminal gets. Failing instead left the worktree with no
 	// database wiring at all and a prompt-library error in place of a reason.
@@ -465,7 +522,7 @@ func ApplyWorktreeDBChoice(site *config.Site, branch, choice string, log io.Writ
 		return SetWorktreeDBIsolated(site, branch, true, "empty")
 	case choice == "reset":
 		if preserved, ok, _ := config.FindWorktreeDB(site.Name, branch); ok {
-			if _, err := DropDatabase(preserved.Service, preserved.DBName); err != nil {
+			if err := dropWorktreeDB(preserved); err != nil {
 				return fmt.Errorf("dropping preserved DB %q: %w", preserved.DBName, err)
 			}
 			_, _, _ = config.RemoveWorktreeDB(site.Name, branch)
@@ -561,6 +618,14 @@ func worktreePathForBranch(site *config.Site, branch string) (string, error) {
 // list, so the worktree-add prompt can offer asset workers the user hasn't
 // explicitly opted into yet.
 func EligibleBuildReplacers(site *config.Site, path string) []string {
+	return buildReplacersAt(site, path, nil)
+}
+
+// buildReplacersAt filters the site's framework workers down to those that can
+// provide assets at path: replaces_build, per_worktree for a worktree, a
+// matching Check rule and a supported platform. wanted, when set, narrows the
+// pick to those names.
+func buildReplacersAt(site *config.Site, path string, wanted map[string]bool) []string {
 	if site.Framework == "" {
 		return nil
 	}
@@ -571,7 +636,7 @@ func EligibleBuildReplacers(site *config.Site, path string) []string {
 	isWorktree := path != site.Path
 	var out []string
 	for name, w := range fw.Workers {
-		if !w.ReplacesBuild {
+		if !w.ReplacesBuild || (wanted != nil && !wanted[name]) {
 			continue
 		}
 		if isWorktree && !w.IsPerWorktree() {
@@ -589,18 +654,9 @@ func EligibleBuildReplacers(site *config.Site, path string) []string {
 	return out
 }
 
-// OptedInBuildReplacers returns names of workers (a) opted into via
-// .lerd.yaml workers:, (b) declared replaces_build:true in the framework
-// yaml, and (c) able to run at the given path. When path != site.Path the
-// per_worktree:true gate applies; for the parent it doesn't.
-func OptedInBuildReplacers(site *config.Site, path string) []string {
-	if site.Framework == "" {
-		return nil
-	}
-	fw, ok := config.GetFrameworkForDir(site.Framework, site.Path)
-	if !ok {
-		return nil
-	}
+// optedInWorkerNames returns the worker names the site's .lerd.yaml opts into,
+// or nil when it opts into none.
+func optedInWorkerNames(site *config.Site) map[string]bool {
 	proj, _ := config.LoadProjectConfig(site.Path)
 	if proj == nil || len(proj.Workers) == 0 {
 		return nil
@@ -609,25 +665,19 @@ func OptedInBuildReplacers(site *config.Site, path string) []string {
 	for _, n := range proj.Workers {
 		wanted[n] = true
 	}
-	isWorktree := path != site.Path
-	var out []string
-	for name, w := range fw.Workers {
-		if !wanted[name] || !w.ReplacesBuild {
-			continue
-		}
-		if isWorktree && !w.IsPerWorktree() {
-			continue
-		}
-		if w.Check != nil && !config.MatchesRule(path, *w.Check) {
-			continue
-		}
-		if ok, _ := workerSupportedOnPlatform(w); !ok {
-			continue
-		}
-		out = append(out, name)
+	return wanted
+}
+
+// OptedInBuildReplacers returns names of workers (a) opted into via
+// .lerd.yaml workers:, (b) declared replaces_build:true in the framework
+// yaml, and (c) able to run at the given path. When path != site.Path the
+// per_worktree:true gate applies; for the parent it doesn't.
+func OptedInBuildReplacers(site *config.Site, path string) []string {
+	wanted := optedInWorkerNames(site)
+	if wanted == nil {
+		return nil
 	}
-	sort.Strings(out)
-	return out
+	return buildReplacersAt(site, path, wanted)
 }
 
 // AutoStartOptedInWorktreeWorkers writes (and starts, on Linux) every
@@ -709,13 +759,9 @@ func OptedInHostWorkers(site *config.Site, worktreePath string) []string {
 	if !ok {
 		return nil
 	}
-	proj, _ := config.LoadProjectConfig(site.Path)
-	if proj == nil || len(proj.Workers) == 0 {
+	wanted := optedInWorkerNames(site)
+	if wanted == nil {
 		return nil
-	}
-	wanted := make(map[string]bool, len(proj.Workers))
-	for _, n := range proj.Workers {
-		wanted[n] = true
 	}
 	var out []string
 	for name, w := range fw.Workers {

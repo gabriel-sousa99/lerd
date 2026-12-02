@@ -1,8 +1,12 @@
 # Frameworks
 
-Lerd uses **framework definitions** to describe how a PHP project type behaves: where the document root is, how to detect it automatically, which env file to use, and which background workers it supports.
+Lerd uses **framework definitions** to describe how a project type behaves: where the document root is, how to detect it automatically, which env file to use, and which background workers it supports.
 
 Laravel has a built-in definition. Other frameworks (Symfony, WordPress, Drupal, CakePHP, Statamic, Magento, etc.) can be installed from the [community store](https://github.com/lerd-env/frameworks) or defined manually.
+
+## Not only PHP
+
+A definition can also describe a framework in another language, such as NestJS, Django, Rails or Axum. Lerd runs the project's own dev server behind its `.test` domain and gives it what a PHP framework gets: detection, `lerd new`, services wired into its env file, workers, commands and doctor checks. Use one from the store, or describe any other framework in a YAML file of your own: see [Frameworks that are not PHP](framework-definitions.md#frameworks-that-are-not-php). A project with no definition can still be served as a plain [host-proxy site](host-proxy.md).
 
 ---
 
@@ -48,6 +52,8 @@ lerd framework search
 │ tempest     │ Tempest     │ 3      │ 3              │
 ╰─────────────┴─────────────┴────────┴────────────────╯
 ```
+
+The store holds more than this excerpt, Winter CMS, Yii, TYPO3, Bedrock and Lumen among them. Each has a step-by-step walkthrough under Getting Started, for example [Winter CMS](/getting-started/winter) and [Yii](/getting-started/yii).
 
 ### Getting definitions from the store
 
@@ -138,13 +144,15 @@ lerd new                                # ask for the name, the framework and th
 lerd new myapp                          # ask which framework to use
 lerd new myapp --framework=symfony      # scaffold Symfony, no questions
 lerd new myapp --framework=laravel --framework-version=11   # scaffold an older major
+lerd new myapp --framework=laravel --starter=filament       # start from a store starter
 lerd new /path/to/myapp                 # create at an absolute path
 lerd new myapp -- --no-interaction      # pass extra flags to the scaffold command
 ```
 
 On a terminal it asks which framework to scaffold rather than assuming one,
 offering the catalogue [`lerd framework list`](#available-frameworks) shows, which
-your install seeds from the store. When the framework you pick has more than one
+your install seeds from the store, sorted alphabetically with Laravel selected.
+The dashboard's site wizard lists them the same way. When the framework you pick has more than one
 major published it asks which, defaulting to the current release and pulling that
 major's definition before scaffolding. Called with no name at all it asks for
 that too. Naming a framework with `--framework` skips the question, and a run
@@ -165,6 +173,26 @@ command at all. The version question leaves those majors out, and a run that
 pinned none scaffolds from the newest one that still has a skeleton, so the
 project on disk is a release that really exists. Asking for that major by name
 with `--framework-version` says so rather than quietly building an older one.
+
+#### Starters
+
+A starter is another way to begin a project of a framework the store already
+defines. It can swap the framework's skeleton for a different one, such as
+Laravel's React, Vue and Livewire starter kits, or require packages into the new
+project, such as Filament on top of a plain Laravel app. When the framework and
+major you picked have starters, the wizard asks for one, defaulting to none; the
+dashboard's site wizard shows the same choice as a Starter field under Version.
+`--starter` answers it without asking, and needs a `--framework` to apply to.
+Each starter supports a range of its framework's majors, and asking for one on a
+major outside it is refused with the range it does support.
+
+A starter only shapes how the project is created. Afterwards it is detected as
+its framework like any other, so a Filament starter ends up a Laravel site with
+the Filament [package layer](/usage/framework-definitions#package-definitions)
+applied, and the first `lerd setup` offers what that package declares, such as
+installing the panel and creating an admin user. Starters are published in the
+framework store under `starters/<framework>/<name>.yaml`; see
+[Starters](/usage/framework-definitions#starters) for the format.
 
 The command then carries the project the rest of the way: it links the new
 directory, which routes a project with no `.lerd.yaml` through the
@@ -224,6 +252,7 @@ Default workers:
 | `schedule` | Task Scheduler | `php artisan schedule:work` | - | - |
 | `reverb` | Reverb WebSocket | `php artisan reverb:start` | `laravel/reverb` | proxy at `/app`, auto-assigned port |
 | `horizon` | Horizon | `php artisan horizon` | `laravel/horizon` | conflicts with `queue`; auto-reload via `horizon:listen` (see [queue workers](queue-workers.md)) |
+| `mix` | Laravel Mix | `npm run watch` | `node_modules/laravel-mix` | runs on the host and rebuilds into `public/`, which nginx already serves, so nothing is proxied and a full reload picks up changes |
 | `native` | NativePHP | `php artisan native:serve` | `nativephp/electron` | runs on the host, see [NativePHP](#nativephp) |
 | `jump` | NativePHP Jump | `php artisan native:jump` | `nativephp/mobile` | runs on the host, see [NativePHP](#nativephp) |
 
@@ -313,3 +342,4 @@ This prevents accidentally running a project on an unsupported PHP version.
 
 - [Framework workers](framework-workers.md): conditional rules, conflicts, proxy wiring, project custom workers, orphaned workers.
 - [Framework definitions](framework-definitions.md): YAML schema, env setup, detection rules, doc-root fallback, log viewer.
+- [Framework commands](framework-commands.md): one-shot actions per framework, from the dashboard, the palette or `lerd run`.

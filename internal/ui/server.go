@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,7 +32,6 @@ import (
 
 	"github.com/gabriel-sousa99/lerd/internal/activityping"
 	"github.com/gabriel-sousa99/lerd/internal/applog"
-	"github.com/gabriel-sousa99/lerd/internal/certs"
 	"github.com/gabriel-sousa99/lerd/internal/cfgedit"
 	"github.com/gabriel-sousa99/lerd/internal/cli"
 	"github.com/gabriel-sousa99/lerd/internal/config"
@@ -41,11 +41,12 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
 	"github.com/gabriel-sousa99/lerd/internal/grouping"
+	"github.com/gabriel-sousa99/lerd/internal/lanip"
 	"github.com/gabriel-sousa99/lerd/internal/nativephp"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
 	lerdNode "github.com/gabriel-sousa99/lerd/internal/node"
 	phpPkg "github.com/gabriel-sousa99/lerd/internal/php"
 	"github.com/gabriel-sousa99/lerd/internal/phpsets"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/profiler"
 	"github.com/gabriel-sousa99/lerd/internal/reqstats"
@@ -59,12 +60,19 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/tools"
 	lerdUpdate "github.com/gabriel-sousa99/lerd/internal/update"
 	"github.com/gabriel-sousa99/lerd/internal/version"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 	"github.com/gabriel-sousa99/lerd/internal/workerheal"
 	"github.com/gabriel-sousa99/lerd/internal/xdebugops"
 )
 
 //go:embed icons/icon.svg
 var iconSVG []byte
+
+//go:embed icons/icon-dark.svg
+var iconDarkSVG []byte
+
+//go:embed icons/favicon.svg
+var faviconSVG []byte
 
 //go:embed icons/icon-maskable.svg
 var iconMaskableSVG []byte
@@ -118,6 +126,28 @@ func Start(currentVersion string) error {
 	// IsActive) read from the cache instead of spawning per-container
 	// podman inspect subprocesses.
 	podman.Cache.Start(context.Background())
+	// Container state arrives as events; the poll below becomes a slow resync
+	// while the stream is up, and takes over again whenever it is not.
+	podman.Cache.WatchEvents(context.Background())
+
+	// Follow the desktop theme where there is one. The error is the ordinary
+	// answer on a machine with no desktop to read, so it is dropped rather than
+	// logged.
+	d := config.CurrentDesktop()
+	if d.WatchDir != "" {
+		_ = watchDir(context.Background(), d.WatchDir, d.WatchNames, 300*time.Millisecond, broker.broadcastThemeList)
+	}
+	if d.PollFile != "" {
+		pollFile(context.Background(), d.PollFile, 2*time.Second, broker.broadcastThemeList)
+	}
+	// Noctalia renders its file once the shell is up, often after lerd-ui
+	// started at login, so a registered template is watched either way.
+	if dir, names := config.NoctaliaWatch(); dir != "" {
+		_ = watchDir(context.Background(), dir, names, 300*time.Millisecond, broker.broadcastThemeList)
+	}
+	// Theme files and their stylesheets repaint every open dashboard as they are saved.
+	_ = os.MkdirAll(config.ThemesDir(), 0755)
+	_ = watchDir(context.Background(), config.ThemesDir(), nil, 300*time.Millisecond, broker.broadcastThemeList)
 
 	// Restart any LAN share proxies that were active before this process started.
 	go cli.RestoreLANShareProxies()
@@ -131,7 +161,7 @@ func Start(currentVersion string) error {
 	// reparented out of the client's tree, so a killed lerd-ui leaves it
 	// running and there is no pid left to recognise it by.
 	go cli.ReapOrphanNgrokContainers()
-	stopTunnelsOnShutdown()
+	cleanUpOnShutdown()
 
 	// Single coalescer for the two event sources that need to refresh the
 	// container cache and broadcast a snapshot: in-process mutations
@@ -157,7 +187,14 @@ func Start(currentVersion string) error {
 		eventbus.Default.Publish(eventbus.KindStatus)
 	})
 
-	podman.AfterUnitChange = func(string) { publisher.trigger() }
+	podman.AfterUnitChange = func(unit string) {
+		updates.dropFor(unit)
+		publisher.trigger()
+	}
+	tools.OnStampWritten = func() {
+		updates.dropFor("")
+		publisher.trigger()
+	}
 
 	// External state changes (container crash, systemctl outside lerd-ui,
 	// timer firings) are caught by the periodic podman cache poll instead
@@ -168,6 +205,11 @@ func Start(currentVersion string) error {
 	// counters). Polling at 15s when a UI tab is focused / 60s otherwise
 	// trades off-up-to-15s latency for an order-of-magnitude CPU saving.
 	podman.Cache.SetOnChange(publisher.trigger)
+	podman.SetOnBackgroundRead(func(unit string) {
+		updates.dropFor(unit)
+		publishStatus()
+	})
+	go watchUpdates()
 
 	// Drop the cache to idle cadence whenever the desktop session is idle
 	// or locked, so a focused tab on an unattended laptop still saves
@@ -183,12 +225,14 @@ func Start(currentVersion string) error {
 	// because the listener is essentially free and lets the dashboard
 	// pick up dumps the moment `lerd dump on` runs without a UI restart.
 	startDumpsServer()
+	openNotifyHistory()
 
 	// systemd transitions a worker to "failed" without telling lerd-ui (e.g.
 	// after start-limit-hit on a crash loop). The health watcher closes
 	// that gap by polling the cached detector on a slow tick and publishing
 	// KindSites only when the unhealthy set actually changes.
 	go runWorkerHealthWatcher()
+	go runExternalDBWatcher()
 
 	// WatchDNS lives in the lerd-watcher process; its eventbus publishes
 	// don't cross over here. This in-process probe surfaces DNS transitions
@@ -213,14 +257,26 @@ func Start(currentVersion string) error {
 	mux.HandleFunc("/api/push/unsubscribe", withCORS(handlePushUnsubscribe))
 	mux.HandleFunc("/api/push/devices", withCORS(handlePushDevices))
 	mux.HandleFunc("/api/push/test", withCORS(handlePushTest))
+	mux.HandleFunc("/api/notifications", withCORS(handleNotificationHistory))
+	mux.HandleFunc("/api/notifications/read", withCORS(handleNotificationRead))
+	mux.HandleFunc("/api/notifications/clear", withCORS(handleNotificationClear))
 	mux.HandleFunc("/api/notifications/target", withCORS(handleNotifyTarget))
 	mux.HandleFunc("/api/notifications/kinds", withCORS(handleNotifyKinds))
+	mux.HandleFunc("/api/notifications/plugin", handlePluginMessage)
 	mux.HandleFunc("/api/lan-qr/", withCORS(handleLANQR))
 	mux.HandleFunc("/api/public-qr/", withCORS(handlePublicQR))
 	mux.HandleFunc("/api/share-tools", withCORS(handleShareTools))
 	mux.HandleFunc("/api/tools/", withCORS(publishAfter(handleTools, eventbus.KindStatus)))
 	mux.HandleFunc("/api/tunnel-qr/", withCORS(handleTunnelQR))
 	mux.HandleFunc("/api/dashboard-qr", withCORS(handleDashboardQR))
+	mux.HandleFunc("/api/plugins", withCORS(handlePluginsList))
+	mux.HandleFunc("/api/plugin-revocations", withCORS(handlePluginRevocations))
+	mux.HandleFunc("/api/plugins/", withCORS(handlePluginAPI))
+	mux.HandleFunc("/plugins/", withCORS(handlePluginUI))
+	mux.HandleFunc("/api/plugin-manager", withCORS(handlePluginManager))
+	mux.HandleFunc("/api/plugin-manager/", withCORS(handlePluginManager))
+	mux.HandleFunc("/api/page-plugins", withCORS(publishAfter(handlePagePlugins, eventbus.KindSites)))
+	mux.HandleFunc("/api/plugin-suggestions", withCORS(handlePluginSuggestions))
 
 	// Cross-process notifier for CLI/MCP. It requires dashboard-control
 	// authority. PollNow runs in a goroutine so the handler returns under the
@@ -230,11 +286,26 @@ func Start(currentVersion string) error {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
+		// The CLI names the unit it changed, or none for a change it cannot pin
+		// to one (a tool update), which drops every cached update answer.
+		updates.dropFor(r.URL.Query().Get("unit"))
 		publisher.trigger()
 		w.WriteHeader(http.StatusNoContent)
 	})
 
+	mux.HandleFunc("/api/internal/streaming-on", func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackRequest(r) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		broker.broadcastStreamingOn()
+		w.WriteHeader(http.StatusNoContent)
+	})
+
 	mux.HandleFunc("/api/image-estimate", withCORS(handleImageEstimate))
+	mux.HandleFunc("/api/services/external", withCORS(publishAfter(handleExternalDB, eventbus.KindServices)))
+	mux.HandleFunc("/api/services/external/test", withCORS(handleExternalDB))
+	mux.HandleFunc("/api/services/external/update", withCORS(publishAfter(handleExternalDB, eventbus.KindServices)))
 	mux.HandleFunc("/api/services/presets", withCORS(handleServicePresets))
 	mux.HandleFunc("/api/services/icons", withCORS(handleServiceIcons))
 	mux.HandleFunc("/api/frameworks/marks", withCORS(handleFrameworkMarks))
@@ -245,6 +316,10 @@ func Start(currentVersion string) error {
 	mux.HandleFunc("/api/services/presets/", withCORS(publishAfter(handleServicePresetInstall, eventbus.KindServices, eventbus.KindStatus)))
 	mux.HandleFunc("/api/services/", withCORS(publishAfter(handleServiceAction, eventbus.KindServices, eventbus.KindStatus, eventbus.KindSites)))
 	mux.HandleFunc("/api/internal/snapshot-run", handleInternalSnapshotNotify)
+	mux.HandleFunc("/api/internal/plugin-failed", handleInternalPluginFailed)
+	notifyPluginFailures()
+	watchPluginUpdates()
+	watchPluginSchedules()
 	mux.HandleFunc("/api/auto-snapshot", withCORS(handleAutoSnapshot))
 	mux.HandleFunc("/api/auto-snapshot/", withCORS(handleAutoSnapshotSite))
 	mux.HandleFunc("/api/databases", withCORS(handleDatabases))
@@ -263,6 +338,8 @@ func Start(currentVersion string) error {
 	// System → Debug panel. No CORS needed (loopback-only auth model).
 	mux.HandleFunc("/api/debug/", withCORS(handleDebugAction))
 	mux.HandleFunc("/api/node-versions", withCORS(handleNodeVersions))
+	mux.HandleFunc("/api/node-versions/status", withCORS(handleNodeVersionStatuses))
+	mux.HandleFunc("/api/node-versions/check", withCORS(handleNodeVersionCheck))
 	mux.HandleFunc("/api/node-versions/install", withCORS(publishAfter(handleInstallNodeVersion, eventbus.KindStatus)))
 	mux.HandleFunc("/api/node-versions/", withCORS(publishAfter(handleNodeVersionAction, eventbus.KindStatus, eventbus.KindSites)))
 	mux.HandleFunc("/api/node/manage", withCORS(publishAfter(handleNodeManage, eventbus.KindStatus, eventbus.KindSites)))
@@ -270,7 +347,15 @@ func Start(currentVersion string) error {
 	mux.HandleFunc("/api/node/set-manager", withCORS(publishAfter(handleNodeSetManager, eventbus.KindStatus, eventbus.KindSites)))
 	mux.HandleFunc("/api/sites/reorder", withCORS(publishAfter(handleSiteReorder, eventbus.KindSites)))
 	mux.HandleFunc("/api/sites/worktree-options", withCORS(handleSiteWorktreeOptions))
+	mux.HandleFunc("/api/sites/git-status", withCORS(handleSiteGitStatus))
+	mux.HandleFunc("/api/sites/git-diff", withCORS(handleSiteGitDiff))
+	mux.HandleFunc("/api/sites/git-commit", withCORS(publishAfter(handleSiteGitCommit, eventbus.KindSites)))
 	mux.HandleFunc("/api/sites/worktree-add", withCORS(publishAfter(handleSiteWorktreeAdd, eventbus.KindSites)))
+	mux.HandleFunc("/api/sites/branch-plan", withCORS(handleSiteBranchPlan))
+	mux.HandleFunc("/api/sites/branch-switch", withCORS(publishAfter(handleSiteBranchSwitch, eventbus.KindSites)))
+	mux.HandleFunc("/api/sites/pull-plan", withCORS(handleSitePullPlan))
+	mux.HandleFunc("/api/sites/pull", withCORS(publishAfter(handleSitePull, eventbus.KindSites)))
+	mux.HandleFunc("/api/sites/pull-undo", withCORS(publishAfter(handleSitePullUndo, eventbus.KindSites)))
 	mux.HandleFunc("/api/browse", withCORS(handleBrowse))
 	mux.HandleFunc("/api/runs", withCORS(publishAfter(handleRuns, eventbus.KindSites)))
 	mux.HandleFunc("/api/runs/", withCORS(handleRunStream))
@@ -286,21 +371,34 @@ func Start(currentVersion string) error {
 	mux.HandleFunc("/api/queries/route-timing", withCORS(handleRouteTiming))
 	mux.HandleFunc("/api/queries/optimize", withCORS(handleOptimize))
 	mux.HandleFunc("/api/dumps/stream", withCORS(handleDumpsStream))
+	mux.HandleFunc("/api/dumps/counts", withCORS(handleDumpsCounts))
+	mux.HandleFunc("/api/dumps/groups", withCORS(handleDumpsGroups))
+	mux.HandleFunc("/api/dumps/groups/rows", withCORS(handleDumpsGroupRows))
+	mux.HandleFunc("/api/dumps/facets", withCORS(handleDumpsFacets))
+	mux.HandleFunc("/api/dumps/event", withCORS(handleDumpsEvent))
 	mux.HandleFunc("/api/dumps/status", withCORS(handleDumpsStatus))
 	mux.HandleFunc("/api/dumps/clear", withCORS(handleDumpsClear))
 	mux.HandleFunc("/api/dumps/toggle", withCORS(publishAfter(handleDumpsToggle, eventbus.KindDumpsStatus)))
 	mux.HandleFunc("/api/dumps/passthrough", withCORS(publishAfter(handleDumpsPassthrough, eventbus.KindDumpsStatus)))
+	mux.HandleFunc("/api/dumps/buffer", withCORS(publishAfter(handleDumpsBuffer, eventbus.KindDumpsStatus)))
 	mux.HandleFunc("/api/dumps/notify-changed", withCORS(handleDumpsNotifyChanged))
 	mux.HandleFunc("/api/devtools/status", withCORS(handleDevtoolsStatus))
 	mux.HandleFunc("/api/devtools/workers", withCORS(publishAfter(handleDevtoolsWorkers, eventbus.KindDevtoolsStatus)))
+	mux.HandleFunc("/api/devtools/tests", withCORS(publishAfter(handleDevtoolsTests, eventbus.KindDevtoolsStatus)))
 	mux.HandleFunc("/api/open-editor", withCORS(handleOpenEditor))
+	mux.HandleFunc("/api/editors", withCORS(handleEditors))
 	mux.HandleFunc("/api/open-folder", withCORS(handleOpenFolder))
 	mux.HandleFunc("/api/profiler/toggle", withCORS(publishAfter(handleProfilerToggle, eventbus.KindProfilerStatus)))
 	mux.HandleFunc("/api/profiler/status", withCORS(handleProfilerStatus))
 	mux.HandleFunc("/api/profiler/captures", withCORS(handleProfilerCaptures))
+	mux.HandleFunc("/api/profiler/report", withCORS(handleProfilerReport))
 	mux.HandleFunc("/api/profiler/clear", withCORS(handleProfilerClear))
+	mux.HandleFunc("/api/browser-logs/sites/", withCORS(handleBrowserLogsSite))
+	mux.HandleFunc("/api/browser-logs/presets", withCORS(handleBrowserLogsPresets))
 	mux.HandleFunc("/_spx/", handleSpxProxy)
 	mux.HandleFunc("/_svc/", handleDashProxy)
+	mux.HandleFunc(vhostClaimPath, handleVhostClaim)
+	mux.HandleFunc("/api/dashboard/keepalive", withCORS(handleDashboardKeepAlive))
 	mux.HandleFunc("/api/queue/", withCORS(handleUnitLogStream))
 	mux.HandleFunc("/api/horizon/", withCORS(handleUnitLogStream))
 	mux.HandleFunc("/api/stripe/", withCORS(handleUnitLogStream))
@@ -314,13 +412,19 @@ func Start(currentVersion string) error {
 	mux.HandleFunc("/api/settings/autostart", withCORS(handleSettingsAutostart))
 	mux.HandleFunc("/api/settings/tray", withCORS(handleSettingsTray))
 	mux.HandleFunc("/api/settings/start-on-open", withCORS(handleSettingsStartOnOpen))
+	mux.HandleFunc("/api/settings/mcp", withCORS(handleSettingsMCP))
 	mux.HandleFunc("/api/settings/worker-mode", withCORS(handleSettingsWorkerMode))
 	mux.HandleFunc("/api/settings/php-runtime", withCORS(handleSettingsPHPRuntime))
 	mux.HandleFunc("/api/settings/idle-suspend", withCORS(publishAfter(handleSettingsIdleSuspend, eventbus.KindSites)))
 	mux.HandleFunc("/api/settings/dns-upstream", withCORS(handleSettingsDNSUpstream))
 	mux.HandleFunc("/api/settings/theme", withCORS(handleSettingsTheme))
+	mux.HandleFunc("/api/settings/setup", withCORS(handleSettingsSetup))
+	mux.HandleFunc("/api/settings/streaming", withCORS(publishAfter(handleSettingsStreaming, eventbus.KindStatus, eventbus.KindSites, eventbus.KindServices)))
+	mux.HandleFunc("/api/settings/streaming-enabled", withCORS(publishAfter(handleSettingsStreamingEnabled, eventbus.KindStatus, eventbus.KindSites, eventbus.KindServices)))
 	mux.HandleFunc("/api/settings/beta-updates", withCORS(handleSettingsBetaUpdates))
+	mux.HandleFunc("/api/settings/worktree-sibling", withCORS(handleSettingsWorktreeSibling))
 	mux.HandleFunc("/api/themes", withCORS(handleThemes))
+	mux.HandleFunc("/api/theme.css", withCORS(handleUserCSS))
 	mux.HandleFunc("/api/themes/", withCORS(handleThemeItem))
 	mux.HandleFunc("/api/workers/health", withCORS(handleWorkersHealth))
 	mux.HandleFunc("/api/workers/heal", withCORS(handleWorkersHeal))
@@ -329,9 +433,18 @@ func Start(currentVersion string) error {
 	mux.HandleFunc("/api/disk", withCORS(handleDisk))
 	mux.HandleFunc("/api/xdebug/", withCORS(publishAfter(handleXdebugAction, eventbus.KindStatus)))
 	mux.HandleFunc("/api/lerd/start", withCORS(handleLerdStart))
+	mux.HandleFunc("/api/idle/services-suggestion", withCORS(handleIdleServicesSuggestion))
+	mux.HandleFunc("/api/machine/memory", withCORS(handleMachineMemory))
 	mux.HandleFunc("/api/lerd/stop", withCORS(handleLerdStop))
 	mux.HandleFunc("/api/lerd/quit", withCORS(handleLerdQuit))
 	mux.HandleFunc("/api/lerd/update-terminal", withCORS(handleLerdUpdateTerminal))
+	// The desktop app raises lerd's notifications where lerd has no emitter of
+	// its own: inside WSL and on macOS. Only the Windows one draws lerd's tray.
+	mux.HandleFunc("/api/desktop/ws", handleDesktopWS)
+	if platform.Current.WindowsSide {
+		mux.HandleFunc("/api/tray", withCORS(handleTray))
+		mux.HandleFunc("/api/tray/action", withCORS(publishAfter(handleTrayAction, eventbus.KindStatus, eventbus.KindServices, eventbus.KindSites)))
+	}
 	mux.HandleFunc("/api/remote-control", withCORS(handleRemoteControl))
 	mux.HandleFunc("/api/access-mode", withCORS(handleAccessMode))
 	mux.HandleFunc("/api/lan/status", withCORS(handleLANStatus))
@@ -348,13 +461,21 @@ func Start(currentVersion string) error {
 		// colours in use rather than the brand default. The browser reads these
 		// once at install, which is why they arrive on the URL rather than being
 		// looked up: the choice lives in the browser, not on this side.
-		theme := manifestColor(r.URL.Query().Get("theme_color"), "#ff2d20")
+		theme := manifestColor(r.URL.Query().Get("theme_color"), "#161616")
 		background := manifestColor(r.URL.Query().Get("background_color"), "#0d0d0d")
 		w.Write([]byte(`{"name":"Lerd","short_name":"Lerd","description":"Local Laravel development environment","start_url":"` + base + `/","display":"standalone","background_color":"` + background + `","theme_color":"` + theme + `","protocol_handlers":[{"protocol":"web+lerd","url":"` + base + `/?lerd=%s"}],"icons":[{"src":"` + base + `/icons/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"` + base + `/icons/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"` + base + `/icons/icon-maskable-192.png","sizes":"192x192","type":"image/png","purpose":"maskable"},{"src":"` + base + `/icons/icon-maskable-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"},{"src":"` + base + `/icons/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}]}`)) //nolint:errcheck
 	})
 	mux.HandleFunc("/icons/icon.svg", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/svg+xml")
 		w.Write(iconSVG) //nolint:errcheck
+	})
+	mux.HandleFunc("/icons/icon-dark.svg", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/svg+xml")
+		w.Write(iconDarkSVG) //nolint:errcheck
+	})
+	mux.HandleFunc("/icons/favicon.svg", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/svg+xml")
+		w.Write(faviconSVG) //nolint:errcheck
 	})
 	mux.HandleFunc("/icons/icon-maskable.svg", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/svg+xml")
@@ -392,7 +513,7 @@ func Start(currentVersion string) error {
 	})
 	mux.Handle("/", serveSvelte())
 
-	handler := withRemoteControlGate(mux)
+	handler := withWakeHold(withVhostClaim(withBrowserLogs(withPluginPages(withDashboardMounts(withRemoteControlGate(mux))))))
 
 	// Unix socket listener for the lerd.localhost nginx vhost. Linux only:
 	// on macOS, lerd-nginx runs inside the podman-machine VM and unix
@@ -400,7 +521,7 @@ func Start(currentVersion string) error {
 	// vhost falls back to TCP via host.containers.internal there.
 	// Errors are non-fatal — direct http://localhost:7073 access still
 	// works even if the socket can't be created.
-	if runtime.GOOS != "darwin" {
+	if !platform.Current.UsesMachineVM {
 		if err := os.MkdirAll(config.RunDir(), 0755); err != nil {
 			fmt.Printf("[WARN] creating %s: %v — lerd.localhost vhost will not work\n", config.RunDir(), err)
 		} else {
@@ -573,35 +694,11 @@ func terminalDirCandidates(dir string) []terminalCmd {
 		candidates = append(candidates, namedTerminal(t, dir))
 	}
 
-	// A terminal the user picked in System Settings outranks one that merely
-	// happens to be on PATH, so it goes ahead of the list rather than after it.
-	if bundle := macDefaultTerminal(); bundle != "" {
-		candidates = append(candidates, terminalCmd{"open", []string{"-b", bundle, dir}})
-	}
-	// The same on Linux, where the choice lives in the freedesktop launcher, the
-	// distribution's alternatives link, or the desktop's own setting.
-	if t := linuxDefaultTerminal(); t != "" {
-		candidates = append(candidates, namedTerminal(t, dir))
-	}
-
+	// A terminal the user picked in the desktop's settings outranks one that
+	// merely happens to be on PATH, so it goes ahead of the list.
+	candidates = append(candidates, osDefaultDirTerminal(dir)...)
 	candidates = append(candidates, knownTerminals(dir)...)
-
-	if runtime.GOOS == "darwin" {
-		// `open -a Terminal dir` opens a new window at dir without echoing any
-		// command — cleaner than `do script "cd ... && exec $SHELL"` which types
-		// the command visibly into the shell. iTerm2 supports the same via open.
-		// Warp registers public.folder, so it takes the directory the same way
-		// the other two do and needs none of its warp:// URI scheme.
-		if _, err := os.Stat("/Applications/Warp.app"); err == nil {
-			candidates = append(candidates, terminalCmd{"open", []string{"-a", "Warp", dir}})
-		}
-		if _, err := os.Stat("/Applications/iTerm.app"); err == nil {
-			candidates = append(candidates, terminalCmd{"open", []string{"-a", "iTerm", dir}})
-		}
-		candidates = append(candidates, terminalCmd{"open", []string{"-a", "Terminal", dir}})
-	}
-
-	return candidates
+	return append(candidates, osFallbackDirTerminals(dir)...)
 }
 
 // namedTerminal builds the invocation for a terminal named by the user or the
@@ -649,9 +746,7 @@ func openTerminalAt(dir string) error {
 		}
 		cmd := exec.Command(bin, t.args...)
 		cmd.Dir = dir
-		if runtime.GOOS != "darwin" {
-			cmd.Env = graphicalEnv()
-		}
+		cmd.Env = terminalBaseEnv()
 		if err := cmd.Start(); err != nil {
 			return err
 		}
@@ -726,6 +821,27 @@ func writeJSON(w http.ResponseWriter, v any) {
 	json.NewEncoder(w).Encode(v) //nolint:errcheck
 }
 
+// writeJSONRevalidated is writeJSON for what rarely changes between loads: the
+// browser keeps its copy and asks whether it still holds, and gets an empty 304
+// when it does rather than the whole body again.
+func writeJSONRevalidated(w http.ResponseWriter, r *http.Request, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	sum := sha256.Sum256(b)
+	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "no-cache")
+	if r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(b)
+}
+
 func mustJSON(v any) string {
 	b, _ := json.Marshal(v) //nolint:errcheck
 	return string(b)
@@ -739,11 +855,15 @@ type StatusResponse struct {
 	PHPDefault        string       `json:"php_default"`
 	NodeDefault       string       `json:"node_default"`
 	NodeManagedByLerd bool         `json:"node_managed_by_lerd"`
-	// NodeManager is the active Node version manager lerd drives: "fnm" or "nvm".
+	// NodeManager is the active Node version manager lerd drives: "mise", "fnm"
+	// or "nvm".
 	NodeManager string `json:"node_manager"`
 	// NvmAvailable is true when a user-installed nvm is present (nvm.sh found),
 	// so the dashboard can disable the nvm switch rather than error on click.
 	NvmAvailable bool `json:"nvm_available"`
+	// FnmAvailable is true on an install that still has the retired fnm, the
+	// only kind the dashboard offers it to.
+	FnmAvailable bool `json:"fnm_available"`
 	// BunAvailable is true when a bun binary is installed on the host;
 	// BunVersion carries its version for an at-a-glance reference.
 	// UsingSystemBun is true when lerd isn't managing Node and there's no system
@@ -752,6 +872,9 @@ type StatusResponse struct {
 	BunVersion     string `json:"bun_version"`
 	UsingSystemBun bool   `json:"using_system_bun"`
 	WatcherRunning bool   `json:"watcher_running"`
+	// Stopped is true after a `lerd stop` from any surface until the next start,
+	// so an open dashboard leaves the stack down instead of auto-starting it.
+	Stopped bool `json:"stopped"`
 	// FrankenPHPVersions are the PHP versions dunglas/frankenphp publishes an
 	// image for, so the UI can limit a FrankenPHP site's version dropdown to
 	// the ones it can actually run (intersected client-side with installed).
@@ -766,11 +889,17 @@ type StatusResponse struct {
 	// Workspaces are the configured workspace names in display order, empty
 	// ones included, so the sidebar can render a section the user just created.
 	Workspaces []string `json:"workspaces"`
+	// StreamingEnabled shows the streaming controls at all; StreamingMode is
+	// on while private workspaces and their sites are hidden.
+	StreamingEnabled bool `json:"streaming_enabled"`
+	StreamingMode    bool `json:"streaming_mode"`
+	// PrivateWorkspaces are the listed workspaces streaming mode would hide.
+	PrivateWorkspaces []string `json:"private_workspaces"`
 	// Instance identifies this lerd-ui process. An open dashboard reloads when
 	// it changes, so a restarted server never leaves a stale page behind.
 	Instance string `json:"instance"`
-	// Tools reports the managed host binaries (composer, fnm, mkcert) against
-	// their pinned versions; fnm is omitted on nvm-managed setups where its
+	// Tools reports the managed host binaries (composer, mise, fnm) against
+	// their pinned versions; fnm is omitted unless it drives Node, where its
 	// absence is deliberate.
 	Tools []tools.ToolStatus `json:"tools"`
 }
@@ -788,6 +917,9 @@ type DNSStatus struct {
 
 type ServiceCheck struct {
 	Running bool `json:"running"`
+	// UpdateAvailable is true when lerd-nginx runs an older image than its tag
+	// now serves. Read from caches, never from the network.
+	UpdateAvailable bool `json:"update_available,omitempty"`
 }
 
 type PHPStatus struct {
@@ -817,18 +949,13 @@ func buildStatus() StatusResponse {
 	}
 
 	dnsStatus := dns.CheckStatus(tld)
-	nginxRunning := podman.Cache.Running("lerd-nginx")
+	nginxRunning := webserver.Up()
 	watcherRunning := services.Mgr.IsActive("lerd-watcher")
 
 	versions, _ := phpPkg.InstalledForRuntime()
-	var phpStatuses []PHPStatus
+	// Never nil: the UI reads php_fpms as a list, and a nil slice encodes as null.
+	phpStatuses := []PHPStatus{}
 	native := nativeRuntimeActive()
-	// Loaded once rather than per version: the pins are what says whether a
-	// host build is behind, and they are the same for all of them.
-	var pins *tools.Manifest
-	if native {
-		pins = nativePins()
-	}
 	for _, v := range versions {
 		short := strings.ReplaceAll(v, ".", "")
 		running := phpVersionRunning(v, native,
@@ -840,24 +967,14 @@ func buildStatus() StatusResponse {
 			xdebugMode = cfg.GetXdebugMode(v)
 			ports = cfg.PHP.FPMPorts[v]
 		}
-		// The image and its base describe nothing that is serving under the
-		// native runtime, where the patch is the build on the host and an
-		// update is a newer one having been published.
-		patch, updateAvailable := "", false
-		if native {
-			patch, updateAvailable = nativePHPStatusFor(pins, v)
-		} else {
-			patch = podman.FPMPHPVersion(v)
-			if base := podman.BaseImageFreshness(v); base != nil {
-				updateAvailable = base.Stale
-			}
-		}
+		st := phpState(v, native)
+		patch, updateAvailable := st.Patch, st.Update
 		phpStatuses = append(phpStatuses, PHPStatus{Version: v, Patch: patch, Running: running, XdebugEnabled: xdebugMode != "", XdebugMode: xdebugMode, Ports: ports, UpdateAvailable: updateAvailable})
 	}
 
 	phpDefault := ""
 	nodeDefault := ""
-	nodeManager := "fnm"
+	nodeManager := "mise"
 	if cfg != nil {
 		phpDefault = cfg.PHP.DefaultVersion
 		nodeDefault = cfg.Node.DefaultVersion
@@ -871,34 +988,36 @@ func buildStatus() StatusResponse {
 	}
 	usingSystemBun := bunAvailable && !nodeManagedByLerd && !lerdNode.SystemNodeAvailable()
 	toolStatuses := []tools.ToolStatus{}
-	for _, s := range tools.StatusAll(context.Background()) {
-		if s.Name == "fnm" && nodeManager == "nvm" {
-			continue
-		}
+	for _, s := range cachedToolStatus(nodeManager) {
 		toolStatuses = append(toolStatuses, s)
 	}
 	homeDir, _ := os.UserHomeDir()
-	workspaces := cfg.WorkspaceNames()
+	workspaces := cfg.VisibleWorkspaceNames()
 	if workspaces == nil {
 		workspaces = []string{}
 	}
 	return StatusResponse{
 		DNS:                   DNSStatus{OK: dnsStatus == dns.StatusOK, Status: string(dnsStatus), VPN: dns.VPNActive(), Enabled: dnsEnabled, TLD: tld},
-		Nginx:                 ServiceCheck{Running: nginxRunning},
+		Nginx:                 ServiceCheck{Running: nginxRunning, UpdateAvailable: nginxRunning && !webserver.OnHost() && cachedUpdate(updates, podman.WebServerUnit, podman.NginxUpdateAvailable)},
 		PHPFPMs:               phpStatuses,
 		PHPDefault:            phpDefault,
 		NodeDefault:           nodeDefault,
 		NodeManagedByLerd:     nodeManagedByLerd,
 		NodeManager:           nodeManager,
 		NvmAvailable:          lerdNode.ManagerByName("nvm").Available(),
+		FnmAvailable:          lerdNode.ManagerByName("fnm").Available(),
 		BunAvailable:          bunAvailable,
 		BunVersion:            bunVersion,
 		UsingSystemBun:        usingSystemBun,
 		WatcherRunning:        watcherRunning,
+		Stopped:               config.IsStopped(),
 		FrankenPHPVersions:    config.FrankenPHPVersions(),
 		PrereleasePHPVersions: config.PrereleasePHPVersions,
 		Home:                  homeDir,
 		Workspaces:            workspaces,
+		StreamingEnabled:      cfg != nil && cfg.UI.StreamingEnabled,
+		StreamingMode:         cfg.Streaming(),
+		PrivateWorkspaces:     privateWorkspaceNames(cfg),
 		Instance:              serverInstance,
 		Tools:                 toolStatuses,
 	}
@@ -911,6 +1030,7 @@ func buildStatusJSON() ([]byte, error) { return []byte(mustJSON(buildStatus())),
 // the worktree's .lerd.yaml set them explicitly or it's inherited.
 type WorktreeResponse struct {
 	Branch              string `json:"branch"`
+	GitBranch           string `json:"git_branch,omitempty"`
 	Domain              string `json:"domain"`
 	Path                string `json:"path"`
 	PHPVersion          string `json:"php_version,omitempty"`
@@ -922,6 +1042,7 @@ type WorktreeResponse struct {
 	FrameworkVersion    string `json:"framework_version,omitempty"`
 	FrameworkLabel      string `json:"framework_label,omitempty"`
 	DBIsolated          bool   `json:"db_isolated,omitempty"`
+	HasDatabase         bool   `json:"has_database,omitempty"`
 	DBDatabase          string `json:"db_database,omitempty"`
 	LANPort             int    `json:"lan_port,omitempty"`
 	LANShareURL         string `json:"lan_share_url,omitempty"`
@@ -981,11 +1102,14 @@ type SiteResponse struct {
 	FPMRunning         bool           `json:"fpm_running"`
 	IsLaravel          bool           `json:"is_laravel"`
 	FrameworkLabel     string         `json:"framework_label"`
+	FrameworkVersion   string         `json:"framework_version,omitempty"`
 	QueueRunning       bool           `json:"queue_running"`
 	QueueFailing       bool           `json:"queue_failing,omitempty"`
 	StripeRunning      bool           `json:"stripe_running"`
 	StripeSecretSet    bool           `json:"stripe_secret_set"`
 	StripeWebhookPath  string         `json:"stripe_webhook_path,omitempty"`
+	StripeSecretEnvKey string         `json:"stripe_secret_env_key,omitempty"`
+	StripeProjectName  string         `json:"stripe_project_name,omitempty"`
 	ScheduleRunning    bool           `json:"schedule_running"`
 	ScheduleFailing    bool           `json:"schedule_failing,omitempty"`
 	ReverbRunning      bool           `json:"reverb_running"`
@@ -996,7 +1120,7 @@ type SiteResponse struct {
 	HorizonFailing     bool           `json:"horizon_failing,omitempty"`
 	HorizonReload      bool           `json:"horizon_reload,omitempty"`       // horizon runs via horizon:listen (auto-reload)
 	HorizonReloadReady bool           `json:"horizon_reload_ready,omitempty"` // chokidar present, so auto-reload can be enabled without installing it
-	OctaneReload       bool           `json:"octane_reload,omitempty"`        // FrankenPHP worker serves via octane:start --watch (auto-reload)
+	OctaneReload       bool           `json:"octane_reload,omitempty"`        // FrankenPHP worker serves via octane:frankenphp --watch (auto-reload)
 	OctaneReloadReady  bool           `json:"octane_reload_ready,omitempty"`  // FrankenPHP worker mode + chokidar present, so auto-reload can be enabled
 	HasQueueWorker     bool           `json:"has_queue_worker"`
 	HasScheduleWorker  bool           `json:"has_schedule_worker"`
@@ -1011,6 +1135,10 @@ type SiteResponse struct {
 	Paused        bool                                 `json:"paused"`
 	// Pinned excludes the site from idle-suspend (kept always-warm).
 	Pinned bool `json:"pinned,omitempty"`
+	// HiddenWhileStreaming marks a site hidden through its workspace or group
+	// main, so the dashboard can hide it the instant streaming turns on
+	// and not report its disappearance as an unlink.
+	HiddenWhileStreaming bool `json:"hidden_while_streaming,omitempty"`
 	// LastActive is the unix-seconds time the site last saw a request, from the
 	// idle-suspend activity feed. Zero (omitted) means no activity recorded yet
 	// this lerd-ui session.
@@ -1037,20 +1165,38 @@ type SiteResponse struct {
 	// project's .lerd.yaml. Used by the dashboard to render service badges
 	// on the site detail panel.
 	Services []string `json:"services,omitempty"`
+	// OverviewCards are the plugins whose card the Overview shows, sent with
+	// the site so a switch made anywhere reaches an Overview already open.
+	OverviewCards []string `json:"overview_cards,omitempty"`
+	// HiddenTabs are the plugins whose tab the site hides, sent the same way.
+	HiddenTabs []string `json:"hidden_tabs,omitempty"`
+	// HasDatabase drops the tabs of plugins that show only on sites with one.
+	HasDatabase bool `json:"has_database,omitempty"`
+	// Databases are the server databases the site points at, for plugins.
+	Databases []siteDatabase `json:"databases,omitempty"`
+	// DeclaredServices are the Services listed in .lerd.yaml, which the site
+	// overview offers to remove.
+	DeclaredServices []string `json:"declared_services,omitempty"`
+	// SuggestedServices are presets the site's packages suggest that it does
+	// not use yet and the user has not dismissed.
+	SuggestedServices []config.ServiceSuggestion `json:"suggested_services,omitempty"`
 	// DBDatabase is the site's DB_DATABASE, so the overview's database card can
 	// open the admin tool straight to this site's database.
-	DBDatabase      string `json:"db_database,omitempty"`
-	LANPort         int    `json:"lan_port,omitempty"`
-	LANShareURL     string `json:"lan_share_url,omitempty"`
-	PublicShared    bool   `json:"public_shared,omitempty"`
-	PublicShareURL  string `json:"public_share_url,omitempty"`
-	TunnelURL       string `json:"tunnel_url,omitempty"`
-	TunnelTool      string `json:"tunnel_tool,omitempty"`
-	TunnelExternal  bool   `json:"tunnel_external,omitempty"`
-	CustomContainer bool   `json:"custom_container,omitempty"`
-	ContainerPort   int    `json:"container_port,omitempty"`
-	ContainerImage  string `json:"container_image,omitempty"`
-	Runtime         string `json:"runtime,omitempty"`
+	DBDatabase string `json:"db_database,omitempty"`
+	// ExternalDB names the external database service the site chose.
+	ExternalDB           string `json:"external_db,omitempty"`
+	LANPort              int    `json:"lan_port,omitempty"`
+	LANShareURL          string `json:"lan_share_url,omitempty"`
+	PublicShared         bool   `json:"public_shared,omitempty"`
+	PublicShareURL       string `json:"public_share_url,omitempty"`
+	TunnelURL            string `json:"tunnel_url,omitempty"`
+	TunnelTool           string `json:"tunnel_tool,omitempty"`
+	TunnelExternal       bool   `json:"tunnel_external,omitempty"`
+	CustomContainer      bool   `json:"custom_container,omitempty"`
+	ContainerPort        int    `json:"container_port,omitempty"`
+	ContainerImage       string `json:"container_image,omitempty"`
+	ContainerBuildFailed bool   `json:"container_build_failed,omitempty"`
+	Runtime              string `json:"runtime,omitempty"`
 	// PHPLogUnit is the unit the site's PHP log tab streams. Under the native
 	// runtime that is the host listener's launchd log, not a container.
 	PHPLogUnit       string `json:"php_log_unit,omitempty"`
@@ -1134,7 +1280,11 @@ func buildSites() ([]SiteResponse, error) {
 	suspendedWorkers := map[string][]string{}
 	wtSuspendedWorkers := map[string][]string{}
 	pinnedSites := map[string]bool{}
+	streamingHidden := map[string]bool{}
+	hiddenWhileStreaming := map[string]bool{}
 	if reg, err := config.LoadSites(); err == nil {
+		streamingHidden = idleCfg.StreamingHidden(reg)
+		hiddenWhileStreaming = idleCfg.PrivateSites(reg)
 		for _, s := range reg.Sites {
 			if len(s.IdleSuspendedWorkers) > 0 {
 				suspendedWorkers[s.Name] = s.IdleSuspendedWorkers
@@ -1166,6 +1316,9 @@ func buildSites() ([]SiteResponse, error) {
 
 	sites := make([]SiteResponse, 0, len(enriched))
 	for _, e := range enriched {
+		if streamingHidden[e.Name] {
+			continue
+		}
 		var fwWorkers []WorkerStatus
 		for _, fw := range e.FrameworkWorkers {
 			fwWorkers = append(fwWorkers, WorkerStatus{
@@ -1217,6 +1370,7 @@ func buildSites() ([]SiteResponse, error) {
 			wtTunnel, _ := cli.TunnelStatus(e.Name, wt.Branch)
 			worktreeResponses = append(worktreeResponses, WorktreeResponse{
 				Branch:               wt.Branch,
+				GitBranch:            wt.GitBranch,
 				Domain:               wt.Domain,
 				Path:                 wt.Path,
 				PHPVersion:           wt.PHPVersion,
@@ -1228,6 +1382,7 @@ func buildSites() ([]SiteResponse, error) {
 				FrameworkVersion:     wt.FrameworkVersion,
 				FrameworkLabel:       wt.FrameworkLabel,
 				DBIsolated:           wt.DBIsolated,
+				HasDatabase:          wt.HasDatabase,
 				DBDatabase:           wt.DBDatabase,
 				LANPort:              lanPort,
 				LANShareURL:          lanURL,
@@ -1250,7 +1405,7 @@ func buildSites() ([]SiteResponse, error) {
 
 		sites = append(sites, SiteResponse{
 			Name:                 e.Name,
-			AppName:              laravelAppName(e.FrameworkName, e.Path),
+			AppName:              siteAppName(e.FrameworkName, e.Path),
 			Domain:               e.PrimaryDomain(),
 			Domains:              e.Domains,
 			ConflictingDomains:   conflicting,
@@ -1265,12 +1420,15 @@ func buildSites() ([]SiteResponse, error) {
 			Framework:            e.FrameworkName,
 			IsLaravel:            e.FrameworkName == "laravel",
 			FrameworkLabel:       e.FrameworkLabel,
+			FrameworkVersion:     e.FrameworkVersion,
 			FPMRunning:           e.FPMRunning,
 			QueueRunning:         e.QueueRunning,
 			QueueFailing:         e.QueueFailing,
 			StripeRunning:        e.StripeRunning,
 			StripeSecretSet:      e.StripeSecretSet,
 			StripeWebhookPath:    e.StripeWebhookPath,
+			StripeSecretEnvKey:   e.StripeSecretEnvKey,
+			StripeProjectName:    e.StripeProjectName,
 			ScheduleRunning:      e.ScheduleRunning,
 			ScheduleFailing:      e.ScheduleFailing,
 			ReverbRunning:        e.ReverbRunning,
@@ -1298,9 +1456,18 @@ func buildSites() ([]SiteResponse, error) {
 			Idle:                 idleSiteIsIdle(idleActivity, e.Name, e.Paused, idleExempt, idleOn, idleTimeout, idleNow),
 			IdleSuspendedWorkers: suspendedWorkers[e.Name],
 			Pinned:               pinnedSites[e.Name],
+			HiddenWhileStreaming: hiddenWhileStreaming[e.Name],
 			Branch:               e.Branch,
 			Worktrees:            worktreeResponses,
 			Services:             e.Services,
+			ExternalDB:           e.ExternalDB,
+			OverviewCards:        e.OverviewCards,
+			HiddenTabs:           e.HiddenTabs,
+			HasDatabase:          e.HasDatabase,
+			Databases:            siteDatabases(e.Databases),
+
+			DeclaredServices:     e.DeclaredServices,
+			SuggestedServices:    e.SuggestedServices,
 			DBDatabase:           envfile.ReadKey(filepath.Join(e.Path, ".env"), "DB_DATABASE"),
 			LANPort:              e.LANPort,
 			LANShareURL:          cli.LANShareURL(e.LANPort),
@@ -1312,6 +1479,7 @@ func buildSites() ([]SiteResponse, error) {
 			CustomContainer:      e.ContainerPort > 0,
 			ContainerPort:        e.ContainerPort,
 			ContainerImage:       e.ContainerImage,
+			ContainerBuildFailed: e.ContainerBuildFailed,
 			Runtime:              reportedRuntime(e.Runtime, nativeRuntime, e.ContainerPort, e.HostPort),
 			PHPLogUnit: phpLogUnit(
 				config.Site{Name: e.Name, Runtime: e.Runtime, ContainerPort: e.ContainerPort, HostPort: e.HostPort},
@@ -1370,6 +1538,10 @@ func secondaryPortMappings(defaultPorts []string, sc config.ServiceConfig) []Ser
 // ServiceResponse is the response for GET /api/services.
 type ServiceResponse struct {
 	Name              string            `json:"name"`
+	External          string            `json:"external,omitempty"`
+	ExternalTools     string            `json:"external_tools,omitempty"`
+	Family            string            `json:"family,omitempty"`
+	Label             string            `json:"label,omitempty"`
 	Status            string            `json:"status"`
 	Version           string            `json:"version,omitempty"`
 	EnvVars           map[string]string `json:"env_vars"`
@@ -1380,6 +1552,7 @@ type ServiceResponse struct {
 	Icon              string            `json:"icon,omitempty"`
 	Color             string            `json:"color,omitempty"`
 	AdminFor          []string          `json:"admin_for,omitempty"`
+	AdminRank         int               `json:"admin_rank,omitempty"`
 	// Preset this service was installed from ("mariadb" for "mariadb-11-8"), so
 	// the UI can match it against another preset's admin_for without guessing.
 	Preset string `json:"preset,omitempty"`
@@ -1388,6 +1561,8 @@ type ServiceResponse struct {
 	// the service publishes no host port (e.g. a worker). The UI shows it in the
 	// status pill so a moved port reads at a glance.
 	Port int `json:"port,omitempty"`
+	// Domain is the hostname nginx serves the service on, empty when it has none.
+	Domain string `json:"domain,omitempty"`
 	// PublishedPort is the user's published-port override (0 when unset, i.e.
 	// using the default). DefaultPort is the preset/version default host port.
 	// ExtraPorts are the extra published mappings. The ports modal reads these
@@ -1407,6 +1582,9 @@ type ServiceResponse struct {
 	// extra-ports affordance off this, not is_default, so every service we
 	// provide can publish extra ports while genuinely custom services can't.
 	PresetOwned bool `json:"preset_owned,omitempty"`
+	// Plugin is the plugin the service was installed from, which removing
+	// takes the service with it.
+	Plugin string `json:"plugin,omitempty"`
 	// Tunable is true when the service exposes a user-editable runtime config
 	// override (see config.ServiceTuningMount), so the UI can show a Tuning tab.
 	Tunable bool `json:"tunable,omitempty"`
@@ -1417,10 +1595,14 @@ type ServiceResponse struct {
 	IsDatabase bool `json:"is_database,omitempty"`
 	// EntityKinds are the non-database entity kinds this service declares
 	// (buckets, keyspaces…), so the detail view can show a generic overview tab.
-	EntityKinds        []string `json:"entity_kinds,omitempty"`
-	SiteCount          int      `json:"site_count"`
-	SiteDomains        []string `json:"site_domains,omitempty"`
-	Pinned             bool     `json:"pinned"`
+	EntityKinds []string `json:"entity_kinds,omitempty"`
+	SiteCount   int      `json:"site_count"`
+	SiteDomains []string `json:"site_domains,omitempty"`
+	Pinned      bool     `json:"pinned"`
+	// KeptAwakeBy names the pinned sites that keep the service from sleeping.
+	KeptAwakeBy []string `json:"kept_awake_by,omitempty"`
+	// IdleSuspended marks a service idle-suspend stopped; it wakes on its own.
+	IdleSuspended      bool     `json:"idle_suspended,omitempty"`
 	Paused             bool     `json:"paused,omitempty"`
 	DependsOn          []string `json:"depends_on,omitempty"`
 	QueueSite          string   `json:"queue_site,omitempty"`
@@ -1510,7 +1692,7 @@ func loadServicesMap() map[string]config.ServiceConfig {
 }
 
 func buildServiceResponse(name string) ServiceResponse {
-	return buildServiceResponseWithPortList(loadServicesMap(), name, "", nil)
+	return buildServiceResponseWithPortList(loadServicesMap(), config.LoadServiceUsage(), name, "", nil)
 }
 
 // buildServiceResponseWithPortList is the single builder for a service's UI
@@ -1534,13 +1716,15 @@ func presetNameOf(name string, custom *config.CustomService) string {
 }
 
 // servicePresentation is a service's discovery metadata as the dashboard needs
-// it: the section it groups under, the glyph and brand colour it draws with,
-// and the services its UI administers.
+// it: the name it is shown under, the section it groups under, the glyph and
+// brand colour it draws with, and the services its UI administers.
 type presentation struct {
-	Category string
-	Icon     string
-	Color    string
-	AdminFor []string
+	Label     string
+	Category  string
+	Icon      string
+	Color     string
+	AdminFor  []string
+	AdminRank int
 }
 
 // resolvePresentation reads that metadata from the service's preset, so a
@@ -1552,19 +1736,39 @@ func resolvePresentation(name string, custom *config.CustomService) presentation
 		presetName = custom.Preset
 	}
 	if p, err := config.LoadPreset(presetName); err == nil {
-		return presentation{p.Category, p.Icon, config.NormalizeBrandColor(p.Color), p.AdminFor}
+		pres := presentation{p.Label, p.Category, p.Icon, config.NormalizeBrandColor(p.Color), p.AdminFor, p.AdminRank}
+		// A service the user wrote under a preset's name keeps the name it gives itself.
+		if custom != nil && custom.Preset == "" && custom.Label != "" {
+			pres.Label = custom.Label
+		}
+		return pres
 	}
 	if custom != nil {
-		return presentation{custom.Category, custom.Icon, config.NormalizeBrandColor(custom.Color), custom.AdminFor}
+		return presentation{custom.Label, custom.Category, custom.Icon, config.NormalizeBrandColor(custom.Color), custom.AdminFor, custom.AdminRank}
 	}
 	return presentation{}
 }
 
 // list rebuild so it is not re-read and an error cannot blank the card); pass
 // nil for a default preset or to have it loaded by name.
-func buildServiceResponseWithPortList(services map[string]config.ServiceConfig, name, ssOutput string, custom *config.CustomService) ServiceResponse {
+// serviceVersion comes from the image, or from the server for one with no image.
+func serviceVersion(image string, custom *config.CustomService) string {
+	if custom != nil && custom.External != nil {
+		return custom.External.VersionLabel()
+	}
+	return podman.ServiceVersionLabel(image)
+}
+
+func buildServiceResponseWithPortList(services map[string]config.ServiceConfig, usage *config.ServiceUsage, name, ssOutput string, custom *config.CustomService) ServiceResponse {
 	unit := "lerd-" + name
 	status, _ := podman.UnitStatus(unit)
+	var external, externalFamily, externalTools string
+	if ext, err := config.LoadCustomService(name); err == nil && ext.External != nil {
+		external = ext.External.Address()
+		externalFamily = ext.Family
+		externalTools = ext.External.Tools
+		status = serviceops.ExternalDBStatus(*ext.External)
+	}
 	if status == "" {
 		status = "inactive"
 	}
@@ -1590,10 +1794,17 @@ func buildServiceResponseWithPortList(services map[string]config.ServiceConfig, 
 		presetPorts = config.PresetPorts(name)
 		dashboardRaw = config.DefaultPresetDashboard(name)
 		connURL = config.DefaultPresetConnectionURL(name)
+		// A default service's dashboard is proxied on the same terms as a
+		// bundled preset's, so the overlay can reach into it.
+		if svc := config.DefaultPresetService(name); dashProxyEligible(svc) {
+			dashboardRaw = config.DashboardMountPath(svc)
+		}
 	case custom != nil:
 		envKVs = custom.EnvVars
 		presetPorts = custom.Ports
-		dashboardRaw = custom.Dashboard
+		// Resolved rather than read straight off the record: a service installed
+		// before its preset carried a dashboard has none of its own.
+		dashboardRaw = config.ServiceDashboard(custom)
 		dashExternal = custom.DashboardExternal
 		connURL = custom.ConnectionURL
 		dependsOn = custom.DependsOn
@@ -1601,7 +1812,12 @@ func buildServiceResponseWithPortList(services map[string]config.ServiceConfig, 
 		// trouble) are proxied same-origin under /_svc/<name>/ so they embed in
 		// the iframe overlay; user custom services keep the new tab.
 		if dashProxyEligible(custom) {
-			dashboardRaw, dashExternal = dashProxyPath(name), false
+			dashboardRaw, dashExternal = config.DashboardMountPath(custom), false
+		}
+		// One that logs in through its API is opened through /_svc/<name>/ too,
+		// which signs it in and hands the frame on to the dashboard itself.
+		if login, _ := dashTokenLoginFor(custom); login != nil {
+			dashboardRaw, dashExternal = config.DashboardProxyPath(name), false
 		}
 	}
 
@@ -1611,7 +1827,7 @@ func buildServiceResponseWithPortList(services map[string]config.ServiceConfig, 
 		parts := strings.SplitN(kv, "=", 2)
 		if len(parts) == 2 {
 			v := strings.ReplaceAll(parts[1], "{{site}}", handle)
-			v = strings.ReplaceAll(v, "{{site_testing}}", handle+"_testing")
+			v = strings.ReplaceAll(v, "{{site_testing}}", handle+config.TestingDBSuffix)
 			envMap[parts[0]] = v
 		}
 	}
@@ -1628,10 +1844,15 @@ func buildServiceResponseWithPortList(services map[string]config.ServiceConfig, 
 		image = custom.Image
 	}
 	pres := resolvePresentation(name, custom)
+	users := usage.Sites(name)
 	resp := ServiceResponse{
+		External:          external,
+		ExternalTools:     externalTools,
+		Family:            externalFamily,
 		Name:              name,
+		Label:             pres.Label,
 		Status:            status,
-		Version:           podman.ServiceVersionLabel(image),
+		Version:           serviceVersion(image, custom),
 		EnvVars:           envMap,
 		Dashboard:         serviceops.WithDashboardPort(dashboardRaw, presetPorts, services[name]),
 		DashboardExternal: dashExternal,
@@ -1640,17 +1861,22 @@ func buildServiceResponseWithPortList(services map[string]config.ServiceConfig, 
 		Icon:              pres.Icon,
 		Color:             pres.Color,
 		AdminFor:          pres.AdminFor,
+		AdminRank:         pres.AdminRank,
 		Preset:            presetNameOf(name, custom),
 		Port:              hostPort,
-		SiteCount:         countSitesUsingService(name),
-		SiteDomains:       sitesUsingService(name),
+		Domain:            services[name].Domain,
+		SiteCount:         len(users),
+		SiteDomains:       primaryDomains(users),
 		Pinned:            config.ServiceIsPinned(name),
+		KeptAwakeBy:       cli.IdleServicePinnedSites(name),
 		Paused:            config.ServiceIsPaused(name),
+		IdleSuspended:     config.ServiceIsIdleSuspended(name),
 		IsDefault:         isDefault,
 		IsDatabase:        name != "sqlite" && isDatabaseEngine(name),
 		EntityKinds:       serviceops.EntityKinds(name),
 		Custom:            custom != nil,
 		PresetOwned:       config.PresetExists(name),
+		Plugin:            serviceRecordPlugin(custom),
 		DefaultPort:       defaultPort,
 		DependsOn:         serviceops.DependencyDisplayNames(dependsOn),
 	}
@@ -1679,7 +1905,7 @@ func buildServiceResponseWithPortList(services map[string]config.ServiceConfig, 
 	// can show an "→ v8.4.3" badge. Stopped services also run the check so the
 	// user can pull a newer image without first starting the unit; the registry
 	// layer's 6h disk cache absorbs repeated lookups.
-	if avail, err := serviceops.CheckUpdateAvailable(name); err == nil && avail != nil {
+	if avail := serviceUpdate(name); avail != nil {
 		resp.UpdateStrategy = avail.Strategy
 		resp.UpdateAvailable = avail.Available
 		resp.LatestVersion = avail.LatestTag
@@ -1740,6 +1966,8 @@ func buildServicesList() []ServiceResponse {
 	// Load the global config once for the whole rebuild; effectiveHostPort reads
 	// the shared Services map instead of re-loading (and deep-cloning) it per service.
 	svcCfg := loadServicesMap()
+	// Read every site's files once too, rather than once per service.
+	usage := config.LoadServiceUsage()
 
 	defaultNames := siteinfo.KnownServices()
 	services := make([]ServiceResponse, 0, len(defaultNames))
@@ -1750,14 +1978,14 @@ func buildServicesList() []ServiceResponse {
 		if !serviceops.ServiceInstalled(name) {
 			continue
 		}
-		services = append(services, buildServiceResponseWithPortList(svcCfg, name, ssOutput, nil))
+		services = append(services, buildServiceResponseWithPortList(svcCfg, usage, name, ssOutput, nil))
 	}
 	// Optional presets (gotenberg, mongo, …) and user services materialise as
 	// custom services; they go through the SAME builder as the default presets
 	// so every field is populated identically for both kinds.
 	customs, _ := config.ListCustomServices()
 	for _, svc := range customs {
-		services = append(services, buildServiceResponseWithPortList(svcCfg, svc.Name, ssOutput, svc))
+		services = append(services, buildServiceResponseWithPortList(svcCfg, usage, svc.Name, ssOutput, svc))
 	}
 	for _, siteName := range listActiveQueueWorkers() {
 		services = append(services, ServiceResponse{
@@ -1814,7 +2042,8 @@ func buildServicesList() []ServiceResponse {
 			services = append(services, frameworkWorkerServicesForSite(s, fw2, frameworkUnitStatus, gitpkg.DetectWorktrees)...)
 		}
 	}
-	return services
+	hidden, domains := streamingHiddenNow()
+	return hideStreamingServices(services, hidden, domains)
 }
 
 // frameworkUnitStatus is the production status lookup; tests swap this with a
@@ -1897,6 +2126,7 @@ func frameworkWorkerServicesForSite(
 // PresetResponse describes a bundled service preset for the web UI.
 type PresetResponse struct {
 	Name           string                 `json:"name"`
+	Label          string                 `json:"label,omitempty"`
 	Description    string                 `json:"description"`
 	Image          string                 `json:"image,omitempty"`
 	Dashboard      string                 `json:"dashboard,omitempty"`
@@ -1907,9 +2137,13 @@ type PresetResponse struct {
 	DefaultVersion string                 `json:"default_version,omitempty"`
 	InstalledTags  []string               `json:"installed_tags,omitempty"`
 	Category       string                 `json:"category,omitempty"`
+	Family         string                 `json:"family,omitempty"`
+	EnvRole        string                 `json:"env_role,omitempty"`
 	Icon           string                 `json:"icon,omitempty"`
 	Color          string                 `json:"color,omitempty"`
 	AdminFor       []string               `json:"admin_for,omitempty"`
+	AdminRank      int                    `json:"admin_rank,omitempty"`
+	SuggestFor     []string               `json:"suggest_for,omitempty"`
 }
 
 // handleServicePresets returns the list of bundled presets and whether each is
@@ -1958,6 +2192,7 @@ func handleServicePresets(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, PresetResponse{
 			Name:           p.Name,
+			Label:          p.Label,
 			Description:    p.Description,
 			Image:          image,
 			Dashboard:      p.Dashboard,
@@ -1968,9 +2203,13 @@ func handleServicePresets(w http.ResponseWriter, r *http.Request) {
 			DefaultVersion: p.DefaultVersion,
 			InstalledTags:  installedTags,
 			Category:       p.Category,
+			Family:         p.Family,
+			EnvRole:        p.EnvRole,
 			Icon:           p.Icon,
 			Color:          p.Color,
 			AdminFor:       p.AdminFor,
+			AdminRank:      p.AdminRank,
+			SuggestFor:     p.SuggestFor,
 		})
 	}
 	writeJSON(w, out)
@@ -1989,7 +2228,7 @@ func handleServiceIcons(w http.ResponseWriter, r *http.Request) {
 	if icons == nil {
 		icons = map[string]string{}
 	}
-	writeJSON(w, icons)
+	writeJSONRevalidated(w, r, icons)
 }
 
 // handleFrameworkMarks returns the mark and brand colour of every framework
@@ -2006,7 +2245,7 @@ func handleFrameworkMarks(w http.ResponseWriter, r *http.Request) {
 	if marks == nil {
 		marks = map[string]config.FrameworkMark{}
 	}
-	writeJSON(w, marks)
+	writeJSONRevalidated(w, r, marks)
 }
 
 // handleWorkerMarks returns how each cached framework's workers ask to be
@@ -2019,7 +2258,7 @@ func handleWorkerMarks(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	writeJSON(w, config.WorkerMarks())
+	writeJSONRevalidated(w, r, config.WorkerMarks())
 }
 
 // handleImageEstimate reports what a service or PHP operation would download,
@@ -2312,17 +2551,7 @@ func handleServiceTuningBackupContent(w http.ResponseWriter, r *http.Request, na
 		return
 	}
 	data, err := serviceops.ReadTuningBackupContent(name, backupName)
-	if err != nil {
-		if os.IsNotExist(err) {
-			http.NotFound(w, r)
-			return
-		}
-		http.Error(w, "reading backup: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(data)
+	writeBackupContent(w, r, data, err)
 }
 
 func handleServiceTuningRestore(w http.ResponseWriter, r *http.Request, name string) {
@@ -2492,9 +2721,10 @@ func handleServiceAction(w http.ResponseWriter, r *http.Request) {
 			err   error
 		)
 		if r.Method == http.MethodPost {
-			avail, err = serviceops.RefreshUpdateAvailability(name)
+			avail, err = refreshServiceUpdateFn(name)
+			updates.dropFor("lerd-" + name)
 		} else {
-			avail, err = serviceops.CheckUpdateAvailable(name)
+			avail, err = checkServiceUpdateFn(name)
 		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -2771,8 +3001,8 @@ func handleServiceAction(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Validate service name — built-in or custom
-	if !config.IsDefaultPreset(name) {
+	// Validate service name — built-in or custom, or an orphan being removed
+	if !config.IsDefaultPreset(name) && !(action == "remove" && serviceops.ServiceOrphaned(name)) {
 		if _, loadErr := config.LoadCustomService(name); loadErr != nil {
 			http.Error(w, "unknown service", http.StatusNotFound)
 			return
@@ -2951,48 +3181,12 @@ func ensureCustomServiceQuadlet(svc *config.CustomService) error {
 	return serviceops.EnsureCustomServiceQuadlet(svc)
 }
 
-// countSitesUsingService counts how many active site .env files reference lerd-{name}.
-func countSitesUsingService(name string) int {
-	return config.CountSitesUsingService(name)
-}
-
-// sitesUsingService returns the domains of active sites that use the named service.
-// Checks both .lerd.yaml services list and .env file references.
-func sitesUsingService(name string) []string {
-	reg, err := config.LoadSites()
-	if err != nil {
-		return nil
+func primaryDomains(sites []config.Site) []string {
+	var out []string
+	for _, s := range sites {
+		out = append(out, s.PrimaryDomain())
 	}
-	needle := "lerd-" + name
-	var domains []string
-	for _, s := range reg.Sites {
-		if s.Ignored || s.Paused {
-			continue
-		}
-		// Check .lerd.yaml services list first.
-		if proj, pErr := config.LoadProjectConfig(s.Path); pErr == nil {
-			found := false
-			for _, svc := range proj.Services {
-				if svc.Name == name {
-					found = true
-					break
-				}
-			}
-			if found {
-				domains = append(domains, s.PrimaryDomain())
-				continue
-			}
-		}
-		// Fall back to .env scanning.
-		data, err := os.ReadFile(filepath.Join(s.Path, ".env"))
-		if err != nil {
-			continue
-		}
-		if strings.Contains(string(data), needle) {
-			domains = append(domains, s.PrimaryDomain())
-		}
-	}
-	return domains
+	return out
 }
 
 // serviceRecentLogs is implemented per-platform in logs_linux.go / logs_darwin.go.
@@ -3292,17 +3486,7 @@ func handleSiteEnvBackupContent(w http.ResponseWriter, r *http.Request, site *co
 		return
 	}
 	data, err := envCfgFile(dir, envFile).ReadBackup(name)
-	if err != nil {
-		if os.IsNotExist(err) {
-			http.NotFound(w, r)
-			return
-		}
-		http.Error(w, "reading backup: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(data)
+	writeBackupContent(w, r, data, err)
 }
 
 func handleSiteEnvBackups(w http.ResponseWriter, r *http.Request, site *config.Site) {
@@ -3595,9 +3779,21 @@ func handleShareTools(w http.ResponseWriter, r *http.Request) {
 			// PublicBaseDomain is only present when the public-share base form
 			// was submitted, for the same reason.
 			PublicBaseDomain *string `json:"public_base_domain"`
+			// Tool and Options save the settings of a plugin's share tool; a
+			// key left out of Options keeps its stored value.
+			Tool    string            `json:"tool"`
+			Options map[string]string `json:"options"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, SiteActionResponse{Error: "invalid request body"})
+			return
+		}
+		if body.Options != nil {
+			if err := cli.SetShareToolOptions(body.Tool, body.Options); err != nil {
+				writeJSON(w, SiteActionResponse{Error: err.Error()})
+				return
+			}
+			writeJSON(w, SiteActionResponse{OK: true})
 			return
 		}
 		if body.PublicBaseDomain != nil {
@@ -3669,7 +3865,7 @@ func handleDashboardQR(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	ip := uiPrimaryLANIP()
+	ip := lanip.Primary()
 	if ip == "" {
 		http.NotFound(w, r)
 		return
@@ -3833,17 +4029,7 @@ func handleSiteNginxBackupContent(w http.ResponseWriter, r *http.Request, domain
 		return
 	}
 	data, err := siteops.ReadCustomNginxBackup(domain, scope, name)
-	if err != nil {
-		if os.IsNotExist(err) {
-			http.NotFound(w, r)
-			return
-		}
-		http.Error(w, "reading backup: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(data)
+	writeBackupContent(w, r, data, err)
 }
 
 // SiteNginxResetResponse is the JSON returned by POST /api/sites/{d}/nginx/reset.
@@ -3941,6 +4127,8 @@ type SiteActionResponse struct {
 	// the action: a PHP version clamped to the framework's range, or a target
 	// image that never built part of the declared extension set.
 	Warning string `json:"warning,omitempty"`
+	// Message is a success summary worth showing, like git's last line after a pull.
+	Message string `json:"message,omitempty"`
 }
 
 // handlePHPExtensions reports what a PHP version's image actually carries: its
@@ -3975,6 +4163,8 @@ func phpSwitchWarning(res siteops.PHPVersionResult) string {
 		parts = append(parts, fmt.Sprintf("FrankenPHP has no image for PHP %s, so the site was switched to FPM.", res.Version))
 	}
 	switch {
+	case res.NotInstalled && res.Native:
+		parts = append(parts, fmt.Sprintf("PHP %s has no native build yet. Install it from System → PHP.", res.Version))
 	case res.NotInstalled:
 		parts = append(parts, fmt.Sprintf("PHP %s has no image yet. Run 'lerd php:rebuild %s' to build it.", res.Version, res.Version))
 	case res.Stale:
@@ -3984,6 +4174,20 @@ func phpSwitchWarning(res siteops.PHPVersionResult) string {
 			res.Version, strings.Join(res.Missing, ", ")))
 	}
 	return strings.Join(parts, " ")
+}
+
+// applyDomainChange finishes a dashboard domain add, edit or remove once the
+// registry holds the new list, logging what could not follow it.
+func applyDomainChange(w http.ResponseWriter, site *config.Site, oldPrimary string) {
+	warnings, err := grouping.ApplyDomainChange(site, oldPrimary)
+	if err != nil {
+		writeJSON(w, SiteActionResponse{Error: err.Error()})
+		return
+	}
+	for _, warning := range warnings {
+		fmt.Fprintf(os.Stderr, "lerd-ui: %v\n", warning)
+	}
+	writeJSON(w, SiteActionResponse{OK: true})
 }
 
 func handleSiteAction(w http.ResponseWriter, r *http.Request) {
@@ -4077,6 +4281,10 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	action := parts[1]
+	if action == "editor:open" && !isLocalControlRequest(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 
 	// Favicon is a GET endpoint served separately.
 	if action == "favicon" {
@@ -4099,6 +4307,16 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 	// Per-site nginx override editor (GET reads, POST saves + reloads).
 	if action == "nginx" && (r.Method == http.MethodGet || r.Method == http.MethodPost) {
 		handleSiteNginx(w, r, domain)
+		return
+	}
+
+	if action == "service:linkable" && r.Method == http.MethodGet {
+		handleSiteServiceLinkable(w, domain)
+		return
+	}
+
+	if action == "unlink:preview" && r.Method == http.MethodGet {
+		handleSiteUnlinkPreview(w, r, domain)
 		return
 	}
 
@@ -4182,8 +4400,20 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 			}
 			break
 		}
+		if owns, err := config.LocalOverrideOwns(site.Path, "node_version"); err != nil || owns {
+			if err == nil {
+				err = config.LocalOverrideRefusal("node_version")
+			}
+			writeJSON(w, SiteActionResponse{Error: err.Error()})
+			return
+		}
 		if err := os.WriteFile(filepath.Join(site.Path, ".node-version"), []byte(version+"\n"), 0644); err != nil {
 			writeJSON(w, SiteActionResponse{Error: "writing .node-version: " + err.Error()})
+			return
+		}
+		// .lerd.yaml node_version outranks .node-version in detection.
+		if err := config.SetProjectNodeVersion(site.Path, version); err != nil {
+			writeJSON(w, SiteActionResponse{Error: "updating .lerd.yaml: " + err.Error()})
 			return
 		}
 		site.NodeVersion = version
@@ -4194,7 +4424,12 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 			cli.RegenerateHostWorkersForSite(*site)
 		}
 	case "unlink":
-		if err := cli.UnlinkSite(site.Name); err != nil {
+		opts, refusal := unlinkOptions(r, site.Name)
+		if refusal != "" {
+			writeJSON(w, SiteActionResponse{Error: refusal})
+			return
+		}
+		if err := cli.UnlinkSiteWith(site.Name, opts); err != nil {
 			writeJSON(w, SiteActionResponse{Error: err.Error()})
 			return
 		}
@@ -4228,8 +4463,80 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, SiteActionResponse{OK: true})
 		return
+	case "editor:open":
+		path := resolveSitePath(site, r.URL.Query().Get("branch"))
+		if path == "" {
+			writeJSON(w, SiteActionResponse{Error: "unknown worktree branch"})
+			return
+		}
+		if err := openProjectInEditor(*site, path); err != nil {
+			writeJSON(w, SiteActionResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, SiteActionResponse{OK: true})
+		return
+	case "git:init":
+		if err := gitpkg.Init(site.Path); err != nil {
+			writeJSON(w, SiteActionResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, SiteActionResponse{OK: true})
+		return
+	case "git:fetch", "git:push":
+		dir := resolveSitePath(site, r.URL.Query().Get("branch"))
+		if dir == "" {
+			writeJSON(w, SiteActionResponse{Error: "unknown worktree branch"})
+			return
+		}
+		op := map[string]func(string) (string, error){
+			"git:fetch": gitpkg.Fetch, "git:push": gitpkg.Push,
+		}[action]
+		out, err := op(dir)
+		if err != nil {
+			writeJSON(w, SiteActionResponse{Error: err.Error()})
+			return
+		}
+		lines := strings.Split(out, "\n")
+		writeJSON(w, SiteActionResponse{OK: true, Message: strings.TrimSpace(lines[len(lines)-1])})
+		return
 	case "restart":
 		if err := cli.RestartSite(site.Name); err != nil {
+			writeJSON(w, SiteActionResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, SiteActionResponse{OK: true})
+		return
+	case "service:add":
+		q := r.URL.Query()
+		if err := addSiteService(site, q.Get("name"), q.Get("preset"), q.Get("version")); err != nil {
+			writeJSON(w, SiteActionResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, SiteActionResponse{OK: true})
+		return
+	case "service:link":
+		if err := linkSiteService(site, r.URL.Query().Get("name")); err != nil {
+			writeJSON(w, SiteActionResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, SiteActionResponse{OK: true})
+		return
+	case "service:remove":
+		if err := removeSiteService(site, r.URL.Query().Get("name")); err != nil {
+			writeJSON(w, SiteActionResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, SiteActionResponse{OK: true})
+		return
+	case "service:declare":
+		if err := declareSiteService(site, r.URL.Query().Get("name")); err != nil {
+			writeJSON(w, SiteActionResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, SiteActionResponse{OK: true})
+		return
+	case "service:dismiss":
+		if err := config.DismissSiteService(site.Name, r.URL.Query().Get("name")); err != nil {
 			writeJSON(w, SiteActionResponse{Error: err.Error()})
 			return
 		}
@@ -4243,12 +4550,9 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, SiteActionResponse{OK: true})
 		return
 	case "horizon:start":
-		phpVersion := site.PHPVersion
-		if detected, err := phpPkg.DetectVersion(site.Path); err == nil && detected != "" {
-			phpVersion = detected
-		}
-		go cli.StartFrameworkWorker(site.Name, site.Path, phpVersion, "horizon") //nolint:errcheck
-		go syncLerdYAMLWorkersDelayed(site)
+		phpVersion := phpPkg.SiteVersion(site.Path, site.PHPVersion)
+		go startFrameworkWorkerFn(site.Name, site.Path, phpVersion, "horizon") //nolint:errcheck
+		go syncWorkersLaterFn(site)
 		writeJSON(w, SiteActionResponse{OK: true})
 		return
 	case "horizon:stop":
@@ -4263,10 +4567,7 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 		return
 	case "horizon:reload":
 		enabled := r.URL.Query().Get("enabled") == "true"
-		phpVersion := site.PHPVersion
-		if detected, err := phpPkg.DetectVersion(site.Path); err == nil && detected != "" {
-			phpVersion = detected
-		}
+		phpVersion := phpPkg.SiteVersion(site.Path, site.PHPVersion)
 		if err := cli.ApplyWorkerReload(site.Name, site.Path, phpVersion, "horizon", enabled); err != nil {
 			writeJSON(w, SiteActionResponse{Error: err.Error()})
 			return
@@ -4282,10 +4583,7 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 		return
 	case "octane:reload":
 		enabled := r.URL.Query().Get("enabled") == "true"
-		phpVersion := site.PHPVersion
-		if detected, err := phpPkg.DetectVersion(site.Path); err == nil && detected != "" {
-			phpVersion = detected
-		}
+		phpVersion := phpPkg.SiteVersion(site.Path, site.PHPVersion)
 		if err := cli.ApplyOctaneReload(site.Name, site.Path, phpVersion, enabled); err != nil {
 			writeJSON(w, SiteActionResponse{Error: err.Error()})
 			return
@@ -4300,12 +4598,9 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, SiteActionResponse{OK: true})
 		return
 	case "queue:start":
-		phpVersion := site.PHPVersion
-		if detected, err := phpPkg.DetectVersion(site.Path); err == nil && detected != "" {
-			phpVersion = detected
-		}
-		go cli.StartFrameworkWorker(site.Name, site.Path, phpVersion, "queue") //nolint:errcheck
-		go syncLerdYAMLWorkersDelayed(site)
+		phpVersion := phpPkg.SiteVersion(site.Path, site.PHPVersion)
+		go startFrameworkWorkerFn(site.Name, site.Path, phpVersion, "queue") //nolint:errcheck
+		go syncWorkersLaterFn(site)
 		writeJSON(w, SiteActionResponse{OK: true})
 		return
 	case "queue:stop":
@@ -4324,7 +4619,7 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 			scheme = "https"
 		}
 		go cli.StripeStartForSite(site.Name, site.Path, scheme+"://"+site.PrimaryDomain()) //nolint:errcheck
-		go syncLerdYAMLWorkersDelayed(site)
+		go syncWorkersLaterFn(site)
 		writeJSON(w, SiteActionResponse{OK: true})
 		return
 	case "stripe:stop":
@@ -4340,6 +4635,25 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 	case "stripe:config":
 		path := r.URL.Query().Get("path")
 		secretEnvKey := r.URL.Query().Get("secret_env_key")
+		projectName := r.URL.Query().Get("project_name")
+		if err := config.ValidateStripeSettings(path, projectName); err != nil {
+			writeJSON(w, SiteActionResponse{Error: err.Error()})
+			return
+		}
+		if err := config.RequireStripeSecretInEnv(site.Path, secretEnvKey); err != nil {
+			if projectName == "" {
+				writeJSON(w, SiteActionResponse{Error: err.Error()})
+				return
+			}
+			// A CLI project signs in without it; don't pin a key .env lacks.
+			secretEnvKey = ""
+		}
+		if r.URL.Query().Has("project_name") {
+			if err := cli.SetStripeProjectName(site.Path, projectName); err != nil {
+				writeJSON(w, SiteActionResponse{Error: err.Error()})
+				return
+			}
+		}
 		if err := config.SetProjectStripe(site.Path, path, secretEnvKey); err != nil {
 			writeJSON(w, SiteActionResponse{Error: err.Error()})
 			return
@@ -4350,12 +4664,9 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, SiteActionResponse{OK: true})
 		return
 	case "schedule:start":
-		phpVersion := site.PHPVersion
-		if detected, err := phpPkg.DetectVersion(site.Path); err == nil && detected != "" {
-			phpVersion = detected
-		}
-		go cli.StartFrameworkWorker(site.Name, site.Path, phpVersion, "schedule") //nolint:errcheck
-		go syncLerdYAMLWorkersDelayed(site)
+		phpVersion := phpPkg.SiteVersion(site.Path, site.PHPVersion)
+		go startFrameworkWorkerFn(site.Name, site.Path, phpVersion, "schedule") //nolint:errcheck
+		go syncWorkersLaterFn(site)
 		writeJSON(w, SiteActionResponse{OK: true})
 		return
 	case "schedule:stop":
@@ -4369,12 +4680,9 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, SiteActionResponse{OK: true})
 		return
 	case "reverb:start":
-		phpVersion := site.PHPVersion
-		if detected, err := phpPkg.DetectVersion(site.Path); err == nil && detected != "" {
-			phpVersion = detected
-		}
-		go cli.StartFrameworkWorker(site.Name, site.Path, phpVersion, "reverb") //nolint:errcheck
-		go syncLerdYAMLWorkersDelayed(site)
+		phpVersion := phpPkg.SiteVersion(site.Path, site.PHPVersion)
+		go startFrameworkWorkerFn(site.Name, site.Path, phpVersion, "reverb") //nolint:errcheck
+		go syncWorkersLaterFn(site)
 		writeJSON(w, SiteActionResponse{OK: true})
 		return
 	case "reverb:stop":
@@ -4479,6 +4787,9 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, SiteActionResponse{OK: true})
 		return
+	case "db:use":
+		writeJSON(w, siteDBUse(site, r.URL.Query().Get("name")))
+		return
 	case "db:isolate":
 		branch := r.URL.Query().Get("branch")
 		if branch == "" {
@@ -4546,19 +4857,7 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = config.SyncProjectDomains(site.Path, site.Domains, cfg.DNS.TLD)
-		if err := siteops.RegenerateSiteVhost(site, oldPrimary); err != nil {
-			writeJSON(w, SiteActionResponse{Error: err.Error()})
-			return
-		}
-		if site.Secured {
-			_ = certs.ReissueCertForWorktree(*site)
-		}
-		_ = podman.WriteContainerHosts()
-		_ = nginx.ReloadAndSettle()
-		if err := siteops.SyncEnvIfPrimaryChanged(site, oldPrimary); err != nil {
-			fmt.Fprintf(os.Stderr, "lerd-ui: syncing .env to new primary domain: %v\n", err)
-		}
-		writeJSON(w, SiteActionResponse{OK: true})
+		applyDomainChange(w, site, oldPrimary)
 		return
 	case "domain:edit":
 		oldName := r.URL.Query().Get("old")
@@ -4596,24 +4895,7 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = config.ReplaceProjectDomain(site.Path, site.Domains, oldDomain, cfg.DNS.TLD)
-		if err := siteops.RegenerateSiteVhost(site, oldPrimary); err != nil {
-			writeJSON(w, SiteActionResponse{Error: err.Error()})
-			return
-		}
-		if site.Secured {
-			_ = certs.ReissueCertForWorktree(*site)
-		}
-		_ = podman.WriteContainerHosts()
-		_ = nginx.ReloadAndSettle()
-		if err := siteops.SyncEnvIfPrimaryChanged(site, oldPrimary); err != nil {
-			fmt.Fprintf(os.Stderr, "lerd-ui: syncing .env to new primary domain: %v\n", err)
-		}
-		if site.IsGroupMain() {
-			if err := grouping.CascadeMainDomainChange(site); err != nil {
-				fmt.Fprintf(os.Stderr, "lerd-ui: cascading group domain change: %v\n", err)
-			}
-		}
-		writeJSON(w, SiteActionResponse{OK: true})
+		applyDomainChange(w, site, oldPrimary)
 		return
 	case "domain:remove":
 		domainName := r.URL.Query().Get("name")
@@ -4676,24 +4958,7 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = config.ReplaceProjectDomain(site.Path, site.Domains, fullDomain, cfg.DNS.TLD)
-		if err := siteops.RegenerateSiteVhost(site, oldPrimary); err != nil {
-			writeJSON(w, SiteActionResponse{Error: err.Error()})
-			return
-		}
-		if site.Secured {
-			_ = certs.ReissueCertForWorktree(*site)
-		}
-		_ = podman.WriteContainerHosts()
-		_ = nginx.ReloadAndSettle()
-		if err := siteops.SyncEnvIfPrimaryChanged(site, oldPrimary); err != nil {
-			fmt.Fprintf(os.Stderr, "lerd-ui: syncing .env to new primary domain: %v\n", err)
-		}
-		if site.IsGroupMain() {
-			if err := grouping.CascadeMainDomainChange(site); err != nil {
-				fmt.Fprintf(os.Stderr, "lerd-ui: cascading group domain change: %v\n", err)
-			}
-		}
-		writeJSON(w, SiteActionResponse{OK: true})
+		applyDomainChange(w, site, oldPrimary)
 		return
 	case "group:assign":
 		secondaryDomain := r.URL.Query().Get("secondary")
@@ -4799,7 +5064,7 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, SiteActionResponse{Error: err.Error()})
 			return
 		}
-		_ = nginx.Reload()
+		_ = webserver.Reload()
 		writeJSON(w, SiteActionResponse{OK: true})
 		return
 	default:
@@ -4817,10 +5082,7 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 					writeJSON(w, SiteActionResponse{Error: "invalid request body"})
 					return
 				}
-				phpVersion := site.PHPVersion
-				if detected, err := phpPkg.DetectVersion(site.Path); err == nil && detected != "" {
-					phpVersion = detected
-				}
+				phpVersion := phpPkg.SiteVersion(site.Path, site.PHPVersion)
 				if err := cli.ApplyWorkerOptions(site.Name, site.Path, phpVersion, parts[1], body.Values); err != nil {
 					writeJSON(w, SiteActionResponse{Error: err.Error()})
 					return
@@ -4883,15 +5145,12 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 						writeJSON(w, SiteActionResponse{Error: "worker " + workerName + " not defined for this framework"})
 						return
 					}
-					phpVersion := site.PHPVersion
-					if detected, err := phpPkg.DetectVersion(targetPath); err == nil && detected != "" {
-						phpVersion = detected
-					}
+					phpVersion := phpPkg.SiteVersion(targetPath, site.PHPVersion)
 					// WorkerStartForSite appends the worktree suffix when
 					// sitePath != site.Path — pass parent name + worktree path.
 					go cli.WorkerStartForSite(site.Name, targetPath, phpVersion, workerName, worker, branch == "") //nolint:errcheck
 					if branch == "" {
-						go syncLerdYAMLWorkersDelayed(site)
+						go syncWorkersLaterFn(site)
 					}
 				}
 				writeJSON(w, SiteActionResponse{OK: true})
@@ -4907,7 +5166,7 @@ func handleSiteAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if needsReload {
-		if err := nginx.Reload(); err != nil {
+		if err := webserver.Reload(); err != nil {
 			writeJSON(w, SiteActionResponse{Error: "reloading nginx: " + err.Error()})
 			return
 		}
@@ -5041,7 +5300,9 @@ func handlePHPVersionAction(w http.ResponseWriter, r *http.Request) {
 	// recorded base, or a registry that could not answer.
 	if action == "updates" && len(parts) == 2 {
 		if r.Method == http.MethodPost {
-			writeJSON(w, podman.RefreshBaseImageFreshness(version))
+			fresh := refreshPHPBaseFn(version)
+			updates.dropFor("lerd-php" + strings.ReplaceAll(version, ".", "") + "-fpm")
+			writeJSON(w, fresh)
 			return
 		}
 		writeJSON(w, podman.BaseImageFreshness(version))
@@ -5139,10 +5400,19 @@ func handlePHPVersionAction(w http.ResponseWriter, r *http.Request) {
 }
 
 // handlePHPInstallable answers GET /api/php-installable with the supported PHP
-// versions (7.4 .. 8.5) minus the ones already installed, so the UI can offer
-// them in a dropdown.
+// versions minus the ones already installed, so the UI can offer them in a
+// dropdown.
 func handlePHPInstallable(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, installablePHPVersions(cli.SupportedPHPVersions, fullyInstalledPHPVersions()))
+	supported := cli.SupportedPHPVersions
+	// The native runtime installs only a published host build at or above its
+	// minimum, so offering anything else only leads to a refusal.
+	if nativeRuntimeActive() {
+		pins := nativePins()
+		supported = slices.DeleteFunc(slices.Clone(supported), func(v string) bool {
+			return !nativephp.Supported(v) || !nativeBuildPublished(pins, v)
+		})
+	}
+	writeJSON(w, installablePHPVersions(supported, fullyInstalledPHPVersions()))
 }
 
 // fullyInstalledPHPVersions returns the versions that are both registered (a
@@ -5151,6 +5421,10 @@ func handlePHPInstallable(w http.ResponseWriter, _ *http.Request) {
 // excluded so it stays installable for repair; orphaned :local images for
 // versions with no quadlet are ignored so they don't hide installable versions.
 func fullyInstalledPHPVersions() []string {
+	// A native build is the binary pair on disk; there is no image to check.
+	if nativeRuntimeActive() {
+		return installedPHPVersions(true, nil, nativephp.ListInstalled)
+	}
 	installed, _ := phpPkg.ListInstalled()
 	out := []string{}
 	for _, v := range installed {
@@ -5238,10 +5512,6 @@ func handlePHPInstall(w http.ResponseWriter, r *http.Request) {
 		done(map[string]any{"ok": false, "error": "unsupported PHP version"})
 		return
 	}
-	if err := nativeInstallRefusal(nativeRuntimeActive(), version); err != nil {
-		done(map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
 	// Reject a second concurrent install of the same version so two clients can't
 	// race on the same image build and quadlet file.
 	if _, busy := phpBuildInFlight.LoadOrStore(version, struct{}{}); busy {
@@ -5257,7 +5527,7 @@ func handlePHPInstall(w http.ResponseWriter, r *http.Request) {
 	}
 
 	start := time.Now()
-	err := cli.InstallPHPVersion(version, sw)
+	err := installPHPVersionFn(version, sw)
 	sw.flushTail()
 	// Notify regardless of whether the client is still connected, so a user who
 	// closed the modal still learns the build finished or failed.
@@ -5265,8 +5535,8 @@ func handlePHPInstall(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// Roll back a half-registered version (quadlet written before the build
 		// failed) so it doesn't linger as a broken, stopped tab in the UI.
-		if !podman.ImageExists(podman.FPMImageName(version)) {
-			_ = teardownPHPFPM(version)
+		if !nativeRuntimeActive() && !podman.ImageExists(podman.FPMImageName(version)) {
+			_ = teardownPHPFPMFn(version)
 		}
 		done(map[string]any{"ok": false, "error": err.Error(), "version": version})
 		return
@@ -5279,8 +5549,9 @@ func handlePHPInstall(w http.ResponseWriter, r *http.Request) {
 }
 
 var (
-	pollContainersFn  = podman.Cache.PollNow
-	refreshPHPPatchFn = podman.RefreshFPMPHPVersion
+	installPHPVersionFn = cli.InstallPHPVersion
+	pollContainersFn    = podman.Cache.PollNow
+	refreshPHPPatchFn   = podman.RefreshFPMPHPVersion
 )
 
 // refreshAfterPHPBuild brings back what a finished install or rebuild made
@@ -5289,8 +5560,11 @@ var (
 // done event because the client loads status the moment the modal closes,
 // ahead of publishAfter's own invalidation.
 func refreshAfterPHPBuild(version string) {
-	pollContainersFn()
-	refreshPHPPatchFn(version)
+	// A native install has no container or image to probe; only the snapshot is stale.
+	if !nativeRuntimeActive() {
+		pollContainersFn()
+		refreshPHPPatchFn(version)
+	}
 	snapshots.Invalidate(eventbus.KindStatus)
 }
 
@@ -5355,7 +5629,7 @@ func handleNativePHPUpdate(sw *sseLineWriter, done func(map[string]any), version
 }
 
 func handleNodeVersionAction(w http.ResponseWriter, r *http.Request) {
-	// path: /api/node-versions/{version}/{remove|set-default}
+	// path: /api/node-versions/{version}/{remove|set-default|update}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/node-versions/"), "/")
 	if len(parts) != 2 || r.Method != http.MethodPost {
 		http.NotFound(w, r)
@@ -5387,6 +5661,13 @@ func handleNodeVersionAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true, "node_default": version})
+	case "update":
+		installed, err := lerdNode.Update(r.Context(), version)
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "installed": installed})
 	case "remove":
 		// version is a major; Uninstall removes every installed full version
 		// under it via the active manager.
@@ -5410,7 +5691,7 @@ func handleNodeUnmanage(w http.ResponseWriter, r *http.Request) {
 	runNodeMgmtCmd(w, r, "node:unmanage")
 }
 
-// handleNodeSetManager switches the Node version manager lerd drives (fnm/nvm)
+// handleNodeSetManager switches the Node version manager lerd drives
 // by shelling out to `lerd node:manager <manager>`, reusing the CLI's shim +
 // worker-regeneration logic rather than duplicating it here.
 func handleNodeSetManager(w http.ResponseWriter, r *http.Request) {
@@ -5421,8 +5702,12 @@ func handleNodeSetManager(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Manager string `json:"manager"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || (req.Manager != "fnm" && req.Manager != "nvm") {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "invalid manager"})
+		return
+	}
+	if err := lerdNode.CheckSelectable(req.Manager); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 	runNodeMgmtCmd(w, r, "node:manager", req.Manager)
@@ -5450,6 +5735,28 @@ var validVersion = regexp.MustCompile(`^[0-9]+(\.[0-9]+)*$`)
 // redirect the stream depends on is package-wide, and the switch itself rewrites
 // every site.
 var phpRuntimeSwitching atomic.Bool
+
+func handleNodeVersionStatuses(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, lerdNode.Statuses(r.Context()))
+}
+
+// handleNodeVersionCheck re-reads the published releases with the cache bypassed
+// and answers with the versions as they stand afterwards.
+func handleNodeVersionCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !lerdNode.Managed() {
+		writeJSON(w, map[string]any{"ok": false, "error": "lerd is not managing Node.js"})
+		return
+	}
+	if err := lerdNode.CheckReleases(r.Context()); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "versions": lerdNode.Statuses(r.Context())})
+}
 
 func handleInstallNodeVersion(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -5582,12 +5889,16 @@ type SettingsResponse struct {
 	PHPRuntimeSwitching       bool     `json:"php_runtime_switching"` // a switch is running; every red row below is transient
 	IdleSuspendEnabled        bool     `json:"idle_suspend_enabled"`
 	IdleSuspendTimeoutMinutes int      `json:"idle_suspend_timeout_minutes"`
+	IdleSuspendServices       bool     `json:"idle_suspend_services"`
 	DNSEnabled                bool     `json:"dns_enabled"`
 	DNSUpstream               []string `json:"dns_upstream"`          // pinned upstreams, empty = auto-detect
 	DNSUpstreamDetected       []string `json:"dns_upstream_detected"` // what auto-detection currently sees
 	TrayEnabled               bool     `json:"tray_enabled"`
 	BetaUpdates               bool     `json:"beta_updates"`
-	Theme                     string   `json:"theme"` // dashboard colour theme id, empty = the default
+	WorktreeSibling           bool     `json:"worktree_sibling"` // new worktrees go next to the project, not inside it
+	Theme                     string   `json:"theme"`            // dashboard colour theme id, empty = the default
+	Setup                     string   `json:"setup"`            // first-run checklist: "", "active" or "done"
+	MCPGlobal                 bool     `json:"mcp_global"`       // lerd's MCP server is registered with the AI assistants
 }
 
 func handleSettings(w http.ResponseWriter, _ *http.Request) {
@@ -5595,22 +5906,28 @@ func handleSettings(w http.ResponseWriter, _ *http.Request) {
 	mode := config.WorkerExecModeExec
 	idleEnabled := false
 	idleMinutes := int(config.DefaultIdleSuspendTimeout / time.Minute)
+	idleServices := false
 	dnsEnabled := true
 	startOnOpen := false
 	trayEnabled := true
 	theme := ""
+	setup := ""
 	betaUpdates := false
+	worktreeSibling := false
 	var dnsUpstream []string
 	if cfg != nil {
 		mode = cfg.WorkerExecMode()
 		idleEnabled = cfg.IdleSuspend.Enabled
 		idleMinutes = int(cfg.IdleSuspendTimeout() / time.Minute)
+		idleServices = cfg.IdleSuspend.Services
 		dnsEnabled = cfg.DNSManaged()
 		dnsUpstream = cfg.DNS.Upstream
 		startOnOpen = cfg.Autostart.OnDashboardOpen
 		trayEnabled = cfg.IsTrayEnabled()
 		theme = cfg.UI.Theme
+		setup = cfg.UI.Setup
 		betaUpdates = cfg.IsBetaChannel()
+		worktreeSibling = cfg.WorktreeLocation == "sibling"
 	}
 	writeJSON(w, SettingsResponse{
 		AutostartOnLogin:          lerdSystemd.IsAutostartEnabled(),
@@ -5619,15 +5936,19 @@ func handleSettings(w http.ResponseWriter, _ *http.Request) {
 		PHPRuntime:                cfg.PHPRuntimeMode(),
 		PHPRuntimeSwitching:       config.RuntimeSwitchInProgress(),
 		PHPRuntimeApplies:         nativeRuntimeApplies(runtime.GOOS, runtime.GOARCH),
-		WorkerModeApplies:         runtime.GOOS == "darwin",
+		WorkerModeApplies:         platform.Current.WorkerModes,
 		IdleSuspendEnabled:        idleEnabled,
 		IdleSuspendTimeoutMinutes: idleMinutes,
+		IdleSuspendServices:       idleServices,
 		DNSEnabled:                dnsEnabled,
 		DNSUpstream:               dnsUpstream,
 		DNSUpstreamDetected:       dns.ReadUpstreamDNS(),
 		TrayEnabled:               trayEnabled,
 		Theme:                     theme,
+		Setup:                     setup,
 		BetaUpdates:               betaUpdates,
+		WorktreeSibling:           worktreeSibling,
+		MCPGlobal:                 mcpConfigured(),
 	})
 }
 
@@ -5640,14 +5961,16 @@ func handleSettingsIdleSuspend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Enabled        bool `json:"enabled"`
-		TimeoutMinutes int  `json:"timeout_minutes"`
+		// An omitted field is left as it is.
+		Enabled        *bool `json:"enabled"`
+		TimeoutMinutes *int  `json:"timeout_minutes"`
+		Services       *bool `json:"services"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "invalid body", http.StatusBadRequest)
 		return
 	}
-	if body.TimeoutMinutes < 1 {
+	if body.TimeoutMinutes != nil && *body.TimeoutMinutes < 1 {
 		writeJSON(w, map[string]any{"ok": false, "error": "timeout must be at least 1 minute"})
 		return
 	}
@@ -5656,18 +5979,27 @@ func handleSettingsIdleSuspend(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	cfg.IdleSuspend.Enabled = body.Enabled
-	cfg.IdleSuspend.Timeout = (time.Duration(body.TimeoutMinutes) * time.Minute).String()
+	if body.Enabled != nil {
+		cfg.IdleSuspend.Enabled = *body.Enabled
+	}
+	if body.TimeoutMinutes != nil {
+		cfg.IdleSuspend.Timeout = (time.Duration(*body.TimeoutMinutes) * time.Minute).String()
+	}
+	if body.Services != nil {
+		cfg.SetIdleServices(*body.Services)
+	}
 	if err := config.SaveGlobal(cfg); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 	// Persisted flag is the boot source of truth; this signal makes the running
 	// watcher start the session, or resume all workers and tear it down, now.
-	if body.Enabled {
-		activityping.Enable()
-	} else {
-		activityping.Disable()
+	if body.Enabled != nil {
+		if *body.Enabled {
+			activityping.Enable()
+		} else {
+			activityping.Disable()
+		}
 	}
 	writeJSON(w, map[string]any{"ok": true})
 }
@@ -5712,7 +6044,7 @@ func handleSettingsDNSUpstream(w http.ResponseWriter, r *http.Request) {
 	}
 	if cfg.DNSManaged() {
 		if err := dns.WriteDnsmasqConfig(config.DnsmasqDir()); err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "saved, but rewriting dnsmasq config failed: " + err.Error()})
+			writeJSON(w, map[string]any{"ok": false, "error": "saved, but rewriting the lerd-dns config failed: " + err.Error()})
 			return
 		}
 		if err := podman.RestartUnit("lerd-dns"); err != nil {
@@ -5786,58 +6118,36 @@ func handleWorkersHeal(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleSettingsAutostart(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	enabled, ok := readEnabledBody(w, r)
+	if !ok {
 		return
 	}
-	var body struct {
-		Enabled bool `json:"enabled"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid body", http.StatusBadRequest)
-		return
-	}
-
-	if err := cli.ApplyAutostart(!body.Enabled); err != nil {
+	if err := cli.ApplyAutostart(!enabled); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "autostart_on_login": body.Enabled})
+	writeJSON(w, map[string]any{"ok": true, "autostart_on_login": enabled})
 }
 
 // handleSettingsTray turns the system tray applet on or off, applet and
 // autostart unit included, for desktops that show lerd's state elsewhere.
 func handleSettingsTray(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	enabled, ok := readEnabledBody(w, r)
+	if !ok {
 		return
 	}
-	var body struct {
-		Enabled bool `json:"enabled"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid body", http.StatusBadRequest)
-		return
-	}
-	if _, err := cli.ApplyTray(body.Enabled); err != nil {
+	if _, err := cli.ApplyTray(enabled); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "tray_enabled": body.Enabled})
+	writeJSON(w, map[string]any{"ok": true, "tray_enabled": enabled})
 }
 
 // handleSettingsStartOnOpen records whether opening the dashboard on a stopped
 // lerd should start it. Config only: the dashboard is what acts on the flag.
 func handleSettingsStartOnOpen(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	var body struct {
-		Enabled bool `json:"enabled"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid body", http.StatusBadRequest)
+	enabled, ok := readEnabledBody(w, r)
+	if !ok {
 		return
 	}
 	cfg, err := config.LoadGlobal()
@@ -5845,12 +6155,12 @@ func handleSettingsStartOnOpen(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ok": false, "error": "loading config"})
 		return
 	}
-	cfg.Autostart.OnDashboardOpen = body.Enabled
+	cfg.Autostart.OnDashboardOpen = enabled
 	if err := config.SaveGlobal(cfg); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "start_on_dashboard_open": body.Enabled})
+	writeJSON(w, map[string]any{"ok": true, "start_on_dashboard_open": enabled})
 }
 
 // handleSettingsBetaUpdates opts a stable install into the prerelease line, so
@@ -5858,15 +6168,8 @@ func handleSettingsStartOnOpen(w http.ResponseWriter, r *http.Request) {
 // reads the flag. An install already running a beta follows the beta line with
 // or without it.
 func handleSettingsBetaUpdates(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	var body struct {
-		Enabled bool `json:"enabled"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid body", http.StatusBadRequest)
+	enabled, ok := readEnabledBody(w, r)
+	if !ok {
 		return
 	}
 	cfg, err := config.LoadGlobal()
@@ -5874,12 +6177,36 @@ func handleSettingsBetaUpdates(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ok": false, "error": "loading config"})
 		return
 	}
-	cfg.SetBetaChannel(body.Enabled)
+	cfg.SetBetaChannel(enabled)
 	if err := config.SaveGlobal(cfg); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "beta_updates": body.Enabled})
+	lerdUpdate.ForgetCachedLatest()
+	writeJSON(w, map[string]any{"ok": true, "beta_updates": enabled})
+}
+
+func handleSettingsWorktreeSibling(w http.ResponseWriter, r *http.Request) {
+	enabled, ok := readEnabledBody(w, r)
+	if !ok {
+		return
+	}
+	cfg, err := config.LoadGlobal()
+	if err != nil || cfg == nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "loading config"})
+		return
+	}
+	// Off clears the key rather than writing "inside", so config.yaml only
+	// carries the setting while it differs from the default.
+	cfg.WorktreeLocation = ""
+	if enabled {
+		cfg.WorktreeLocation = "sibling"
+	}
+	if err := config.SaveGlobal(cfg); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "worktree_sibling": enabled})
 }
 
 // uiUnit is the unit this process runs as, and runStart is cli.RunStart
@@ -5888,6 +6215,36 @@ func handleSettingsBetaUpdates(w http.ResponseWriter, r *http.Request) {
 const uiUnit = "lerd-ui"
 
 var runStart = cli.RunStart
+
+// runStop is cli.RunStop and pollContainers the read-back after a start or
+// stop, indirected so a test can count it without podman.
+var (
+	runStop        = cli.RunStop
+	pollContainers = readBackContainers
+)
+
+// readBackContainers polls the containers and drops the cached payloads built
+// from the old state, which would otherwise be served until the coalesced
+// publish rebuilds them.
+func readBackContainers() {
+	podman.Cache.PollNow()
+	for _, kind := range []string{eventbus.KindStatus, eventbus.KindServices, eventbus.KindSites} {
+		snapshots.Invalidate(kind)
+	}
+}
+
+// startLerd and stopLerd read the containers back as soon as they finish: with
+// no dashboard open the cache polls once a minute, and the tray showed a
+// stopped lerd as running until it did.
+func startLerd(emit func(cli.StartEvent)) error {
+	defer pollContainers()
+	return runStart(emit, uiUnit)
+}
+
+func stopLerd() error {
+	defer pollContainers()
+	return runStop()
+}
 
 // handleLerdStart runs the same start as the CLI and streams its progress, so
 // the dashboard's start button reports each stage and unit rather than hanging
@@ -5902,7 +6259,7 @@ func handleLerdStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeLine, _ := startNDJSONStream(w, r)
-	if err := runStart(func(evt cli.StartEvent) { writeLine(evt) }, uiUnit); err != nil {
+	if err := startLerd(func(evt cli.StartEvent) { writeLine(evt) }); err != nil {
 		writeLine(cli.StartEvent{Phase: "failed", Error: err.Error()})
 	}
 }
@@ -5912,7 +6269,7 @@ func handleLerdStop(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if err := cli.RunStop(); err != nil {
+	if err := stopLerd(); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
@@ -5955,7 +6312,7 @@ func handleLerdUpdateTerminal(w http.ResponseWriter, r *http.Request) {
 // Extracted so tests can pin the absolute-path quoting without launching
 // a real terminal emulator.
 func buildUpdateScript(executable string) string {
-	return podman.ShellQuote(executable) + ` update; echo; read -rp "Press Enter to close..."`
+	return podman.ShellQuote(executable) + ` update; echo; printf 'Press Enter to close...'; read -r _`
 }
 
 // knownTerminalCommands is the fallback list for running a script, and the
@@ -5991,10 +6348,6 @@ func namedTerminalCommand(name, script string) terminalCmd {
 	return terminalCmd{name, []string{"-e", "sh", "-c", script}}
 }
 
-// defaultTerminal is the seam tests replace to stand in for the desktop's own
-// setting, which is read off the host.
-var defaultTerminal = linuxDefaultTerminal
-
 // terminalScriptCandidates returns the ordered emulator candidates for running
 // a script. Same precedence as terminalDirCandidates: $TERMINAL, then the
 // terminal the desktop is set to use, then the fixed list. macOS is absent from
@@ -6009,16 +6362,7 @@ func terminalScriptCandidates(script string) []terminalCmd {
 		candidates = append(candidates, namedTerminalCommand(t, script))
 	}
 	candidates = append(candidates, knownTerminalCommands(script)...)
-
-	if runtime.GOOS == "darwin" {
-		if _, err := os.Stat("/Applications/iTerm.app"); err == nil {
-			as := "tell application \"iTerm2\"\n\tcreate window with default profile\n\ttell current session of current window\n\t\twrite text " + appleScriptStr(script) + "\n\tend tell\nend tell"
-			candidates = append(candidates, terminalCmd{"osascript", []string{"-e", as}})
-		}
-		as := "tell application \"Terminal\"\n\tdo script " + appleScriptStr(script) + "\n\tactivate\nend tell"
-		candidates = append(candidates, terminalCmd{"osascript", []string{"-e", as}})
-	}
-	return candidates
+	return append(candidates, osFallbackScriptTerminals(script)...)
 }
 
 // openTerminalCommand opens the user's terminal emulator and runs the given
@@ -6030,11 +6374,7 @@ func terminalScriptCandidates(script string) []terminalCmd {
 // PATH; without it the emulator inherits whatever the user's service manager
 // happened to import and a declared command can fail as not found.
 func terminalEnv() []string {
-	env := os.Environ()
-	if runtime.GOOS != "darwin" {
-		env = graphicalEnv()
-	}
-	return append(env, "PATH="+config.PathWithBinDir())
+	return append(terminalBaseEnv(), "PATH="+config.PathWithBinDir())
 }
 
 func openTerminalCommand(script string) error {
@@ -6043,7 +6383,8 @@ func openTerminalCommand(script string) error {
 		if err != nil {
 			continue
 		}
-		cmd := exec.Command(bin, t.args...)
+		name, args := lerdSystemd.OwnScope(bin, t.args)
+		cmd := exec.Command(name, args...)
 		cmd.Env = terminalEnv()
 		if err := cmd.Start(); err != nil {
 			return err
@@ -6145,11 +6486,11 @@ func ensureWorktreeEnvIfBranch(site *config.Site, branch string) {
 	}
 }
 
-// laravelAppName labels a sites-dashboard tile by its Laravel APP_NAME instead
-// of just the URL. Thin wrapper over siteinfo.LaravelAppName so the web and the
-// TUI share one implementation; see there for the gating rules.
-func laravelAppName(frameworkName, sitePath string) string {
-	return siteinfo.LaravelAppName(frameworkName, sitePath)
+// siteAppName labels a sites-dashboard tile by its app name instead of just the
+// URL. Thin wrapper over siteinfo.AppName so the web and the TUI share one
+// implementation; see there for where the name comes from.
+func siteAppName(frameworkName, sitePath string) string {
+	return siteinfo.AppName(frameworkName, sitePath)
 }
 
 // siteHasEnv reports whether the site root contains a .env file. Cheap,
@@ -6324,6 +6665,44 @@ func handleAppLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	format := applog.FormatForFile(fw.Logs, filename)
+
+	// An offset pages through the whole file, newest first; a file of tens of
+	// megabytes sent in one response is more than the dashboard can render.
+	if offsetStr := r.URL.Query().Get("offset"); offsetStr != "" {
+		offset, err := strconv.Atoi(offsetStr)
+		if err != nil || offset < 0 || maxEntries == 0 {
+			http.Error(w, "offset needs a non-negative number and a positive limit", http.StatusBadRequest)
+			return
+		}
+		// The newest page is what the tab polls, so it keeps the cheap tail
+		// read; only reaching back into history parses the whole file.
+		if offset == 0 {
+			page, err := applog.ParseFile(fullPath, format, maxEntries)
+			if err != nil {
+				writeJSON(w, map[string]any{"entries": []any{}, "error": err.Error()})
+				return
+			}
+			if page == nil {
+				page = []applog.LogEntry{}
+			}
+			info, statErr := os.Stat(fullPath)
+			more := len(page) == maxEntries || (statErr == nil && info.Size() > applog.MaxReadBytes)
+			writeJSONRevalidated(w, r, map[string]any{"entries": page, "more": more})
+			return
+		}
+		all, err := applog.ParseFile(fullPath, format, 0)
+		if err != nil {
+			writeJSON(w, map[string]any{"entries": []any{}, "error": err.Error()})
+			return
+		}
+		page, more := applog.Page(all, offset, maxEntries)
+		if tail, err := applog.ParseFile(fullPath, format, applog.MaxReadBytes); err == nil {
+			applog.MarkPastTail(page, offset, len(tail))
+		}
+		writeJSONRevalidated(w, r, map[string]any{"entries": page, "more": more})
+		return
+	}
+
 	entries, err := applog.ParseFile(fullPath, format, maxEntries)
 	if err != nil {
 		writeJSON(w, map[string]any{"entries": []any{}, "error": err.Error()})
@@ -6332,7 +6711,7 @@ func handleAppLogs(w http.ResponseWriter, r *http.Request) {
 	if entries == nil {
 		entries = []applog.LogEntry{}
 	}
-	writeJSON(w, map[string]any{"entries": entries})
+	writeJSONRevalidated(w, r, map[string]any{"entries": entries})
 }
 
 // handleBrowse returns a listing of directories for the file browser.
@@ -6376,27 +6755,20 @@ func handleBrowse(w http.ResponseWriter, r *http.Request) {
 func failureMessage(out string) string {
 	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
 
-	from := -1
-	for i, line := range lines {
-		if strings.Contains(line, "✗") {
-			from = i
-		}
-	}
-
 	var parts []string
-	if from >= 0 {
-		for _, line := range lines[from:] {
-			if t := strings.TrimSpace(strings.ReplaceAll(line, "✗", "")); t != "" {
-				parts = append(parts, t)
+	if from := lastFailureMarker(lines); from >= 0 {
+		// "<step>: exit status 1" only says a child process failed. The child
+		// printed why just above it, so that leads the message.
+		if exitStatusOnly.MatchString(cleanOutputLine(lines[from])) {
+			// Capped on its own so a long reason can't push the failing
+			// step's name off the end.
+			if reason := strings.Join(stepFailureReason(lines[:from]), " — "); reason != "" {
+				parts = append(parts, truncate(reason, 200))
 			}
 		}
-	} else {
-		for i := len(lines) - 1; i >= 0; i-- {
-			if t := strings.TrimSpace(lines[i]); t != "" {
-				parts = append(parts, t)
-				break
-			}
-		}
+		parts = append(parts, nonEmptyOutputLines(lines[from:])...)
+	} else if t := lastOutputLine(lines); t != "" {
+		parts = append(parts, t)
 	}
 
 	msg := strings.Join(parts, " — ")
@@ -6407,6 +6779,89 @@ func failureMessage(out string) string {
 		return strings.TrimSpace(msg[:300]) + "…"
 	}
 	return msg
+}
+
+var exitStatusOnly = regexp.MustCompile(`^([^:]+: )?exit status \d+$`)
+
+// stepFailureReason returns why the failing step said it failed: its own "✗"
+// line, else an exception's message, else its last line. A "→" line opens a
+// step, so output from earlier steps is never borrowed.
+func stepFailureReason(lines []string) []string {
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.Contains(lines[i], "→") {
+			lines = lines[i+1:]
+			break
+		}
+	}
+	if from := lastFailureMarker(lines); from >= 0 {
+		return nonEmptyOutputLines(lines[from:])
+	}
+	if msg := exceptionMessage(lines); msg != "" {
+		return []string{msg}
+	}
+	if t := lastOutputLine(lines); t != "" {
+		return []string{t}
+	}
+	return nil
+}
+
+// exceptionHeading matches the line Composer (Symfony Console) prints above an
+// error's message, such as "In JsonFile.php line 347:".
+var exceptionHeading = regexp.MustCompile(`^In \S+ line \d+:$`)
+
+// exceptionMessage returns the paragraph under the first exception heading.
+// Composer follows it with the command's usage, so its last line isn't the
+// reason.
+func exceptionMessage(lines []string) string {
+	for i, line := range lines {
+		if !exceptionHeading.MatchString(cleanOutputLine(line)) {
+			continue
+		}
+		var msg []string
+		for _, next := range lines[i+1:] {
+			t := cleanOutputLine(next)
+			if t == "" && len(msg) > 0 {
+				break
+			}
+			if t != "" {
+				msg = append(msg, t)
+			}
+		}
+		return strings.Join(msg, " ")
+	}
+	return ""
+}
+
+func lastFailureMarker(lines []string) int {
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.Contains(lines[i], "✗") {
+			return i
+		}
+	}
+	return -1
+}
+
+func lastOutputLine(lines []string) string {
+	for i := len(lines) - 1; i >= 0; i-- {
+		if t := cleanOutputLine(lines[i]); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func nonEmptyOutputLines(lines []string) []string {
+	var out []string
+	for _, line := range lines {
+		if t := cleanOutputLine(line); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func cleanOutputLine(line string) string {
+	return strings.TrimSpace(strings.ReplaceAll(line, "✗", ""))
 }
 
 // SiteReorderRequest is the JSON body for POST /api/sites/reorder.
@@ -6473,6 +6928,9 @@ func worktreeBuildOptions(site *config.Site) []labeledOption {
 // mirrors `lerd worktree add`'s prompt: when a preserved isolated DB exists
 // for that branch it adds "reuse" and "reset" and drops the plain "empty".
 func worktreeDBOptions(site *config.Site, branch string) []labeledOption {
+	if cli.WorktreeUsesSQLite(site) {
+		return []labeledOption{{Value: "share", Label: "Copy of main's SQLite database"}}
+	}
 	var opts []labeledOption
 	var preserved config.WorktreeDBEntry
 	hasPreserved := false
@@ -6576,6 +7034,8 @@ func handleSiteWorktreeOptions(w http.ResponseWriter, r *http.Request) {
 		branch = gitpkg.SanitizeBranch(raw)
 	}
 	localBranches, remoteBranches, currentBranch := worktreeBranchCandidates(site.Path)
+	// A new branch can start anywhere, including at a branch open in a worktree.
+	baseLocal, baseRemote := gitpkg.Branches(site.Path)
 	canMigrate := false
 	if _, statErr := os.Stat(filepath.Join(site.Path, "artisan")); statErr == nil {
 		canMigrate = true
@@ -6584,11 +7044,229 @@ func handleSiteWorktreeOptions(w http.ResponseWriter, r *http.Request) {
 		"local_branches":       localBranches,
 		"remote_branches":      remoteBranches,
 		"default_branch_label": currentBranch,
+		"branch_dates":         gitpkg.BranchDates(site.Path),
+		"base_local_branches":  baseLocal,
+		"base_remote_branches": baseRemote,
 		"build_options":        worktreeBuildOptions(site),
 		"build_default":        "auto",
 		"db_options":           worktreeDBOptions(site, branch),
 		"can_migrate":          canMigrate,
 	})
+}
+
+// handleSiteGitStatus answers GET /api/sites/git-status?domain=... with the
+// working-tree state of the main checkout and each worktree, main first.
+func handleSiteGitStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.NotFound(w, r)
+		return
+	}
+	site, err := config.FindSiteByDomain(r.URL.Query().Get("domain"))
+	if err != nil {
+		http.Error(w, "site not found", http.StatusNotFound)
+		return
+	}
+	type checkout struct {
+		Branch string `json:"branch"`
+		Path   string `json:"path"`
+		Main   bool   `json:"main"`
+		gitpkg.Status
+	}
+	checkouts := []checkout{}
+	// A folder the enclosing repo ignores has no git of its own to report.
+	if _, ok := gitpkg.EnclosingRepo(site.Path); !ok {
+		writeJSON(w, map[string]any{"checkouts": checkouts})
+		return
+	}
+	var path, branch string
+	// git lists the main checkout first; comparing paths would trip on a symlinked site path.
+	seen := 0
+	flush := func() {
+		if path == "" {
+			return
+		}
+		// A worktree whose directory is gone can't be read; the others still can.
+		if st, err := gitpkg.ReadStatus(path); err == nil {
+			checkouts = append(checkouts, checkout{Branch: branch, Path: path, Main: seen == 0, Status: st})
+		}
+		seen++
+		path, branch = "", ""
+	}
+	for _, line := range strings.Split(runGitOutput(site.Path, "worktree", "list", "--porcelain"), "\n") {
+		switch {
+		case strings.HasPrefix(line, "worktree "):
+			flush()
+			path = strings.TrimPrefix(line, "worktree ")
+		case strings.HasPrefix(line, "branch refs/heads/"):
+			branch = strings.TrimPrefix(line, "branch refs/heads/")
+		}
+	}
+	flush()
+	writeJSON(w, map[string]any{"checkouts": checkouts})
+}
+
+// handleSiteGitDiff lists the changed files, or one file's two versions, of a
+// site's own checkout, for uncommitted work, a single commit, or a pull or push.
+func handleSiteGitDiff(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.NotFound(w, r)
+		return
+	}
+	q := r.URL.Query()
+	site, err := config.FindSiteByDomain(q.Get("domain"))
+	if err != nil {
+		http.Error(w, "site not found", http.StatusNotFound)
+		return
+	}
+	dir := q.Get("path")
+	if !isSiteCheckout(site.Path, dir) {
+		http.Error(w, "not a checkout of this site", http.StatusBadRequest)
+		return
+	}
+	if q.Has("commits") {
+		list, err := gitpkg.ReadCommits(dir, q.Get("commits"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, list)
+		return
+	}
+	readFiles, readVersions := gitpkg.CommitFiles, gitpkg.CommitVersions
+	hash := q.Get("commit")
+	if q.Has("upto") {
+		readFiles, readVersions, hash = gitpkg.HeadFiles, gitpkg.HeadVersions, q.Get("upto")
+	}
+	// A push compares with the upstream git resolves here, so it takes no hash.
+	if q.Has("outgoing") {
+		readFiles = func(dir, _ string) ([]gitpkg.ChangedFile, error) { return gitpkg.OutgoingFiles(dir) }
+		readVersions = func(dir, _, file string) (gitpkg.Versions, error) { return gitpkg.OutgoingVersions(dir, file) }
+		hash = "@{upstream}"
+	}
+	if hash != "" {
+		var v any
+		var err error
+		if q.Get("file") == "" {
+			v, err = readFiles(dir, hash)
+		} else {
+			v, err = readVersions(dir, hash, q.Get("file"))
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, v)
+		return
+	}
+	if q.Get("file") == "" {
+		changes, err := gitpkg.ReadChanges(dir)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, changes)
+		return
+	}
+	versions, err := gitpkg.FileVersions(dir, q.Get("section"), q.Get("file"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, versions)
+}
+
+// gitIndexLocks run one staging or commit at a time per checkout, so two quick
+// clicks never read the same index, while a slow push leaves other sites alone.
+var gitIndexLocks sync.Map
+
+// handleSiteGitCommit stages, unstages and commits in one of a site's
+// checkouts. GET answers the last commit's message, for amending it.
+func handleSiteGitCommit(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	site, err := config.FindSiteByDomain(q.Get("domain"))
+	if err != nil {
+		writeJSON(w, SiteActionResponse{Error: "site not found"})
+		return
+	}
+	dir := q.Get("path")
+	if !isSiteCheckout(site.Path, dir) {
+		writeJSON(w, SiteActionResponse{Error: "not a checkout of this site"})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		msg, _ := gitpkg.LastMessage(dir)
+		writeJSON(w, map[string]string{"message": msg})
+		return
+	case http.MethodPost:
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	var req struct {
+		Op, File, Message string
+		// A section header's group action sends the whole list instead of File.
+		Files       []string
+		Amend, Push bool
+		Hunk        gitpkg.Hunk
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, SiteActionResponse{Error: "invalid request body"})
+		return
+	}
+	mu, _ := gitIndexLocks.LoadOrStore(dir, &sync.Mutex{})
+	mu.(*sync.Mutex).Lock()
+	defer mu.(*sync.Mutex).Unlock()
+	release := cli.CheckoutLock(dir)
+	if release == nil {
+		writeJSON(w, SiteActionResponse{Error: "a branch switch or pull is running on this checkout"})
+		return
+	}
+	defer release()
+	files := req.Files
+	if req.File != "" {
+		files = append(files, req.File)
+	}
+	var out string
+	switch req.Op {
+	case "stage":
+		err = gitpkg.Stage(dir, files...)
+	case "unstage":
+		err = gitpkg.Unstage(dir, files...)
+	case "stage-hunk", "unstage-hunk":
+		err = gitpkg.StageHunk(dir, req.File, req.Hunk, req.Op == "unstage-hunk")
+	case "commit":
+		out, err = gitpkg.CommitStaged(dir, req.Message, req.Amend)
+		if err == nil && req.Push {
+			// The commit stands either way; a failed push is said apart, to retry on its own.
+			if _, pushErr := gitpkg.Push(dir); pushErr != nil {
+				writeJSON(w, SiteActionResponse{OK: true, Warning: "Committed, but the push failed: " + pushErr.Error()})
+				return
+			}
+		}
+	default:
+		err = fmt.Errorf("unknown git operation %s", req.Op)
+	}
+	if err != nil {
+		writeJSON(w, SiteActionResponse{Error: err.Error()})
+		return
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	writeJSON(w, SiteActionResponse{OK: true, Message: lines[len(lines)-1]})
+}
+
+// isSiteCheckout reports whether dir is the site's main checkout or one of its
+// worktrees, as `git worktree list` spells them.
+func isSiteCheckout(sitePath, dir string) bool {
+	if dir == "" {
+		return false
+	}
+	for _, line := range strings.Split(runGitOutput(sitePath, "worktree", "list", "--porcelain"), "\n") {
+		if line == "worktree "+dir {
+			return true
+		}
+	}
+	return false
 }
 
 // sseLineWriter buffers writes into newline-delimited SSE `data:` frames so
@@ -6640,15 +7318,10 @@ func handleSiteWorktreeAdd(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, SiteActionResponse{Error: "site not found"})
 		return
 	}
-	flusher, ok := w.(http.Flusher)
+	flusher, ok := openEventStream(w)
 	if !ok {
-		http.Error(w, "streaming not supported", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
 
 	req := cli.WorktreeAddRequest{
 		NewBranch:      strings.TrimSpace(q.Get("new_branch")),
@@ -6672,7 +7345,185 @@ func handleSiteWorktreeAdd(w http.ResponseWriter, r *http.Request) {
 	done(map[string]any{"ok": true, "branch": branch, "domain": branch + "." + site.PrimaryDomain(), "warnings": warnings})
 }
 
+// handleSiteBranchPlan answers GET /api/sites/branch-plan?domain=&branch= with
+// what switching the main checkout to branch would call for.
+func handleSiteBranchPlan(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.NotFound(w, r)
+		return
+	}
+	site, err := config.FindSiteByDomain(r.URL.Query().Get("domain"))
+	if err != nil {
+		http.Error(w, "site not found", http.StatusNotFound)
+		return
+	}
+	plan, err := cli.PlanSiteBranch(site, strings.TrimSpace(r.URL.Query().Get("branch")))
+	if err != nil {
+		writeJSON(w, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, plan)
+}
+
+// handleSiteBranchSwitch answers POST /api/sites/branch-switch?domain=&branch= plus
+// the chosen steps (composer, js, migrate, snapshot, restore, create, base), streaming
+// their output; the done event names any snapshot taken first.
+func handleSiteBranchSwitch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
+	q := r.URL.Query()
+	site, err := config.FindSiteByDomain(q.Get("domain"))
+	if err != nil {
+		writeJSON(w, SiteActionResponse{Error: "site not found"})
+		return
+	}
+	branch := strings.TrimSpace(q.Get("branch"))
+	if branch == "" {
+		writeJSON(w, SiteActionResponse{Error: "branch is required"})
+		return
+	}
+	steps := branchStepsFrom(q)
+	steps.Restore = q.Get("restore")
+	steps.Create = q.Get("create") == "1"
+	steps.Base = strings.TrimSpace(q.Get("base"))
+	streamSteps(w, func(out io.Writer) (string, error) { return cli.SwitchSiteBranch(site, branch, steps, out) })
+}
+
+// handleSitePullPlan answers GET /api/sites/pull-plan?domain=&branch= with what
+// pulling the checkout (the main one, or the worktree on branch) would call for.
+func handleSitePullPlan(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.NotFound(w, r)
+		return
+	}
+	site, err := config.FindSiteByDomain(r.URL.Query().Get("domain"))
+	if err != nil {
+		http.Error(w, "site not found", http.StatusNotFound)
+		return
+	}
+	dir := resolveSitePath(site, r.URL.Query().Get("branch"))
+	if dir == "" {
+		writeJSON(w, map[string]any{"error": "unknown worktree branch"})
+		return
+	}
+	plan, err := cli.PlanSitePull(site, dir)
+	if err != nil {
+		writeJSON(w, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, plan)
+}
+
+// handleSitePull answers POST /api/sites/pull?domain=&branch=&from=&head=&target=
+// plus the chosen steps (composer, js, migrate, snapshot, isolate), streaming
+// their output like a switch. from and head are what the plan saw checked out,
+// target the upstream commit it reviewed.
+func handleSitePull(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
+	q := r.URL.Query()
+	site, err := config.FindSiteByDomain(q.Get("domain"))
+	if err != nil {
+		writeJSON(w, SiteActionResponse{Error: "site not found"})
+		return
+	}
+	dir := resolveSitePath(site, q.Get("branch"))
+	if dir == "" {
+		writeJSON(w, SiteActionResponse{Error: "unknown worktree branch"})
+		return
+	}
+	steps := branchStepsFrom(q)
+	reviewed := cli.Reviewed{Branch: strings.TrimSpace(q.Get("from")), Head: strings.TrimSpace(q.Get("head")), Commit: strings.TrimSpace(q.Get("target"))}
+	streamSteps(w, func(out io.Writer) (string, error) { return cli.PullSite(site, dir, reviewed, steps, out) }, func(payload map[string]any) {
+		// Whether the code moved, so a failure before it is not offered an undo.
+		head, _ := gitpkg.Output(dir, "rev-parse", "HEAD")
+		payload["moved"] = reviewed.Commit != "" && strings.TrimSpace(head) == reviewed.Commit
+	})
+}
+
+// handleSitePullUndo answers POST /api/sites/pull-undo?domain=&branch=&from=&head=&target=
+// plus composer, js, migrate, stash and restore with its service and database: head is
+// where the pull landed, target where it started, stash the entry the pull kept.
+func handleSitePullUndo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
+	q := r.URL.Query()
+	site, err := config.FindSiteByDomain(q.Get("domain"))
+	if err != nil {
+		writeJSON(w, SiteActionResponse{Error: "site not found"})
+		return
+	}
+	dir := resolveSitePath(site, q.Get("branch"))
+	if dir == "" {
+		writeJSON(w, SiteActionResponse{Error: "unknown worktree branch"})
+		return
+	}
+	steps := branchStepsFrom(q)
+	steps.Restore = strings.TrimSpace(q.Get("restore"))
+	landed := cli.Reviewed{Branch: strings.TrimSpace(q.Get("from")), Head: strings.TrimSpace(q.Get("head")), Commit: strings.TrimSpace(q.Get("target"))}
+	streamSteps(w, func(out io.Writer) (string, error) {
+		snapDB := serviceops.SnapshotTarget{Service: strings.TrimSpace(q.Get("service")), Database: strings.TrimSpace(q.Get("database"))}
+		return cli.UndoPullSite(site, dir, landed, steps, snapDB, strings.TrimSpace(q.Get("stash")), out)
+	}, func(payload map[string]any) {
+		// Whether the code went back, so a refused undo keeps offering the stash and snapshot.
+		head, _ := gitpkg.Output(dir, "rev-parse", "HEAD")
+		payload["moved"] = landed.Commit != "" && strings.TrimSpace(head) == landed.Commit
+	})
+}
+
+func branchStepsFrom(q url.Values) cli.BranchSteps {
+	return cli.BranchSteps{
+		Composer: q.Get("composer") == "1",
+		JS:       q.Get("js") == "1",
+		Migrate:  q.Get("migrate") == "1",
+		Snapshot: q.Get("snapshot") == "1",
+		Isolate:  q.Get("isolate") == "1",
+		Stash:    q.Get("stash") == "1",
+	}
+}
+
+// streamSteps streams run's output as server-sent events; the done event
+// names any snapshot taken first, so a failure can offer it back.
+func streamSteps(w http.ResponseWriter, run func(io.Writer) (string, error), report ...func(payload map[string]any)) {
+	flusher, ok := openEventStream(w)
+	if !ok {
+		return
+	}
+
+	sw := &sseLineWriter{w: w, f: flusher}
+	snap, runErr := run(sw)
+	sw.flushTail()
+	payload := map[string]any{"snapshot": snap}
+	// Work the stash kept is told apart from a failure, so the UI can explain it.
+	var kept *gitpkg.StashKept
+	if errors.As(runErr, &kept) {
+		payload["stash"] = map[string]any{"label": kept.Label, "sha": kept.SHA, "files": kept.Files, "reason": kept.Reason}
+		runErr = kept.Err
+	}
+	payload["ok"] = runErr == nil
+	if runErr != nil {
+		payload["error"] = runErr.Error()
+	}
+	for _, add := range report {
+		add(payload)
+	}
+	fmt.Fprintf(w, "event: done\ndata: %s\n\n", mustJSON(payload))
+	flusher.Flush()
+}
+
 // syncLerdYAMLWorkersDelayed waits briefly for the worker unit to start, then syncs.
+// Seams for the dashboard's worker starts, which hand off to goroutines.
+var (
+	startFrameworkWorkerFn = cli.StartFrameworkWorker
+	syncWorkersLaterFn     = syncLerdYAMLWorkersDelayed
+)
+
 func syncLerdYAMLWorkersDelayed(site *config.Site) {
 	time.Sleep(2 * time.Second)
 	if !site.Paused {
@@ -6702,7 +7553,7 @@ func handleSettingsPHPRuntime(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ok": false, "error": "unknown runtime"})
 		return
 	}
-	if body.Mode == config.PHPRuntimeNative && runtime.GOOS != "darwin" {
+	if body.Mode == config.PHPRuntimeNative && !platform.Current.NativePHPRuntime {
 		writeJSON(w, map[string]any{"ok": false, "error": "the native runtime is macOS only"})
 		return
 	}
@@ -6741,4 +7592,26 @@ func handleSettingsPHPRuntime(w http.ResponseWriter, r *http.Request) {
 		out["error"] = err.Error()
 	}
 	done(out)
+}
+
+// serviceRecordPlugin is the plugin a custom service came from, "" for the rest.
+func serviceRecordPlugin(svc *config.CustomService) string {
+	if svc == nil {
+		return ""
+	}
+	return svc.Plugin
+}
+
+// siteDatabase is one database a site points at, as the dashboard sends it.
+type siteDatabase struct {
+	Service  string `json:"service"`
+	Database string `json:"database"`
+}
+
+func siteDatabases(targets []config.DBTarget) []siteDatabase {
+	out := make([]siteDatabase, 0, len(targets))
+	for _, t := range targets {
+		out = append(out, siteDatabase{Service: t.Service, Database: t.Database})
+	}
+	return out
 }

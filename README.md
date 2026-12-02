@@ -3,7 +3,7 @@
 > Fork do [`lerd-env/lerd`](https://github.com/lerd-env/lerd) com **suporte a
 > Oracle Database embutido em todas as imagens PHP** — Oracle Instant
 > Client 21.18 (LTS) + `oci8` + memcached + amqp já compilados, prontos
-> para PHP 5.6 → 8.5. No PHP 8.6, ainda em prerelease, só o `oci8` entra:
+> para PHP 5.6 → 8.5. No PHP 8.6, o `oci8` permanece habilitado:
 > amqp e memcached não compilam contra ele. Drop-in replacement: todo
 > comando `lerd` existente funciona igual.
 
@@ -13,12 +13,12 @@
 > esquema `vX.Y.Z-oracle.N`.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL2%20(beta)-lightgrey)]()
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL2-lightgrey)]()
 [![Docs](https://img.shields.io/badge/docs-lerd.sh-blue)](https://lerd.sh)
 [![Reddit](https://img.shields.io/badge/Reddit-r%2Flerd-ff2d20?logo=reddit)](https://reddit.com/r/lerd)
 [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/5JK54s7xCC)
 
-[![Fork base](https://img.shields.io/badge/forked%20from-lerd--env%2Flerd%20v1.35.0-blue)](https://github.com/lerd-env/lerd)
+[![Fork base](https://img.shields.io/badge/forked%20from-lerd--env%2Flerd%20412dfed4-blue)](https://github.com/lerd-env/lerd/commit/412dfed4)
 [![Oracle Instant Client](https://img.shields.io/badge/Oracle%20Instant%20Client-21.18-red)]()
 [![PHP](https://img.shields.io/badge/PHP-5.6%20%E2%80%93%208.6-777BB4)]()
 
@@ -43,9 +43,9 @@
 
 - 🔗 **Site groups.** Group related sites so a main site owns a base domain and the rest occupy its subdomains, with a shared or separate database per secondary.
 
-- 🧱 **Host-proxy sites.** Run a Node, Python, Go or any non-PHP dev server on the host and have nginx serve it at a `.test` domain with HTTPS, git worktrees included. A wedged dev server can be bounced from the site header without reaching for a terminal.
+- 🧱 **Node, Python, Rails and more.** `lerd init` recognises a Node, Python, Rails or Rack, Go or Rust project, runs its dev server on the host under lerd's supervision and serves it at a `.test` domain with HTTPS, services and worktrees included, or as a rootless container from a starter `Containerfile.lerd`.
 
-- 🌳 **First-class git worktrees.** Auto-detected branch domains, per-worktree PHP and Node versions, optional database isolation, wildcard cert SANs and a per-branch Vite worker. A bare `git worktree add` from any tool is provisioned automatically, and `lerd worktree wait` blocks until the tree is ready.
+- 🌳 **First-class git worktrees.** Auto-detected branch domains, per-worktree PHP and Node versions, a database picked from the branch's migrations when a script adds it, wildcard cert SANs and a per-branch Vite worker. New worktrees go inside the site or, with `worktree_location: sibling`, next to it, and a bare `git worktree add` from any tool is provisioned automatically, and the site header fetches, pulls, pushes and switches branches, offering the installs and migrations the move needs with the database snapshotted first. Uncommitted changes open in a diff editor that stages, commits and stashes.
 
 - 🌍 **Share a site.** On your LAN with a stable port and a QR code, or publicly through ngrok, cloudflared, Expose, Pinggy, serveo or localhost.run. Set a base domain once and every share keeps the same URL between runs, through a tunnel service or the reverse proxy you already run.
 
@@ -53,27 +53,32 @@
 
 ### PHP, Node and runtimes
 
-- 🐘 **Per-project PHP version.** 8.1 to 8.6, plus a frozen 7.4 / 8.0 legacy tier for projects on the old stack, switched with one click. Custom extensions and Alpine packages are declared once and applied to every image lerd builds.
+- 🐘 **Per-project PHP version.** 8.1 to 8.6 and a frozen 7.4 / 8.0 legacy tier, switched with one click. Custom extensions and Alpine packages are declared once for every image lerd builds, and the ODBC stack ships in all of them.
+- ⚡ **PHP on the host, on macOS**. A native runtime runs PHP-FPM, the CLI, composer and the workers on the host, removing the bind-mount boundary a Mac pays on every file PHP reads: a Laravel app with Horizon and Filament went from 62 requests per second to 238. With Homebrew, nginx moves to the host with it. Containers stay the default, and a first install asks which one you want.
 
 - ⚡ **FrankenPHP runtime.** Per site, as an alternative to shared PHP-FPM, with Laravel Octane and Symfony Runtime worker mode.
 
-- 📦 **Node.js isolation.** Node 22 or 24 per project, through the bundled fnm or an nvm you already have, switchable from the dashboard. Or **bun** as the JS runtime on the host and, opt-in, inside the container.
+- 📱 **NativePHP, desktop and mobile.** The Electron app runs as a host worker and the mobile build reaches an emulator, a simulator or a device. A command whose runtime cannot live in a container is declared as host-only, so `native:run` opens its window instead of dying in the PHP container.
 
-- 🪄 **No per-framework setup.** Workers, env values and the nginx vhost are configured for you when you link a project. "Env" means whatever file your framework actually reads: a `.env`, WordPress's `wp-config.php`, Magento's `env.php` or Drupal's `settings.php`, written in place.
+- 📦 **Node.js isolation.** Node 22 or 24 per project, read from `.nvmrc`, `.node-version`, `mise.toml` or `.tool-versions`, through mise, or an nvm or fnm you already have, switchable from the dashboard, and kept on each major's newest patch with one click or `lerd node:update`. Or **bun** as the JS runtime on the host and, opt-in, inside the container.
 
-- 🧩 **Framework store.** Community definitions for Laravel, Symfony, WordPress, Drupal, Magento, CakePHP, CodeIgniter, Statamic and Tempest, with versioned auto-detection back to the majors still on PHP 7.4. One published tomorrow arrives without a new lerd release.
+- 🪄 **No per-framework setup.** Workers, env values and the nginx vhost are configured when you link a project. "Env" means whatever file your framework reads, a `.env`, `wp-config.php`, Magento's `env.php` or Drupal's `settings.php`, written in place, and the worker options you pick are committed to `.lerd.yaml`.
+
+- 🧩 **Framework store.** Laravel, Lumen, Symfony, WordPress, Bedrock, Drupal, Magento, CakePHP, CodeIgniter, Statamic, Winter CMS, Tempest, TYPO3 and Yii, detected per major. Composer packages declare their own workers and the services they need, and a new definition arrives without a lerd release.
 
 ### Services and databases
 
-- 🗄️ **One-click services.** MySQL, PostgreSQL, Redis, Meilisearch, RustFS, Mailpit, Reverb, OpenSearch and more, the default stack built in and every add-on from a store that updates without a lerd release. Create, drop, snapshot, export and import databases from the service page.
+- 🗄️ **One-click services.** MySQL, PostgreSQL, Redis, Meilisearch, RustFS, Mailpit, OpenSearch, Solr, Kafka, LocalStack and more from a store that updates without a lerd release. Admin dashboards open already logged in, and a service page suggests what works alongside it, like SpamAssassin for Mailpit.
 
-- 🔌 **Host tools that reach the container.** `psql`, `mysql`, `pg_dump` and friends run on your host against lerd's engines with no client installed and no port to remember. Point an IDE's phpstan, php-cs-fixer or phpcs at the same shims and they run in the project's PHP container.
+- 🔗 **Database servers lerd doesn't run.** DBngin, a native MySQL or any MySQL, MariaDB or PostgreSQL server becomes a service, and a site pointed at it keeps snapshots, restore, import, export, browsing and worktree isolation, run through the machine's own clients.
+
+- 🔌 **Host tools that reach the container.** `psql`, `mysql`, `pg_dump` and friends run on your host against lerd's engines with no client installed. An IDE's phpstan, php-cs-fixer or phpcs run through the same shims in the project's PHP container, and `lerd cpx` runs any Composer package's command.
 
 - 🧷 **IDE database wiring** for JetBrains. A project gets one data source pointed at its own lerd database on the host port it actually answers on, written on link and refreshed as the project's database changes, leaving every data source lerd doesn't own untouched.
 
 ### Debugging and performance
 
-- 🛰️ **Debug window.** Intercepts every `dump()` / `dd()` and streams it to the dashboard, TUI, MCP and `lerd dump tail`, scoped per site and per worktree branch. The same window captures SQL with N+1 and slow-query detection, plus mail, views, events, queued jobs and outgoing HTTP, on Laravel and Symfony.
+- 🛰️ **Debug window.** Every `dump()` / `dd()`, SQL with N+1 and slow-query detection, mail, views, events, jobs and outgoing HTTP from any client on PHP 8.2+, per site and branch, in the dashboard, TUI, MCP and `lerd dump tail`. `ray()`, the app log, Sentry or Inspector exceptions, outgoing SMS and Slack messages and the errors a site's pages hit in the browser land there too, and any recent request opens on a timeline of everything it ran.
 
 - 🔥 **[SPX](https://github.com/NoiseByNorthwest/php-spx) profiler** with one-click on/off. Every PHP-FPM request becomes a flame graph viewable in a same-origin Profiler view in the dashboard, with no FPM restart and no code changes, and `lerd profile run` profiles a one-shot artisan or CLI command.
 
@@ -95,9 +100,9 @@
 
 - 📋 **Live logs** for PHP-FPM, Queue, Schedule and Reverb, per site, rendered in the colour the tool actually emits (artisan, composer, vite, pest) and with a button that hands any log to a real terminal so a long tail survives closing the tab.
 
-- 🔔 **Notifications** for the things worth interrupting you, delivered to open dashboards, to subscribed browsers over Web Push, or to your desktop's native notification daemon. Every one also lands in the dashboard's sidebar bell, which keeps the last 50 with an unread count across reloads.
+- 🔔 **Notifications** for the things worth interrupting you, delivered to open dashboards, to subscribed browsers over Web Push, or to your desktop's native notification daemon. Every one also lands in the dashboard's sidebar bell, kept by lerd itself, so what arrived while no dashboard was open is waiting there with an unread count.
 
-- 🤖 **MCP server.** Let AI assistants (Claude Code, Cursor, JetBrains Junie, Codex CLI, Gemini CLI, GitHub Copilot, Google Antigravity, Windsurf) manage your environment directly.
+- 🤖 **MCP server.** Let AI assistants (Claude Code, Cursor, JetBrains Junie, Codex CLI, Gemini CLI, GitHub Copilot, Google Antigravity, Windsurf, OpenCode) manage your environment directly, registered with one command or one switch in the dashboard, on Windows too. Claude Code on Linux, macOS or inside WSL also gets lerd's PHP language server for exact definitions and callers.
 
 ### Health and upkeep
 
@@ -109,7 +114,7 @@
 
 - 💾 **Nothing destructive without a way back.** A `service remove --purge` or a `reinstall --reset-data` snapshots every database first, while the data is still where the engine expects it, so recovery is an ordinary `db:restore -A`. Each engine declares how long it gets to shut down.
 
-- 💤 **Idle-suspend.** Activity-driven suspension of a site's workers (queue, schedule, horizon, reverb, stripe, Vite) after a configurable idle timeout, resumed on the next request, CLI command, MCP call or file save, with per-site pinning.
+- 💤 **Idle-suspend, on by default.** Activity-driven suspension of a site's workers (queue, schedule, horizon, reverb, stripe, Vite) after a configurable idle timeout, and opt-in of the services nothing is using, resumed on the next request, CLI command, MCP call or file save, with the request held rather than redirected while they wake and per-site pinning, a coffee cup marking what a pin keeps awake.
 
 - 📌 **Pinned host tools.** Composer, fnm and mkcert are pinned behind a published manifest rather than whatever `releases/latest` served that day, so an upstream release cannot break a fresh install overnight, and the System page reports each against its pin and applies the update on the card that flagged it.
 
@@ -163,7 +168,7 @@ Esta fork adiciona, por cima de tudo isso:
 | Instalar versão PHP                | só CLI                       | **botão no dashboard + SSE logs ao vivo**                           |
 | Service presets adicionais         | mysql/postgres/redis/…       | **+ `oracle-xe` + `typesense` + `typesense-dashboard`**             |
 | Xdebug por padrão                  | `start_with_request=yes`     | **`=trigger`** (sem spam em CLI sem IDE)                            |
-| Versão                             | `1.35.0`                     | `1.35.0-oracle.1`                                                   |
+| Base da integração | `412dfed4` (após `v1.40.0-beta.3`) | Oracle Edition |
 
 ### Extensões PHP nas imagens
 
@@ -244,7 +249,22 @@ Detalhes em **[docs/dashboard.md](docs/dashboard.md)**.
 
 ---
 
-## Comparação
+|                         | Lerd | Laravel Herd | Laragon | DDEV | Lando | Sail |
+|-------------------------|------|--------------|---------|------|-------|------|
+| Linux                   | ✅   | ❌           | ❌      | ✅   | ✅    | ✅   |
+| macOS                   | ✅   | ✅           | ❌      | ✅   | ✅    | ✅   |
+| Windows                 | ✅   | ✅           | ✅      | ✅   | ✅    | ✅   |
+| Podman-native           | ✅   | ❌           | ❌      | 🟡   | ❌    | ❌   |
+| Rootless                | ✅   | ✅           | ❌      | ❌   | ❌    | ❌   |
+| Open source             | ✅   | ❌           | ❌      | ✅   | ✅    | ✅   |
+| Free, no paid tier      | ✅   | ❌           | ❌      | ✅   | ✅    | ✅   |
+| Zero per-project config | ✅   | ✅           | ✅      | ❌   | ❌    | ❌   |
+| Git worktrees as sites  | ✅   | ✅           | ❌      | ❌   | ❌    | ❌   |
+| Web UI                  | ✅   | ✅           | ❌      | ❌   | ❌    | ❌   |
+| Terminal dashboard      | ✅   | ❌           | ❌      | ❌   | ❌    | ❌   |
+| Profiler & debug window | ✅   | ✅           | ❌      | ❌   | ❌    | ❌   |
+| MCP server              | ✅   | ✅           | ❌      | ❌   | ❌    | ❌   |
+| Plugins                 | ✅   | ❌           | ❌      | ✅   | ✅    | ❌   |
 
 |                      | Lerd | DDEV | Lando | Laravel Herd |
 |----------------------|------|------|-------|--------------|
@@ -258,7 +278,7 @@ Detalhes em **[docs/dashboard.md](docs/dashboard.md)**.
 | Servidor MCP         | ✅   | ❌   | ❌    | ✅           |
 | Livre & open source  | ✅   | ✅   | ✅    | ❌           |
 
-🟡 O DDEV roda sobre Docker por padrão e também pode usar Podman como runtime alternativo; o Lerd é feito exclusivamente para Podman rootless.
+🪟 On Windows, `Install-Lerd.exe` sets up WSL2, Lerd and the desktop app in one go, see the [Windows (WSL2) guide](https://lerd.sh/getting-started/wsl2). Laragon runs natively on Windows and has no Linux or macOS build, see [Laragon for Linux](https://lerd.sh/getting-started/laragon-linux) if that is what brought you here.
 
 ---
 
@@ -278,7 +298,7 @@ O script verifica `podman`/`git`/`mkcert`, baixa o binário para
 NÃO** → sites em `http://meusite.localhost/` (sem sudo, RFC 6761).
 
 ```bash
-lerd about    # confirma "Lerd Oracle Edition" e versão 1.35.0-oracle.1
+lerd about    # mostra a versão instalada da Lerd Oracle Edition
 ```
 
 ### macOS
@@ -405,6 +425,10 @@ lerd php:rebuild --local      # do zero, sem pull do ghcr
 lerd php:ext add pdo_dblib --apk-deps "freetds-dev"   # extensão por cima
 ```
 
+### Windows
+
+Download [`Install-Lerd.exe`](https://github.com/lerd-env/lerd-desktop/releases/latest/download/Install-Lerd.exe) and run it. The wizard sets up WSL2, the newest Ubuntu LTS with your Linux user, lerd and the Lerd desktop app, which holds the tray and notifications on Windows. Already running WSL? Install lerd inside your distro as on Linux, then run `lerd wsl:setup`. See the [Windows (WSL2) guide](https://lerd.sh/getting-started/wsl2) for every step.
+
 > [!NOTE]
 > Desde o merge com o upstream v1.30.1, o conjunto de extensões customizadas é
 > **global** — vale para toda imagem PHP. `php:ext add` não recebe mais versão;
@@ -426,11 +450,13 @@ lerd update --rollback     # volta à versão anterior (backup automático)
 Faz download + substituição atômica do binário, reaplica quadlets/DNS/sysctl e,
 se a Containerfile mudou, roda `lerd php:rebuild`.
 
-> [!WARNING]
-> **Não** use `lerd-installer --update` apontado para o upstream — sobrescreve o
-> binário com a versão sem suporte Oracle.
+## Code signing
 
-## Desinstalação
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+Lerd's application to the program is pending and Windows artifacts are not signed yet. See the [Code signing policy](CODE_SIGNING_POLICY.md).
+
+## Quick Start
 
 ```bash
 cd my-laravel-project
@@ -440,7 +466,7 @@ lerd open           # the site in your browser
 lerd code           # the project in your editor
 ```
 
-Starting from nothing, `lerd new` asks which framework and which major from the store, scaffolds it, and links the result, so you land on a served site rather than on three commands to type.
+Starting from nothing, `lerd new` asks which framework and which major from the store, and a starter where that major has some, such as Laravel with Filament or the official React, Vue or Livewire kits. It scaffolds the project and links the result, so you land on a served site rather than on three commands to type.
 
 `lerd install` already starts everything for you on first run, so you can `lerd link` immediately. Day-to-day:
 lerd-installer --uninstall   # remove binários, units systemd e ~/.config|cache|share/lerd
@@ -491,8 +517,26 @@ lerd proxy add retencao.localhost --port 9000 --api-site retencao-api \
   --path ~/projetos/retencao-spa
 ```
 
-Roteamento resultante: `/` → SPA (porta, com HMR); `/api /sanctum /broadcasting
-/storage /redirect /authenticate /login /logout /up` → API.
+## Project repositories
+
+Lerd is developed across these repositories in the [lerd-env](https://github.com/lerd-env) organization:
+
+| Repository | Purpose |
+|---|---|
+| [lerd](https://github.com/lerd-env/lerd) | CLI, web UI, TUI, tray, MCP server and documentation |
+| [lerd-desktop](https://github.com/lerd-env/lerd-desktop) | Desktop app and Windows installer |
+| [frameworks](https://github.com/lerd-env/frameworks) | Framework definitions |
+| [services](https://github.com/lerd-env/services) | Service presets |
+| [plugins](https://github.com/lerd-env/plugins) | Approved plugin catalog |
+| [php](https://github.com/lerd-env/php) | Static PHP builds for the native macOS runtime |
+| [homebrew-lerd](https://github.com/lerd-env/homebrew-lerd), [lerd-deb](https://github.com/lerd-env/lerd-deb), [lerd-rpm](https://github.com/lerd-env/lerd-rpm), [lerd-nixos](https://github.com/lerd-env/lerd-nixos) | Packaging |
+| [lerd-phpstorm](https://github.com/lerd-env/lerd-phpstorm), [lerd-omarchy-glance](https://github.com/lerd-env/lerd-omarchy-glance), [claude-plugins](https://github.com/lerd-env/claude-plugins) | Editor, desktop and AI integrations |
+| [plugin-db-browser](https://github.com/lerd-env/plugin-db-browser), [plugin-sync](https://github.com/lerd-env/plugin-sync), [plugin-db-import-host](https://github.com/lerd-env/plugin-db-import-host), [plugin-sail](https://github.com/lerd-env/plugin-sail), [plugin-example](https://github.com/lerd-env/plugin-example) | Lerd plugins |
+| [.github](https://github.com/lerd-env/.github) | Organization profile and community files |
+
+The `lerd-windows` and `windows-installer` repositories are archived.
+
+## Documentation
 
 - Cada lado aponta para um **site do lerd** (fastcgi) **ou** uma **porta**.
   Defaults: SPA=porta, API=site.
@@ -506,7 +550,27 @@ Roteamento resultante: `/` → SPA (porta, com HMR); `/api /sanctum /broadcastin
 No **dashboard**: toggle **Simples | Fullstack** com pickers, paths editáveis,
 mapa de rotas ao vivo e bloco "Proxy fullstack" em cada site.
 
----
+## Sponsors
+
+Lerd is free and open source, kept going by the people and companies who sponsor it. [Become a sponsor](https://github.com/sponsors/geodro).
+
+Using Lerd across a team? Commercial support is available, covering onboarding, priority fixes and help with your stack. Get in touch at [george@dumitres.co](mailto:george@dumitres.co).
+
+### Companies
+
+<a href="https://www.jetbrains.com/phpstorm/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/lerd-env/lerd/main/docs/public/assets/sponsors/phpstorm-dark.svg"><img src="https://raw.githubusercontent.com/lerd-env/lerd/main/docs/public/assets/sponsors/phpstorm.svg" height="48" alt="JetBrains PhpStorm"></picture></a>
+
+<a href="https://www.motional.io"><img src="https://avatars.githubusercontent.com/u/34476080?s=120&v=4" width="60" alt="Motional"></a>
+
+### Backers
+
+[Edward van Tonder](https://github.com/EA-Wardie) · [rolaca11](https://github.com/rolaca11) · [rais](https://github.com/raisilhamn) · [Anca Emcken](https://github.com/ancaemcken) · [Allen](https://github.com/yilanboy)
+
+## Author
+
+Lerd is built and maintained by [George Dumitrescu](https://github.com/geodro). Read why it exists on [lerd.sh/about](https://lerd.sh/about).
+
+## Built on
 
 ## Diagnóstico
 
@@ -547,7 +611,7 @@ dashboard em **System → Debug & Troubleshoot**.
 
 Lista completa: `lerd --help`.
 
-- [phpantom_lsp](https://github.com/PHPantom-dev/phpantom_lsp) - the PHP language server behind tinker autocomplete, diagnostics and semantic highlighting
+- [phpantom_lsp](https://github.com/PHPantom-dev/phpantom_lsp) - the PHP language server behind tinker autocomplete, diagnostics and semantic highlighting, and behind `lerd lsp` for AI agents
 - [Monaco](https://github.com/microsoft/monaco-editor) - the editor engine for every in-browser editing surface
 - [php-spx](https://github.com/NoiseByNorthwest/php-spx) - the profiler behind the SPX flame graphs
 - [mkcert](https://github.com/FiloSottile/mkcert) - the local CA that backs `.test` HTTPS

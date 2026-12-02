@@ -1,11 +1,18 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { defineConfig } from 'vitepress'
+import { createMarkdownRenderer, defineConfig } from 'vitepress'
+import { atomFeed, parseReleases, recentChangelog } from './changelog.js'
+import { LOCALES, localeOf, redirectScript } from './theme/i18n/locales.js'
+import { MESSAGES } from './theme/i18n/index.js'
+import { SIDEBAR } from './sidebar.js'
 
 const SITE_URL = 'https://lerd.sh'
 const OG_IMAGE = `${SITE_URL}/assets/social-preview.png`
 const PUBLIC_DIR = fileURLToPath(new URL('../public', import.meta.url))
 const DIGEST_DIR = fileURLToPath(new URL('../public/digest', import.meta.url))
+const CHANGELOG = fileURLToPath(new URL('../changelog.md', import.meta.url))
+const hasDigest = (version: string) => existsSync(join(DIGEST_DIR, `v${version}.html`))
 
 // Read the version off the Go source of truth so the structured data can't
 // drift behind a release.
@@ -14,14 +21,22 @@ const SOFTWARE_VERSION = readFileSync(VERSION_GO, 'utf8').match(/Version\s*=\s*"
 
 export default defineConfig({
   title: 'Lerd',
-  description: 'Open-source, Herd-like local PHP development for Linux and macOS. Automatic .test domains, HTTPS, per-project PHP and Node, rootless Podman, no Docker daemon.',
+  description: 'Open-source local PHP development for Linux, macOS and Windows (WSL2). Automatic .test domains, HTTPS, per-project PHP and Node, rootless Podman, no Docker daemon.',
   base: '/',
   lang: 'en-US',
   cleanUrls: true,
 
+  // Only the landing page is translated. The root locale has no label, which
+  // keeps the default theme's language menu off the English-only docs.
+  locales: Object.fromEntries(Object.entries(LOCALES).map(([code, l]) =>
+    code === 'en' ? ['root', { lang: 'en-US' }] : [l.path.slice(1, -1), { lang: code, label: l.label, link: l.path }],
+  )),
+
   sitemap: {
     hostname: SITE_URL,
     transformItems(items) {
+      // The archive is noindex; listing it would contradict that.
+      items = items.filter((item) => !item.url.startsWith('changelog-archive'))
       // Static digest pages live in public/ and aren't page-derived. Read the
       // directory rather than listing them, so a new release is never missed.
       for (const file of readdirSync(DIGEST_DIR).filter((f) => f.endsWith('.html')).sort().reverse()) {
@@ -32,29 +47,29 @@ export default defineConfig({
   },
 
   head: [
-    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/assets/logo.svg' }],
+    ['script', {}, redirectScript()],
 
-    // Display fonts for the home page hero (Archivo + JetBrains Mono)
-    ['link', { rel: 'preconnect', href: 'https://fonts.googleapis.com' }],
-    ['link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' }],
-    ['link', { rel: 'stylesheet', href: 'https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800;900&family=Instrument+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap' }],
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/assets/favicon.svg' }],
+
+    // Instrument Sans and JetBrains Mono, the landing page's and the docs' type, declared in style.css
+    ['link', { rel: 'preload', href: '/assets/fonts/instrument-sans-latin.woff2', as: 'font', type: 'font/woff2', crossorigin: '' }],
+    ['link', { rel: 'preload', href: '/assets/fonts/jetbrains-mono-latin.woff2', as: 'font', type: 'font/woff2', crossorigin: '' }],
 
     ['meta', { name: 'theme-color', content: '#FF2D20' }],
 
     // Open Graph
     ['meta', { property: 'og:type', content: 'website' }],
     ['meta', { property: 'og:site_name', content: 'Lerd' }],
-    ['meta', { property: 'og:locale', content: 'en_US' }],
     ['meta', { property: 'og:image', content: OG_IMAGE }],
     ['meta', { property: 'og:image:type', content: 'image/png' }],
     ['meta', { property: 'og:image:width', content: '1499' }],
     ['meta', { property: 'og:image:height', content: '787' }],
-    ['meta', { property: 'og:image:alt', content: 'Lerd, local PHP development for Linux and macOS' }],
+    ['meta', { property: 'og:image:alt', content: 'Lerd, local PHP development for Linux, macOS and Windows' }],
 
     // Twitter / X
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
     ['meta', { name: 'twitter:image', content: OG_IMAGE }],
-    ['meta', { name: 'twitter:image:alt', content: 'Lerd, local PHP development for Linux and macOS' }],
+    ['meta', { name: 'twitter:image:alt', content: 'Lerd, local PHP development for Linux, macOS and Windows' }],
 
     // Structured data (rich results / knowledge graph)
     [
@@ -67,11 +82,11 @@ export default defineConfig({
             '@type': 'SoftwareApplication',
             name: 'Lerd',
             applicationCategory: 'DeveloperApplication',
-            operatingSystem: 'Linux, macOS',
+            operatingSystem: 'Linux, macOS, Windows (WSL2)',
             description:
-              'Open-source, Herd-like local PHP development environment for Linux and macOS: automatic .test domains and HTTPS, per-project PHP 7.4–8.5 and Node, rootless Podman, a built-in Web UI, and an MCP server for AI agents. No Docker daemon, no sudo.',
+              'Open-source local PHP development environment for Linux, macOS and Windows (WSL2): automatic .test domains and HTTPS, per-project PHP 7.4–8.6 and Node, rootless Podman, a built-in Web UI, and an MCP server for AI agents. No Docker daemon.',
             keywords:
-              'local PHP development, Laravel Herd for Linux, Laragon for Linux, Laragon alternative Linux, .test domains, rootless Podman, PHP-FPM, local development environment',
+              'local PHP development, Laravel Herd for Linux, Laragon for Linux, Laragon alternative Linux, .test domains, rootless Podman, PHP-FPM, local development environment, MCP server, AI agents',
             url: SITE_URL,
             downloadUrl: `${SITE_URL}/install.sh`,
             softwareVersion: SOFTWARE_VERSION,
@@ -85,14 +100,38 @@ export default defineConfig({
             name: 'Lerd',
             url: SITE_URL,
             description:
-              'Documentation and downloads for Lerd, the open-source local PHP development environment for Linux and macOS.',
+              'Documentation and downloads for Lerd, the open-source local PHP development environment for Linux, macOS and Windows (WSL2).',
           },
         ],
       }),
     ],
   ],
 
+  markdown: {
+    // The plain GitHub themes' comment, keyword and string colours sit under 4.5:1 on our code block backgrounds.
+    theme: { light: 'github-light-high-contrast', dark: 'github-dark-high-contrast' },
+    config(md) {
+      md.core.ruler.before('normalize', 'recent-changelog', (state) => {
+        if (state.env.relativePath === 'changelog.md') state.src = recentChangelog(state.src, hasDigest)
+      })
+    },
+  },
+
+  async buildEnd(siteConfig) {
+    const md = await createMarkdownRenderer(siteConfig.srcDir, siteConfig.markdown, siteConfig.site.base)
+    const { releases } = parseReleases(readFileSync(CHANGELOG, 'utf8'))
+    writeFileSync(join(siteConfig.outDir, 'feed.xml'), atomFeed(releases, (src) => md.render(src), SITE_URL))
+  },
+
   transformPageData(pageData, { siteConfig }) {
+    const layout = pageData.frontmatter.layout
+    const locale = localeOf(pageData.relativePath)
+    // The landing and about pages draw their copy from frontmatter.t, so each page ships only its own language.
+    if (layout === 'landing' || layout === 'about') pageData.frontmatter.t = MESSAGES[locale]
+    if (layout === 'landing') {
+      pageData.title = pageData.frontmatter.title = MESSAGES[locale].meta.title
+      pageData.description = pageData.frontmatter.description = MESSAGES[locale].meta.description
+    }
     const canonicalUrl = `${SITE_URL}/${pageData.relativePath.replace(/\.md$/, '').replace(/index$/, '')}`
     const description = pageData.frontmatter.description ?? pageData.description ?? siteConfig.site.description
     const title = pageData.frontmatter.title ?? pageData.title ?? siteConfig.site.title
@@ -105,237 +144,42 @@ export default defineConfig({
       ['meta', { property: 'og:url', content: canonicalUrl }],
       ['meta', { name: 'twitter:title', content: title }],
       ['meta', { name: 'twitter:description', content: description }],
+      ['meta', { property: 'og:locale', content: LOCALES[locale].og }],
     )
+    if (pageData.relativePath === 'changelog.md') {
+      pageData.frontmatter.head.push(['link', { rel: 'alternate', type: 'application/atom+xml', title: 'Lerd releases', href: '/feed.xml' }])
+    }
+    if (layout === 'landing') {
+      for (const [code, l] of Object.entries(LOCALES)) {
+        pageData.frontmatter.head.push(['link', { rel: 'alternate', hreflang: code, href: `${SITE_URL}${l.path}` }])
+      }
+      pageData.frontmatter.head.push(['link', { rel: 'alternate', hreflang: 'x-default', href: `${SITE_URL}/` }])
+      // The landing FAQ is rendered from the same list, so the markup and the page never disagree.
+      const faq = {
+        '@context': 'https://schema.org',
+        '@type': 'FAQPage',
+        mainEntity: MESSAGES[locale].faq.items.map((f) => ({ '@type': 'Question', name: f.q, acceptedAnswer: { '@type': 'Answer', text: f.a } })),
+      }
+      pageData.frontmatter.head.push(['script', { type: 'application/ld+json' }, JSON.stringify(faq)])
+    }
   },
 
   themeConfig: {
-    logo: '/assets/logo.svg',
+    logo: { light: '/assets/logo.svg', dark: '/assets/logo-dark.svg', width: 24, height: 24 },
     siteTitle: 'Lerd',
 
     nav: [
-      { text: 'Getting Started', link: '/getting-started/requirements' },
-      { text: 'Usage', link: '/usage/sites' },
-      { text: 'Features', link: '/features/web-ui' },
+      { text: 'Docs', link: '/getting-started/' },
       { text: 'Configuration', link: '/configuration' },
       { text: 'Reference', link: '/reference/commands' },
       { text: 'Contributing', link: '/contributing/building' },
       { text: 'Changelog', link: '/changelog' },
     ],
 
-    sidebar: {
-      '/getting-started/': [
-        {
-          text: 'Start here',
-          items: [
-            { text: 'Requirements', link: '/getting-started/requirements' },
-            { text: 'Installation', link: '/getting-started/installation' },
-            { text: 'Quick Start', link: '/getting-started/quick-start' },
-            { text: 'Updating from before 1.26', link: '/getting-started/updating-from-pre-1.26' },
-          ],
-        },
-        {
-          text: 'Platform guides',
-          items: [
-            { text: 'Omarchy', link: '/getting-started/omarchy' },
-            { text: 'NixOS', link: '/getting-started/nixos' },
-            { text: 'Windows (WSL2, beta)', link: '/getting-started/wsl2' },
-          ],
-        },
-        {
-          text: 'Coming from another tool',
-          items: [
-            { text: 'Comparison', link: '/getting-started/comparison' },
-            { text: 'Laravel Herd for Linux', link: '/getting-started/herd-linux' },
-            { text: 'Laragon for Linux', link: '/getting-started/laragon-linux' },
-            { text: 'Laradock alternative', link: '/getting-started/laradock' },
-            { text: 'Laravel Sail alternative', link: '/getting-started/sail' },
-          ],
-        },
-        {
-          text: 'Framework walkthroughs',
-          items: [
-            { text: 'Laravel', link: '/getting-started/laravel' },
-            { text: 'Symfony', link: '/getting-started/symfony' },
-            { text: 'WordPress', link: '/getting-started/wordpress' },
-            { text: 'Drupal', link: '/getting-started/drupal' },
-            { text: 'TYPO3', link: '/getting-started/typo3' },
-            { text: 'CakePHP', link: '/getting-started/cakephp' },
-            { text: 'CodeIgniter', link: '/getting-started/codeigniter' },
-            { text: 'Statamic', link: '/getting-started/statamic' },
-            { text: 'Winter CMS', link: '/getting-started/winter' },
-            { text: 'Bedrock', link: '/getting-started/bedrock' },
-            { text: 'Lumen', link: '/getting-started/lumen' },
-            { text: 'Tempest', link: '/getting-started/tempest' },
-            { text: 'Magento', link: '/getting-started/magento' },
-            { text: 'Containers (Node, Python, Go, …)', link: '/getting-started/containers' },
-          ],
-        },
-        {
-          text: 'Add-ons',
-          items: [
-            { text: 'Services (MongoDB, phpMyAdmin, …)', link: '/getting-started/services' },
-            { text: 'NativePHP (desktop & mobile)', link: '/getting-started/nativephp' },
-          ],
-        },
-      ],
-      '/usage/': [
-        {
-          text: 'Lifecycle',
-          items: [
-            { text: 'Start, Stop & Autostart', link: '/usage/lifecycle' },
-          ],
-        },
-        {
-          text: 'Sites & Runtimes',
-          items: [
-            { text: 'Site Management', link: '/usage/sites' },
-            { text: 'Domains', link: '/usage/domains' },
-            { text: 'Site Groups', link: '/usage/site-groups' },
-            { text: 'Workspaces', link: '/usage/workspaces' },
-            { text: 'Pausing Sites', link: '/usage/pausing' },
-            { text: 'PHP', link: '/usage/php' },
-            { text: 'Node', link: '/usage/node' },
-            { text: 'Custom Containers', link: '/usage/custom-containers' },
-            { text: 'Host-Proxy Sites', link: '/usage/host-proxy' },
-            { text: 'Nginx Overrides', link: '/usage/nginx-overrides' },
-          ],
-        },
-        {
-          text: 'Services & Data',
-          items: [
-            { text: 'Services', link: '/usage/services' },
-            { text: 'Service updates', link: '/usage/service-updates' },
-            { text: 'Service presets', link: '/usage/service-presets' },
-            { text: 'Custom services', link: '/usage/custom-services' },
-            { text: 'Database', link: '/usage/database' },
-            { text: 'Disk cleanup', link: '/usage/cleanup' },
-          ],
-        },
-        {
-          text: 'Frameworks & Workers',
-          items: [
-            { text: 'Frameworks', link: '/usage/frameworks' },
-            { text: 'Framework Workers', link: '/usage/framework-workers' },
-            { text: 'Framework Commands', link: '/usage/framework-commands' },
-            { text: 'Framework Definitions', link: '/usage/framework-definitions' },
-            { text: 'Queue Workers', link: '/usage/queue-workers' },
-            { text: 'Idle-Suspend', link: '/usage/idle-suspend' },
-            { text: 'Worker Runtime (macOS)', link: '/usage/worker-runtime' },
-            { text: 'Healing Failed Workers', link: '/usage/worker-heal' },
-            { text: 'Browser Testing', link: '/usage/browser-testing' },
-          ],
-        },
-        {
-          text: 'Integrations & Migration',
-          items: [
-            { text: 'Stripe', link: '/usage/stripe' },
-            { text: 'Sharing Sites', link: '/usage/sharing' },
-            { text: 'LAN sharing', link: '/usage/lan-sharing' },
-            { text: 'Remote / LAN Development', link: '/usage/remote-development' },
-            { text: 'Importing from Sail', link: '/usage/import-sail' },
-          ],
-        },
-      ],
-      '/features/': [
-        {
-          text: 'Interfaces',
-          items: [
-            { text: 'Web UI', link: '/features/web-ui' },
-            { text: 'Dashboard themes', link: '/features/dashboard-themes' },
-            { text: 'Terminal Dashboard', link: '/features/tui' },
-            { text: 'System Tray', link: '/features/system-tray' },
-            { text: 'Omarchy Bar Widget', link: '/features/omarchy-glance' },
-            { text: 'AI Integration (MCP)', link: '/features/mcp' },
-          ],
-        },
-        {
-          text: 'Serving sites',
-          items: [
-            { text: 'HTTPS / TLS', link: '/features/https' },
-            { text: 'DNS', link: '/features/dns' },
-            { text: 'Project Setup', link: '/features/project-setup' },
-            { text: 'Environment Setup', link: '/features/env-setup' },
-            { text: 'Git Worktrees', link: '/features/git-worktrees' },
-            { text: 'FrankenPHP runtime', link: '/features/frankenphp' },
-            { text: 'Native runtime', link: '/features/native-runtime' },
-          ],
-        },
-        {
-          text: 'Inspecting & debugging',
-          items: [
-            { text: 'Logs', link: '/features/logs' },
-            { text: 'Dump viewer', link: '/features/dumps' },
-            { text: 'Query viewer', link: '/features/queries' },
-            { text: 'Request Timing', link: '/features/request-timing' },
-            { text: 'Profiler', link: '/features/profiler' },
-            { text: 'Tinker tab', link: '/features/tinker' },
-            { text: 'Notifications', link: '/features/notifications' },
-          ],
-        },
-      ],
-      '/configuration': [
-        {
-          text: 'Configuration',
-          items: [
-            { text: 'Overview', link: '/configuration' },
-            { text: 'Per-project (.lerd.yaml)', link: '/configuration#per-project-config-lerd-yaml' },
-          ],
-        },
-      ],
-      '/reference/': [
-        {
-          text: 'Reference',
-          items: [
-            { text: 'Command Reference', link: '/reference/commands' },
-            { text: 'Configuration', link: '/configuration' },
-          ],
-        },
-        {
-          text: 'Internals',
-          items: [
-            { text: 'Directory Layout', link: '/reference/directory-layout' },
-            { text: 'Architecture', link: '/reference/architecture' },
-          ],
-        },
-        {
-          text: 'Help',
-          items: [
-            { text: 'Troubleshooting', link: '/troubleshooting' },
-          ],
-        },
-      ],
-      '/troubleshooting': [
-        {
-          text: 'Reference',
-          items: [
-            { text: 'Command Reference', link: '/reference/commands' },
-            { text: 'Configuration', link: '/configuration' },
-          ],
-        },
-        {
-          text: 'Internals',
-          items: [
-            { text: 'Directory Layout', link: '/reference/directory-layout' },
-            { text: 'Architecture', link: '/reference/architecture' },
-          ],
-        },
-        {
-          text: 'Help',
-          items: [
-            { text: 'Troubleshooting', link: '/troubleshooting' },
-          ],
-        },
-      ],
-      '/contributing/': [
-        {
-          text: 'Contributing',
-          items: [
-            { text: 'Building from Source', link: '/contributing/building' },
-            { text: 'Pull Requests', link: '/contributing/pull-requests' },
-          ],
-        },
-      ],
-    },
+    sidebar: SIDEBAR,
+
+    // Pages put their real sections under ### and ####; showing only ## hid most of them.
+    outline: { level: [2, 4] },
 
     socialLinks: [
       { icon: 'github', link: 'https://github.com/gabriel-sousa99/lerd' },
@@ -362,7 +206,7 @@ export default defineConfig({
 
     footer: {
       message: 'Released under the MIT License.',
-      copyright: 'Lerd',
+      copyright: '© 2026 George Dumitrescu',
     },
 
     search: {

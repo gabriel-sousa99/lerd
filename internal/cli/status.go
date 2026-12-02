@@ -16,11 +16,13 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/lifecycle"
 	"github.com/gabriel-sousa99/lerd/internal/nativephp"
 	phpPkg "github.com/gabriel-sousa99/lerd/internal/php"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/services"
 	"github.com/gabriel-sousa99/lerd/internal/tools"
 	lerdUpdate "github.com/gabriel-sousa99/lerd/internal/update"
 	"github.com/gabriel-sousa99/lerd/internal/version"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 	"github.com/spf13/cobra"
 )
 
@@ -28,7 +30,7 @@ func ok2(label string) {
 	fmt.Printf("  %s %s\n", feedback.Green(feedback.GlyphOK), label)
 }
 
-// paused2 reports an idle-suspended worker: stopped on purpose, resumes on the
+// paused2 reports an idle-suspended worker or service: stopped on purpose, resumes on the
 // next request, so it's shown green (healthy) as paused rather than missing.
 func paused2(label string) {
 	fmt.Printf("  %s %s %s\n", feedback.Green(feedback.GlyphOK), label, feedback.Dim("(paused, idle)"))
@@ -194,13 +196,19 @@ func runStatus(_ *cobra.Command, _ []string) error {
 
 	// Nginx
 	fmt.Println("\n[Nginx]")
-	running, _ := podman.ContainerRunning("lerd-nginx")
-	if running {
-		ok2("lerd-nginx container")
+	nginxLabel := "lerd-nginx container"
+	if webserver.OnHost() {
+		nginxLabel = "nginx (host)"
+	}
+	if webserver.Running() {
+		ok2(nginxLabel)
 	} else {
-		fail2("lerd-nginx container",
+		fail2(nginxLabel,
 			"not running",
-			serviceStatusHint("lerd-nginx"))
+			serviceStatusHint(podman.WebServerUnit))
+	}
+	if why := webserver.HeldInContainer(); why != "" {
+		note2("kept off the host", why)
 	}
 
 	// PHP
@@ -232,14 +240,20 @@ func runStatus(_ *cobra.Command, _ []string) error {
 	} else {
 		fail2("lerd-watcher", "not running", serviceStartHint("lerd-watcher"))
 	}
+	if platform.Current.WorkerSupervisor {
+		if services.Mgr.IsActive(services.SupervisorUnit) {
+			ok2(services.SupervisorUnit)
+		} else {
+			fail2(services.SupervisorUnit, "not running, workers are down", serviceStartHint(services.SupervisorUnit))
+		}
+	}
 
 	// Tools — the host binaries lerd manages, against their pinned versions.
 	fmt.Println("\n[Tools]")
 	for _, s := range tools.StatusAll(context.Background()) {
-		if s.Name == "fnm" && cfg.NodeManager() == "nvm" {
-			continue // deliberately absent on nvm-managed setups
-		}
 		switch {
+		case s.External:
+			ok2(strings.TrimSpace(s.Name + " " + s.Installed))
 		case !s.Present:
 			warn2(s.Name, "not installed — run: lerd install")
 		case s.UpdateAvailable:
@@ -264,6 +278,10 @@ func runStatus(_ *cobra.Command, _ []string) error {
 		label := svc
 		if ver := podman.ServiceVersionLabel(podman.InstalledImage(unit)); ver != "" {
 			label = svc + " " + ver
+		}
+		if status == "inactive" && config.ServiceIsIdleSuspended(svc) {
+			paused2(label)
+			continue
 		}
 		switch status {
 		case "active":
@@ -290,11 +308,18 @@ func runStatus(_ *cobra.Command, _ []string) error {
 		if svc.Preset != "" {
 			tag = "[preset]"
 		}
+		if svc.Plugin != "" {
+			tag = "[plugin " + svc.Plugin + "]"
+		}
 		label := svc.Name
 		if ver := podman.ServiceVersionLabel(svc.Image); ver != "" {
 			label = svc.Name + " " + ver
 		}
 		label = label + " " + tag
+		if status == "inactive" && config.ServiceIsIdleSuspended(svc.Name) {
+			paused2(label)
+			continue
+		}
 		switch status {
 		case "active":
 			ok2(label)
@@ -439,7 +464,7 @@ func runStatus(_ *cobra.Command, _ []string) error {
 	// LAN exposure + remote dashboard access
 	fmt.Println("\n[Remote Access]")
 	lanIP, _ := detectPrimaryLANIP()
-	printRemoteAccessStatus(cfg, lanIP)
+	printRemoteAccessStatus(cfg, lanIP, currentLANWideBindSummary(cfg.LAN.Exposed))
 
 	// Update notice
 	if info, _ := lerdUpdate.CachedUpdateCheck(version.Version); info != nil {
@@ -453,14 +478,16 @@ func runStatus(_ *cobra.Command, _ []string) error {
 // printRemoteAccessStatus renders the [Remote Access] section of `lerd status`.
 // Split out from runStatus so it can be tested without mocking podman/DNS/sites.
 // lanIP may be empty — the caller is responsible for detection so tests can
-// inject a deterministic value.
-func printRemoteAccessStatus(cfg *config.GlobalConfig, lanIP string) {
+// inject a deterministic value. wideBind is lanWideBindSummary's finding.
+func printRemoteAccessStatus(cfg *config.GlobalConfig, lanIP, wideBind string) {
 	if cfg.LAN.Exposed {
 		ip := lanIP
 		if ip == "" {
 			ip = "(unknown)"
 		}
 		ok2(fmt.Sprintf("LAN exposure (%s)", ip))
+	} else if wideBind != "" {
+		warn2("LAN exposure", "off, yet "+wideBind+" — "+lanWideBindHint)
 	} else {
 		warn2("LAN exposure", "loopback only — enable with: lerd lan expose")
 	}

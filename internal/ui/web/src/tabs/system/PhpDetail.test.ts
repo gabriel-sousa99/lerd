@@ -81,6 +81,7 @@ describe('PhpDetail', () => {
     sites.set([
       { domain: 'acme.test', php_version: '8.4', fpm_running: true },
       { domain: 'shop.test', php_version: '8.4' },
+      { domain: 'resting.test', php_version: '8.4', paused: true },
       { domain: 'old.test', php_version: '8.3' }
     ]);
     const { container } = render(PhpDetail, { props: { version: '8.4' } });
@@ -157,5 +158,17 @@ describe('PhpDetail', () => {
     render(PhpDetail, { props: { version: '8.4' } });
     await tick();
     expect(screen.queryByText('Ports')).not.toBeNull();
+  });
+
+  // The action reads the pins past their cache and downloads only when they
+  // moved, so it is how you ask whether there is anything. Disabled until an
+  // update was already known, a build replaced without its version changing
+  // could never be taken from here.
+  it('leaves the native update action clickable with nothing known to fetch', async () => {
+    phpRuntimeStore.set('native');
+    render(PhpDetail, { props: { version: '8.4' } });
+    await tick();
+    expect(screen.getByText('Update build').closest('button')).not.toBeDisabled();
+    phpRuntimeStore.set('container');
   });
 });

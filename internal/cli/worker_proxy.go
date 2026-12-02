@@ -9,8 +9,8 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/envfile"
 	"github.com/gabriel-sousa99/lerd/internal/envpass"
 	"github.com/gabriel-sousa99/lerd/internal/freeport"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
 	phpDet "github.com/gabriel-sousa99/lerd/internal/php"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 // regenNginxVhost regenerates the nginx vhost for the site so proxy blocks are updated.
@@ -20,26 +20,22 @@ func regenNginxVhost(siteName, sitePath string) {
 		return
 	}
 
-	// Custom container and host-proxy sites handle proxying through their own
-	// vhost, so the PHP-specific vhost regeneration is not needed.
-	if site.IsCustomContainer() || site.IsHostProxy() {
+	// Host-proxy sites handle proxying through their own vhost, and the FPM
+	// render would give container sites a dead upstream, so they get their own.
+	if site.IsHostProxy() {
+		return
+	}
+	if site.IsCustomContainer() || site.IsFrankenPHP() {
+		if webserver.RegenerateSite(*site) == nil {
+			_ = webserver.Reload()
+		}
 		return
 	}
 
-	phpVer := site.PHPVersion
-	if detected, detErr := phpDet.DetectVersion(sitePath); detErr == nil && detected != "" {
-		phpVer = detected
-	}
-	var vhostErr error
-	if site.Secured {
-		if vhostErr = nginx.GenerateSSLVhost(*site, phpVer); vhostErr == nil {
-			vhostErr = nginx.InstallSSLVhost(site.PrimaryDomain())
-		}
-	} else {
-		vhostErr = nginx.GenerateVhost(*site, phpVer)
-	}
-	if vhostErr == nil {
-		_ = nginx.Reload()
+	serving := *site
+	serving.PHPVersion = phpDet.SiteVersion(sitePath, site.PHPVersion)
+	if webserver.ApplySite(serving) == nil {
+		_ = webserver.Reload()
 	}
 }
 
@@ -77,7 +73,7 @@ func assignWorkerProxyPort(sitePath, envKey string, defaultPort int) int {
 
 	// Scan all sites for all proxy port values to build the used set.
 	for _, s := range reg.Sites {
-		if filepath.Clean(s.Path) == filepath.Clean(sitePath) {
+		if config.SamePath(s.Path, sitePath) {
 			continue
 		}
 		for key := range proxyPortKeys {
@@ -117,16 +113,8 @@ func pinnedWorkerPort(siteName, workerName string, defaultPort int) int {
 				return p
 			}
 		}
-		for name, p := range s.WorkerPorts {
-			if s.Name == siteName && name == workerName {
-				continue
-			}
-			used[p] = true
-		}
-		if s.DevServerPort != 0 {
-			used[s.DevServerPort] = true
-		}
-		for _, p := range s.WorktreeDevPorts {
+		// The worker's own port is unset here, or it was returned above.
+		for _, p := range s.HeldHostPorts() {
 			used[p] = true
 		}
 	}

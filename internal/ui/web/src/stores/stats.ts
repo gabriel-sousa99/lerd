@@ -1,5 +1,6 @@
 import { writable } from 'svelte/store';
 import { apiJson } from '$lib/api';
+import { pollWhileVisible } from '$lib/pollWhileVisible';
 
 export interface ContainerStat {
   name: string;
@@ -7,6 +8,8 @@ export interface ContainerStat {
   mem_bytes: number;
   mem_limit_bytes: number;
   mem_percent: number;
+  // A service container no installed service owns.
+  orphaned?: boolean;
 }
 
 export interface StatsResponse {
@@ -33,9 +36,8 @@ export const statsLoaded = writable<boolean>(false);
 // Must stay below CacheTTL in internal/stats/stats.go, and is mirrored by
 // statsClientPollInterval in internal/ui/stats.go. The endpoint is backed by a
 // ~2s streaming podman stats, so a slower poll misses the cache every time.
-const POLL_INTERVAL_MS = 5000;
+const POLL_INTERVAL_MS = 15000;
 
-let pollTimer: ReturnType<typeof setInterval> | null = null;
 let inflight = false;
 
 export async function loadStats(): Promise<void> {
@@ -54,39 +56,11 @@ export async function loadStats(): Promise<void> {
   }
 }
 
-// startStatsPolling kicks off a 5-second poll loop scoped to dashboard
-// visibility. The Page Visibility API gates polling so a backgrounded tab
-// stops shelling out to podman; the WS pipeline already keeps the rest of
-// the dashboard live, so stats can pause without losing critical signal.
+// startStatsPolling polls every 15s while the dashboard is visible, so a
+// backgrounded tab stops shelling out to podman; the WS pipeline keeps the
+// rest of the dashboard live meanwhile.
 export function startStatsPolling(): () => void {
-  let stopped = false;
-  function tick() {
-    if (stopped) return;
-    if (typeof document !== 'undefined' && document.hidden) return;
-    void loadStats();
-  }
-  // Initial fetch right away so the widget hydrates without waiting 5s.
-  tick();
-  pollTimer = setInterval(tick, POLL_INTERVAL_MS);
-
-  const onVisibility = () => {
-    if (typeof document === 'undefined') return;
-    if (!document.hidden) tick();
-  };
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', onVisibility);
-  }
-
-  return () => {
-    stopped = true;
-    if (pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
-    }
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', onVisibility);
-    }
-  };
+  return pollWhileVisible(() => void loadStats(), POLL_INTERVAL_MS);
 }
 
 export function formatBytes(b: number): string {

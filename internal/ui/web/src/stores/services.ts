@@ -38,6 +38,10 @@ import { pullSize } from '$lib/bytes';
 import { confirmDownload } from './downloadConfirm';
 import { sites } from './sites';
 import { groupByCategory, type CategoryGroup } from '$lib/presetCategories';
+import { announce, serviceStatusChanges } from '$lib/announce';
+import { readNDJSON } from '$lib/ndjson';
+import { definitionLabels } from '$lib/serviceLabels.svelte';
+import { fetchBackupList, fetchBackupText } from '$lib/backups';
 
 // One published port of a service: its container-internal port, its preset
 // default host port, and the current host override (0/undefined = on default).
@@ -49,6 +53,11 @@ export interface ServicePortMapping {
 
 export interface Service {
   name: string;
+  external?: string;
+  external_tools?: string;
+  family?: string;
+  // The name the service is shown under, from its definition.
+  label?: string;
   status: string;
   version?: string;
   env_vars?: Record<string, string>;
@@ -57,6 +66,8 @@ export interface Service {
   connection_url?: string;
   // Host (published) port the service is exposed on; reflects a moved port.
   port?: number;
+  // Hostname nginx serves the service on, when it has one.
+  domain?: string;
   // Published-port override (0/undefined = default), the preset default host
   // port, and the extra published mappings — read by the ports modal.
   published_port?: number;
@@ -70,6 +81,8 @@ export interface Service {
   // True when lerd ships this service as a bundled preset (default-stack or
   // optional). Drives the ports modal's extra-ports affordance.
   preset_owned?: boolean;
+  // The plugin it was installed from; removing that plugin removes it.
+  plugin?: string;
   tunable?: boolean;
   // True for a database engine (mysql/mariadb/postgres/mongo), so the detail
   // view shows its Databases tab.
@@ -80,7 +93,11 @@ export interface Service {
   site_count: number;
   site_domains?: string[];
   pinned?: boolean;
+  // The pinned sites keeping it from sleeping.
+  kept_awake_by?: string[];
   paused?: boolean;
+  // Stopped by idle-suspend; it wakes on the next request or dashboard visit.
+  idle_suspended?: boolean;
   depends_on?: string[];
   // Resolved from the service's preset YAML, so a service predating these
   // fields still renders with the right category, icon and brand colour.
@@ -88,6 +105,7 @@ export interface Service {
   icon?: string;
   color?: string;
   admin_for?: string[];
+  admin_rank?: number;
   // The preset this service came from ("mariadb" for "mariadb-11-8"), matched
   // against another preset's admin_for to find the UI that administers it.
   preset?: string;
@@ -149,6 +167,9 @@ export interface UpdateProgress {
 export const updateProgress = writable<Record<string, UpdateProgress>>({});
 
 export const services = writable<Service[]>([]);
+services.subscribe((list) => {
+  definitionLabels.services = Object.fromEntries(list.filter((s) => s.label).map((s) => [s.name, s.label as string]));
+});
 export const servicesLoaded = writable<boolean>(false);
 
 export async function loadServices() {
@@ -163,8 +184,12 @@ export async function loadServices() {
 
 export function applyServices(data: unknown) {
   if (!Array.isArray(data)) return;
+  const changes = serviceStatusChanges(get(services), data as Service[], isWorker);
   services.set(data as Service[]);
   servicesLoaded.set(true);
+  if (changes.length > 0) {
+    announce(changes.map((c) => `${serviceLabel(c.name)}: ${c.running ? m.common_running() : m.common_stopped()}`).join('. '));
+  }
 }
 
 wsMessage.subscribe((msg) => {
@@ -236,6 +261,10 @@ export async function serviceAction(
   action: ServiceAction,
   opts: { removeData?: boolean } = {}
 ): Promise<boolean> {
+  // A first start fetches the image, so it asks like every other download.
+  if (action === 'start' && !(await confirmDownload(serviceLabel(name), { service: name, action }))) {
+    return false;
+  }
   try {
     const params = new URLSearchParams();
     if (action === 'remove' && opts.removeData) params.set('removeData', 'true');
@@ -426,11 +455,11 @@ function phaseLabel(phase: string): string {
 export async function streamServiceAction(
   name: string,
   action: UpdateAction,
-  opts: { tag?: string; resetData?: boolean } = {}
+  opts: { tag?: string; resetData?: boolean; confirmed?: boolean } = {}
 ): Promise<{ ok: boolean; error?: string }> {
   // Every service action that can pull goes through here, so one confirmation
   // covers update, migrate, rollback and reinstall.
-  if (!(await confirmDownload(serviceLabel(name), { service: name, action, tag: opts.tag || '' }))) {
+  if (!opts.confirmed && !(await confirmDownload(serviceLabel(name), { service: name, action, tag: opts.tag || '' }))) {
     return { ok: false };
   }
 
@@ -447,42 +476,24 @@ export async function streamServiceAction(
       setProgress(name, null);
       return { ok: false, error: 'streaming not supported' };
     }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = '';
     let finalError: string | undefined;
     // A restore the engine complained about is the last thing worth reading, so
     // it outlives the phase that follows it instead of being wiped on success.
     let finalWarning: string | undefined;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let nl: number;
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line) continue;
-        let evt: PhaseEvent;
-        try {
-          evt = JSON.parse(line) as PhaseEvent;
-        } catch {
-          continue;
-        }
-        if (evt.phase === 'error') {
-          finalError = evt.error || m.common_failed();
-          setProgress(name, { phase: 'error', message: finalError, error: true });
-          continue;
-        }
-        if (evt.phase === 'done') continue;
-        if (evt.phase === 'restore_warnings') finalWarning = evt.message || phaseLabel(evt.phase);
-        const message =
-          evt.phase === 'pulling_image' && evt.image
-            ? 'Pulling ' + evt.image + pullSize(evt.bytes)
-            : evt.message || phaseLabel(evt.phase);
-        setProgress(name, { phase: evt.phase, message });
+    await readNDJSON<PhaseEvent>(res.body, (evt) => {
+      if (evt.phase === 'error') {
+        finalError = evt.error || m.common_failed();
+        setProgress(name, { phase: 'error', message: finalError, error: true });
+        return;
       }
-    }
+      if (evt.phase === 'done') return;
+      if (evt.phase === 'restore_warnings') finalWarning = evt.message || phaseLabel(evt.phase);
+      const message =
+        evt.phase === 'pulling_image' && evt.image
+          ? 'Pulling ' + evt.image + pullSize(evt.bytes)
+          : evt.message || phaseLabel(evt.phase);
+      setProgress(name, { phase: evt.phase, message });
+    });
     if (finalError) {
       setTimeout(() => setProgress(name, null), 5000);
     } else if (finalWarning) {
@@ -527,6 +538,28 @@ export async function streamServiceAction(
     setProgress(name, null);
     return { ok: false, error: e instanceof Error ? e.message : 'request failed' };
   }
+}
+
+export interface ServiceUpdateResult {
+  name: string;
+  ok: boolean;
+  error?: string;
+}
+
+// updateServices applies the safe update to each service one at a time, since
+// parallel pulls fight over bandwidth. The caller has already confirmed the batch.
+export async function updateServices(
+  names: string[],
+  onresult?: (result: ServiceUpdateResult) => void
+): Promise<ServiceUpdateResult[]> {
+  const results: ServiceUpdateResult[] = [];
+  for (const name of names) {
+    const { ok, error } = await streamServiceAction(name, 'update', { confirmed: true });
+    const result = ok ? { name, ok } : { name, ok, error };
+    results.push(result);
+    onresult?.(result);
+  }
+  return results;
 }
 
 export interface ServiceConfig {
@@ -656,22 +689,11 @@ export async function saveServiceConfig(
 }
 
 export async function loadServiceTuningBackups(name: string): Promise<LoadTuningBackupsResult> {
-  try {
-    const res = await apiFetch(tuningURL(name) + '/backups');
-    if (!res.ok) {
-      return { ok: false, list: [], error: m.common_backupsLoadFailed({ status: res.status }) };
-    }
-    const list = (await res.json()) as ServiceTuningBackup[];
-    return { ok: true, list: Array.isArray(list) ? list : [] };
-  } catch (e) {
-    return { ok: false, list: [], error: e instanceof Error ? e.message : m.common_requestFailed() };
-  }
+  return fetchBackupList<ServiceTuningBackup>(tuningURL(name) + '/backups');
 }
 
 export async function loadServiceTuningBackupContent(name: string, backupName: string): Promise<string> {
-  const res = await apiFetch(tuningURL(name) + '/backups/' + encodeURIComponent(backupName));
-  if (!res.ok) throw new Error(m.common_backupLoadFailed({ status: res.status }));
-  return await res.text();
+  return fetchBackupText(tuningURL(name) + '/backups/' + encodeURIComponent(backupName));
 }
 
 export async function restoreServiceTuning(
@@ -742,34 +764,50 @@ export function findService(name: string): Service | undefined {
   return get(services).find((s) => s.name === name);
 }
 
+// serviceOpenable reports whether a service's dashboard can be opened: it is
+// running, or idle-suspend put it to sleep and opening the dashboard wakes it.
+export function serviceOpenable(svc: Service): boolean {
+  return svc.status === 'active' || !!svc.idle_suspended;
+}
+
+// Names for presets whose definition may not carry a label yet: a store cache
+// fetched before labels existed, or a lerd ahead of the store it reads.
+const labelFallbacks: Record<string, string> = {
+  phpmyadmin: 'phpMyAdmin',
+  pgadmin: 'pgAdmin',
+  mysql: 'MySQL',
+  postgres: 'PostgreSQL',
+  'postgres-pgvector': 'PostgreSQL + pgvector',
+  'postgres-postgis': 'PostgreSQL + PostGIS',
+  meilisearch: 'Meilisearch',
+  mailpit: 'Mailpit',
+  rustfs: 'RustFS',
+  mongo: 'MongoDB',
+  'mongo-express': 'Mongo Express',
+  'stripe-mock': 'Stripe Mock',
+  elasticsearch: 'Elasticsearch',
+  elasticvue: 'Elasticvue',
+  memcached: 'Memcached',
+  rabbitmq: 'RabbitMQ',
+  valkey: 'Valkey',
+  typesense: 'Typesense',
+  'typesense-dashboard': 'Typesense Dashboard'
+};
+
+// serviceLabel is the name lerd shows a service under: the label its definition
+// carries, else a known name, else its name capitalized, with a versioned
+// instance (mysql-5-7) named after its family.
 export function serviceLabel(name: string): string {
-  const overrides: Record<string, string> = {
-    phpmyadmin: 'phpMyAdmin',
-    pgadmin: 'pgAdmin',
-    mysql: 'MySQL',
-    postgres: 'PostgreSQL',
-    'postgres-pgvector': 'PostgreSQL + pgvector',
-    'postgres-postgis': 'PostgreSQL + PostGIS',
-    meilisearch: 'Meilisearch',
-    mailpit: 'Mailpit',
-    rustfs: 'RustFS',
-    mongo: 'MongoDB',
-    'mongo-express': 'Mongo Express',
-    'stripe-mock': 'Stripe Mock',
-    elasticsearch: 'Elasticsearch',
-    elasticvue: 'Elasticvue',
-    memcached: 'Memcached',
-    rabbitmq: 'RabbitMQ',
-    valkey: 'Valkey',
-    typesense: 'Typesense',
-    'typesense-dashboard': 'Typesense Dashboard'
-  };
-  if (overrides[name]) return overrides[name];
-  // Versioned variants like "mysql-5-7"; show the family label.
+  const label = definitionLabels.services[name] || definitionLabels.presets[name];
+  if (label) return label;
   const m = name.match(/^([a-z][a-z0-9]*?)-(\d[\w-]*)$/);
-  if (m && overrides[m[1]]) return overrides[m[1]];
-  if (m) return capitalize(m[1]);
-  return capitalize(name);
+  const family = m ? m[1] : name;
+  return labelFallbacks[name] || labelFallbacks[family] || capitalize(family);
+}
+
+// "1 update" or "3 updates": the one/many pair is how these messages pluralise.
+export function updatesLabel(count: number): string {
+  return count === 1 ? m.dashboard_services_update({ count }) : m.dashboard_services_updates({ count });
 }
 
 function capitalize(s: string): string {

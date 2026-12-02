@@ -21,7 +21,7 @@ This page walks through the full setup so the laptop can browse `https://myapp.t
 └────────────────────────────────┘         └────────────────────────────────┘
 ```
 
-The server runs lerd normally: containers, watcher, dnsmasq, nginx, certs. The laptop forwards `.test` queries to the server's dnsmasq and trusts the server's mkcert root CA. After that, every site you create on the server is reachable from the laptop with no laptop-side action.
+The server runs lerd normally: containers, watcher, lerd-dns, nginx, certs. The laptop forwards `.test` queries to the server's lerd-dns and trusts the server's mkcert root CA. After that, every site you create on the server is reachable from the laptop with no laptop-side action.
 
 ## Server-side setup
 
@@ -51,7 +51,7 @@ The laptop needs to reach:
 |---|---|---|
 | 80 | TCP | nginx (HTTP) |
 | 443 | TCP | nginx (HTTPS) |
-| 5300 | UDP + TCP | lerd dnsmasq |
+| 5300 | UDP + TCP | lerd-dns |
 | 7073 | TCP | lerd dashboard + remote-setup endpoint |
 
 For `ufw`:
@@ -86,10 +86,23 @@ This single command:
   devices. Managed databases, caches, and mail services remain loopback-only
   unless you explicitly enable their LAN access.
 - Restarts `lerd-nginx` so the new bind takes effect.
-- Updates the dnsmasq config so `.test` queries return the server's auto-detected LAN IP instead of `127.0.0.1`, and starts the userspace `lerd-dns-forwarder.service` that bridges `LAN-IP:5300` to `127.0.0.1:5300` (rootless pasta cannot accept LAN-side traffic on its own).
+- Updates the lerd-dns config so `.test` queries return the server's auto-detected LAN IP instead of `127.0.0.1` (see [How the LAN IP is picked](#how-the-lan-ip-is-picked)), and starts the userspace `lerd-dns-forwarder.service` that bridges `LAN-IP:5300` to `127.0.0.1:5300` (rootless pasta cannot accept LAN-side traffic on its own).
 - Persists `lan.exposed: true` in `~/.config/lerd/config.yaml` so reboots and reinstalls restore the exposed state.
 
 Reverse with `lerd lan:unexpose` (also revokes any outstanding remote-setup code). Inspect the current state with `lerd lan:status`.
+
+While LAN exposure is on, port 80 answers the whole network, so `http://lerd.localhost` no longer counts as local by itself on Linux. The first time a browser opens it, lerd sends it once through `http://127.0.0.1:7073`, which only this machine can reach, and sets a cookie on `lerd.localhost` that marks the browser as local until lerd-ui restarts. The address bar stays on `lerd.localhost`, and the browser lands back on the page it asked for, as long as that is a path on `lerd.localhost` itself; a return address pointing anywhere else, including a path with a backslash, tab or line break in it that a browser could read as another host, lands on the dashboard root instead. A backslash in the query string is kept. A device on the network that sends `Host: lerd.localhost` never gets that cookie, so it gets nothing beyond what the remote-control password allows on port 7073.
+
+!!! note "macOS: how 80 and 443 stay on loopback"
+    On macOS, gvproxy publishes container ports as your user, and macOS only lets root bind a single address below port 1024. So while LAN exposure is off, `lerd install` publishes `lerd-nginx` on `127.0.0.1:17080` and `127.0.0.1:17443` and adds a launchd job for each of 80 and 443 (`/Library/LaunchDaemons/com.lerd.port-forward-80.plist` and `-443.plist`). launchd holds ports 80 and 443 from boot and starts a small relay, `lerd port-forward`, as your user on the first connection, which passes traffic to nginx's ports. The relay serves connections from the network only while LAN exposure is on, and closes them otherwise, so a port scan from another device sees 80 and 443 open but gets nothing back. No lerd code runs as root, `lerd start`, `lerd stop` and `lerd lan:expose` need no password, and `lerd uninstall` removes both jobs. Without them, nginx falls back to 80 and 443 on every interface, and `lerd lan:status`, `lerd status` and `lerd doctor` warn that devices on the same network can reach your sites. The dashboard at `lerd.localhost` then asks the browser to prove it is local, as it does while LAN exposure is on, so those devices still cannot reach it.
+
+    `lerd install` checks that a loopback connection to 80 and 443 really reaches nginx through the jobs, and when it does not, usually because another program already listens on port 80 or 443, takes them back out so nginx stays on 80 and 443 with the same warning. Stop that program and run `lerd install` again.
+
+    lerd 1.39.1 and 1.39.2 used a pf rule (the `com.apple/lerd` anchor) for this instead, which also turned iCloud Private Relay off while it was loaded. `lerd start` keeps re-loading that rule until you run `lerd install` once, which removes it, along with its `/etc/sudoers.d/lerd-pf` grant, and installs the launchd jobs.
+
+#### How the LAN IP is picked
+
+lerd asks the kernel which local address it would use to reach the internet. When a VPN holds the default route (Cloudflare WARP in Traffic and DNS mode, WireGuard, OpenVPN, AnyConnect, ProtonVPN, Mullvad), that address belongs to the tunnel and nothing on the LAN can reach it, so lerd skips it and uses the first private address on a physical interface (Wi-Fi or Ethernet) instead. A tunnel is recognised by its interface name (`utun*`, `tun*`, `wg*`, `cscotun*`, `proton*`, `mullvad*`, `CloudflareWARP`, ...) or by the point-to-point flag every tunnel carries. The IPv6 answer follows the same rule, and when the only global IPv6 left is on the tunnel lerd publishes no AAAA record. The VPN can stay on while you work: `.test` keeps resolving to the LAN address.
 
 #### Optional: expose managed services
 
@@ -139,7 +152,7 @@ Ensuring lerd is exposed on the LAN...
   • Rewriting container quadlets
   • Restarting lerd-nginx
   • Detecting primary LAN IP
-  • Updating dnsmasq config (.test to 192.168.1.42)
+  • Updating lerd-dns config (.test to 192.168.1.42)
   • Restarting lerd-dns
   • Installing lerd-dns-forwarder.service
   • Starting lerd-dns-forwarder
@@ -217,7 +230,7 @@ The lerd dashboard is now also reachable at `http://<server-lan-ip>:7073` from t
 
 ### `.test` resolves but the browser hits localhost
 
-You skipped step 4 (`lerd lan:expose`) on the server, so the dnsmasq config is still answering `127.0.0.1`. Re-run `lerd lan:expose`, then re-run `lerd remote-setup` and the curl one-liner.
+You skipped step 4 (`lerd lan:expose`) on the server, so lerd-dns is still answering `127.0.0.1`. Re-run `lerd lan:expose`, then re-run `lerd remote-setup` and the curl one-liner.
 
 ### `.test` stopped resolving after the server moved networks
 
@@ -257,10 +270,10 @@ If you can't or don't want to use the `/api/remote-setup` endpoint, every step i
 
 ### Install mkcert and trust the server's CA
 
-On the server:
+On the server (on macOS the default is `~/Library/Application Support/mkcert` instead):
 
 ```bash
-cat $(mkcert -CAROOT)/rootCA.pem | base64
+cat "${CAROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/mkcert}/rootCA.pem" | base64
 # scp the file or paste the base64 into the laptop's terminal
 ```
 
@@ -328,7 +341,7 @@ Loopback (`127.0.0.1`, `::1`) always bypasses both checks, you can never lock yo
 To open the dashboard up to LAN clients you need both flags on:
 
 ```bash
-lerd lan:expose          # 1. flip nginx to LAN, set up dnsmasq forwarder
+lerd lan:expose          # 1. flip nginx to LAN, set up the DNS forwarder
 lerd remote-control on   # 2. set the Basic auth credentials
 # Username: george         (defaults to $USER, override with --user)
 # Password: ********
@@ -340,7 +353,7 @@ The password is bcrypt-hashed (default cost) and stored in `~/.config/lerd/confi
 
 ### Host actions stay local by default
 
-An authenticated remote session drives the dashboard, but the actions that reach the host itself are held back: reading a site's raw `.env` (app key, database credentials, tokens), browsing the filesystem, linking arbitrary paths as sites, dropping or exporting databases, opening a terminal, replacing tooling on the host's PATH, and shutting lerd down. A remote client asking for one of those gets 403 even with valid credentials, and the dashboard hides the controls that map to them.
+An authenticated remote session drives the dashboard, but the actions that reach the host itself are held back: reading a site's raw `.env` (app key, database credentials, tokens), browsing the filesystem, linking arbitrary paths as sites, dropping or exporting databases, fetching, pulling, pushing or switching a site's git branch (which use your git credentials and run installs and migrations), opening a terminal, replacing tooling on the host's PATH, and shutting lerd down. A remote client asking for one of those gets 403 even with valid credentials, and the dashboard hides the controls that map to them.
 
 Opt in when you want the full thing from another device:
 
@@ -391,7 +404,7 @@ Once the dashboard is exposed and credentials are set, the **Remote dashboard ac
   Host actions are local-only by default for this reason. With the opt-in on,
   anyone who guesses or obtains the dashboard password can read every site's
   `.env`, browse the filesystem and run commands on the machine.
-- **`lerd lan:expose` makes your dnsmasq an open recursive resolver for anyone on the LAN.** Lock down with firewall rules to your subnet, not 0.0.0.0/0.
+- **`lerd lan:expose` makes lerd-dns an open recursive resolver for anyone on the LAN.** Lock down with firewall rules to your subnet, not 0.0.0.0/0.
 - **The mkcert root CA has authority over any HTTPS site on the trusting machine.** Only install the CA on devices you own. Treat the private key (which never leaves the server) as a high-value secret.
 - **The `/api/remote-setup` endpoint hands out the public CA to anyone who can pass the source-IP and code checks.** Don't share active codes.
 - **`lerd remote-control on` uses HTTP, not HTTPS.** The Basic auth credentials travel in plaintext on the LAN. Use only on networks you trust. The dashboard does not currently support HTTPS for itself; if you need TLS, run lerd behind a reverse proxy that terminates HTTPS.

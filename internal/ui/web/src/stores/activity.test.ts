@@ -24,6 +24,14 @@ function unhealthy(unit: string, site: string, worker: string): UnhealthyWorker 
 }
 
 describe('diffSitesEvents', () => {
+  it('stays quiet about sites streaming mode hides or brings back', () => {
+    const hidden = site('secret.test', { hidden_while_streaming: true });
+    const shown = site('shop.test');
+    const before = new Map([hidden, shown].map((s) => [s.domain, s]));
+    expect(diffSitesEvents(before, [shown])).toEqual([]);
+    expect(diffSitesEvents(new Map([[shown.domain, shown]]), [shown, hidden])).toEqual([]);
+  });
+
   it('returns empty when prev is null (initial hydration is silent)', () => {
     expect(diffSitesEvents(null, [site('a.test')])).toEqual([]);
   });
@@ -113,6 +121,22 @@ describe('diffServicesEvents', () => {
     expect(diffServicesEvents(prev, [service('mysql', { status: 'active' })])).toEqual([
       { kind: 'service_active', subject: 'mysql' }
     ]);
+  });
+
+  it('says a service idle-suspend stopped went to sleep, and woke up when it returns', () => {
+    const up = service('mysql', { status: 'active' });
+    const asleep = service('mysql', { status: 'inactive', idle_suspended: true });
+    expect(diffServicesEvents(new Map([['mysql', up]]), [asleep])).toEqual([
+      { kind: 'service_slept', subject: 'mysql' }
+    ]);
+    expect(diffServicesEvents(new Map([['mysql', asleep]]), [up])).toEqual([
+      { kind: 'service_woke', subject: 'mysql' }
+    ]);
+  });
+
+  it('logs one stop, not one per state the unit passes through', () => {
+    const prev = new Map([['soketi', service('soketi', { status: 'deactivating' })]]);
+    expect(diffServicesEvents(prev, [service('soketi', { status: 'inactive' })])).toEqual([]);
   });
 
   it('emits service_update when update_available goes false → true', () => {

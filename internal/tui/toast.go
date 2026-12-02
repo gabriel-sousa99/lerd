@@ -1,8 +1,6 @@
 package tui
 
 import (
-	"fmt"
-	"image/color"
 	"strings"
 	"time"
 
@@ -127,18 +125,6 @@ func (m *Model) enqueueToastForResult(r ActionResult) {
 	m.enqueueToast(toastSuccess, r.Summary, "")
 }
 
-// renderToasts returns the right-aligned stack of toast banners to insert
-// above the footer. Empty string when no toasts are active so the caller
-// can skip the section entirely.
-func (m *Model) renderToasts(width int) string {
-	if len(m.toasts) == 0 {
-		return ""
-	}
-	// Right-align the raw stack within the full width. Used by the modal
-	// path, which stacks toasts as a section rather than compositing them.
-	return lipgloss.PlaceHorizontal(width, lipgloss.Right, m.toastStack())
-}
-
 // toastStack returns the raw toast boxes joined vertically with no horizontal
 // placement, so the overlay compositor can anchor each line to the right edge
 // itself without painting full-width blank rows over the content beneath.
@@ -172,12 +158,10 @@ func renderToastBox(t toast) string {
 		contents = line1 + "\n" + body
 	}
 
-	style := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(toastBorderColor(t.kind)).
-		Padding(0, 1).
-		MaxWidth(maxToastWidth)
-	return style.Render(contents)
+	// A raised surface with padding instead of a border, like the other
+	// overlays; the severity dot carries the colour the border used to.
+	style := lipgloss.NewStyle().Padding(1, 2).MaxWidth(maxToastWidth)
+	return surfaceBox(style.Render(contents), surf.s4)
 }
 
 // toastDot returns the coloured glyph that identifies the toast's
@@ -192,26 +176,4 @@ func toastDot(k toastKind) string {
 	default:
 		return runningStyle.Render("●")
 	}
-}
-
-func toastBorderColor(k toastKind) color.Color {
-	switch k {
-	case toastFail:
-		return colFailing
-	case toastWarn:
-		return colPaused
-	default:
-		return colRunning
-	}
-}
-
-// firstLineTitle abbreviates a summary when it would otherwise overflow
-// the toast width. Currently unused but kept for the wider-summary case
-// (e.g. multi-line CLI output). Truncates at maxToastWidth-8 to leave
-// room for the dot + " · d dismiss" suffix.
-func firstLineTitle(s string) string {
-	if len(s) <= maxToastWidth-8 {
-		return s
-	}
-	return fmt.Sprintf("%s…", s[:maxToastWidth-9])
 }

@@ -1,9 +1,13 @@
 <script lang="ts">
   import DetailPanel from '$components/DetailPanel.svelte';
+  import DetailHeader from '$components/DetailHeader.svelte';
+  import DetailButton from '$components/DetailButton.svelte';
   import PhpDetail from './PhpDetail.svelte';
   import PhpVersionCard from './PhpVersionCard.svelte';
-  import { phpVersions } from '$stores/phpVersions';
+  import PhpUpdateModal from '$components/PhpUpdateModal.svelte';
+  import { phpVersions, phpVersionsLoaded } from '$stores/phpVersions';
   import { status } from '$stores/status';
+  import { accessMode } from '$stores/accessMode';
   import { sitesByPhp } from '$stores/sites';
   import { routeRest, goToTab } from '$stores/route';
   import { openPhpAddModal } from '$stores/modals';
@@ -53,6 +57,7 @@
   // back AND realign the URL — otherwise the hash keeps pointing at the
   // removed version while the page shows the fallback.
   $effect(() => {
+    if (!$phpVersionsLoaded) return;
     if (!active || !$phpVersions.includes(active)) {
       const next = pickInitial();
       if (next && next !== active) {
@@ -72,39 +77,51 @@
   }
 
   const fpmFor = (v: string) => $status.php_fpms.find((f) => f.version === v);
+
+  const outdated = $derived($status.php_fpms.filter((f) => f.update_available).map((f) => f.version));
+  // What was outdated when the dialog opened, null while it is closed.
+  let updateBatch = $state<string[] | null>(null);
 </script>
 
 <DetailPanel>
-  <div class="bg-gray-50/60 dark:bg-white/[0.02] border-b border-gray-100 dark:border-lerd-border shrink-0">
-    <div class="flex items-stretch gap-3 px-3 py-3 overflow-x-auto snap-x">
-      {#each ordered as v (v)}
-        <PhpVersionCard
-          version={v}
-          patch={fpmFor(v)?.patch}
-          running={fpmFor(v)?.running ?? false}
-          isDefault={v === phpDefault}
-          updateAvailable={fpmFor(v)?.update_available ?? false}
-          prerelease={($status.prerelease_php_versions || []).includes(v)}
-          selected={v === active}
-          onselect={() => pickVersion(v)}
-        />
-      {/each}
-      <button
-        type="button"
-        onclick={() => openPhpAddModal()}
-        class="shrink-0 w-24 snap-start flex flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed border-gray-200 dark:border-lerd-border text-gray-400 hover:text-lerd-red hover:border-lerd-red hover:bg-lerd-red/5 transition-colors"
-        title={m.system_php_add()}
-        aria-label={m.system_php_add()}
-      >
-        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" />
-        </svg>
-        <span class="text-xs font-medium">{m.system_php_add()}</span>
-      </button>
-    </div>
+  <DetailHeader title="PHP">
+    {#snippet trailing()}
+      <div class="flex items-center gap-2">
+        {#if outdated.length > 0 && $accessMode.localControl}
+          <DetailButton tone="success" onclick={() => (updateBatch = [...outdated])}>{m.services_updateAll()}</DetailButton>
+        {/if}
+        <DetailButton onclick={() => openPhpAddModal()} title={m.system_php_addHint()}>
+          {#snippet icon()}
+            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" />
+            </svg>
+          {/snippet}
+          {m.system_php_add()}
+        </DetailButton>
+      </div>
+    {/snippet}
+  </DetailHeader>
+
+  <div class="shrink-0 flex items-center gap-2 px-3 pt-3 overflow-x-auto">
+    {#each ordered as v (v)}
+      <PhpVersionCard
+        version={v}
+        patch={fpmFor(v)?.patch}
+        running={fpmFor(v)?.running ?? false}
+        isDefault={v === phpDefault}
+        updateAvailable={fpmFor(v)?.update_available ?? false}
+        prerelease={($status.prerelease_php_versions || []).includes(v)}
+        selected={v === active}
+        onselect={() => pickVersion(v)}
+      />
+    {/each}
   </div>
 
   {#if active}
     <PhpDetail version={active} />
   {/if}
 </DetailPanel>
+
+{#if updateBatch}
+  <PhpUpdateModal versions={updateBatch} onclose={() => (updateBatch = null)} />
+{/if}

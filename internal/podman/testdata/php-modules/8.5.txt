@@ -31,12 +31,14 @@ mongodb
 mysqli
 mysqlnd
 oci8
+odbc
 openssl
 pcntl
 pcov
 pcre
 PDO
 pdo_mysql
+PDO_ODBC
 pdo_pgsql
 pdo_sqlite
 Phar
@@ -71,5 +73,3 @@ zlib
 
 [Zend Modules]
 Xdebug
-Zend OPcache
-

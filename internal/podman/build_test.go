@@ -257,6 +257,17 @@ func TestBuildCustomExtRuntimeDeps_DedupsAcrossExts(t *testing.T) {
 	}
 }
 
+// amqp links librabbitmq, which the base image lacks, so `lerd php:ext add amqp`
+// must build and run without the user knowing to pass --apk-deps.
+func TestCustomExtBlocks_AmqpNeedsRabbitmqC(t *testing.T) {
+	if block := buildCustomExtBlock("8.4", []string{"amqp"}, nil); !strings.Contains(block, "rabbitmq-c-dev") {
+		t.Errorf("builder block must install rabbitmq-c-dev for amqp:\n%s", block)
+	}
+	if runtime := buildCustomExtRuntimeDeps("8.4", []string{"amqp"}, nil); !strings.Contains(runtime, "rabbitmq-c-dev") {
+		t.Errorf("runtime block must install rabbitmq-c-dev for amqp, got: %q", runtime)
+	}
+}
+
 func TestApkDepsForExt_Dedup(t *testing.T) {
 	got := apkDepsForExt("imap", map[string][]string{"imap": {" krb5-dev ", "extra", "", "imap-dev"}})
 	want := []string{"imap-dev", "krb5-dev", "openssl-dev", "c-client", "extra"}
@@ -309,6 +320,28 @@ func TestPhpFpmContainerfile_RuntimeIncludesGit(t *testing.T) {
 	if !strings.Contains(runtime, "\n        git \\\n") {
 		t.Errorf("runtime stage must apk add git so composer can clone VCS repos:\n%s", runtime)
 	}
+}
+
+// The base image's docker.conf sends the pool access log to stderr, which
+// journald records at priority err, so every 200 reads as an error (#2151).
+func TestPhpFpmContainerfile_DisablesPoolAccessLog(t *testing.T) {
+	tmpl, err := GetQuadletTemplate("lerd-php-fpm.Containerfile")
+	if err != nil {
+		t.Fatalf("read containerfile: %v", err)
+	}
+	_, runtime, ok := strings.Cut(tmpl, "# ── Runtime stage")
+	if !ok {
+		t.Fatal("runtime stage marker missing from Containerfile")
+	}
+	for _, line := range strings.Split(runtime, "\n") {
+		if strings.HasPrefix(line, "RUN printf") && strings.HasSuffix(line, "> /usr/local/etc/php-fpm.d/zz-lerd.conf") {
+			if !strings.Contains(line, `\naccess.log=/dev/null\n`) {
+				t.Errorf("zz-lerd.conf must set access.log=/dev/null to override docker.conf's stderr access log:\n%s", line)
+			}
+			return
+		}
+	}
+	t.Fatal("runtime stage no longer writes zz-lerd.conf")
 }
 
 // ext/ftp compiles FTPS in only when OpenSSL was configured; a phpize build
@@ -694,5 +727,23 @@ func TestNeedsFPMRebuild_IgnoresVersionsOutsideTheGivenSet(t *testing.T) {
 	// It still has to be caught when it is one of the versions install builds.
 	if !NeedsFPMRebuild([]string{"8.4", "8.6"}) {
 		t.Error("a stale image inside the set must still force a rebuild")
+	}
+}
+
+// Chromium trusts the NSS database under HOME=/root, not the system store, so an
+// image with chromium imports lerd's CA there too, after the system store has it.
+func TestMkcertTrustBlock(t *testing.T) {
+	plain := mkcertTrustBlock([]string{"imagemagick"})
+	if !strings.Contains(plain, "update-ca-certificates") || strings.Contains(plain, "certutil") {
+		t.Fatalf("without chromium:\n%s", plain)
+	}
+	withChromium := mkcertTrustBlock([]string{"chromium", "xvfb"})
+	for _, want := range []string{"nss-tools", "-d sql:/root/.pki/nssdb -N --empty-password", `-A -t "C,," -n lerd-mkcert -i /usr/local/share/ca-certificates/mkcert-ca.crt`} {
+		if !strings.Contains(withChromium, want) {
+			t.Errorf("with chromium, missing %q in:\n%s", want, withChromium)
+		}
+	}
+	if strings.Index(withChromium, "update-ca-certificates") > strings.Index(withChromium, "certutil") {
+		t.Error("the NSS import must come after the CA file is in place")
 	}
 }

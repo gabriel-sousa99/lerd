@@ -1,6 +1,7 @@
-import { render } from '@testing-library/svelte';
+import { render, within } from '@testing-library/svelte';
 import { describe, it, expect } from 'vitest';
 import SiteIndicators from './SiteIndicators.svelte';
+import { idleEnabled } from '$stores/idle';
 import type { Site } from '$stores/sites';
 
 // The moon path is distinctive enough to detect "is the sleep indicator shown".
@@ -73,5 +74,119 @@ describe('SiteIndicators share badges', () => {
   it('shows nothing for a site that is not shared', () => {
     const { queryByTitle } = render(SiteIndicators, { props: { site: site({}) } });
     expect(queryByTitle(/^Shared/)).not.toBeInTheDocument();
+  });
+});
+
+describe('SiteIndicators for screen readers', () => {
+  it('names the sharing icons instead of hiding them in a tooltip', () => {
+    const { getByRole } = render(SiteIndicators, {
+      props: { site: site({ tunnel_url: 'https://x.example', lan_share_url: 'http://192.168.1.2:8000' }) }
+    });
+    expect(getByRole('img', { name: /^Shared publicly/ })).toBeInTheDocument();
+    expect(getByRole('img', { name: /^Shared on your network/ })).toBeInTheDocument();
+  });
+
+  it('says a worker is failing', () => {
+    const { getByRole } = render(SiteIndicators, {
+      props: { site: site({ has_queue_worker: true, queue_failing: true } as Partial<Site>) }
+    });
+    expect(getByRole('img', { name: /fail/i })).toBeInTheDocument();
+  });
+
+  it('says how many workers are running', () => {
+    const { getByRole } = render(SiteIndicators, {
+      props: { site: site({ queue_running: true, schedule_running: true }) }
+    });
+    expect(getByRole('img', { name: '2 workers running: Queue worker, Scheduler' })).toBeInTheDocument();
+  });
+
+  it('says the site is asleep', () => {
+    const { getByRole } = render(SiteIndicators, {
+      props: { site: site({ idle_suspended: true, idle_suspended_workers: ['queue'] }) }
+    });
+    expect(getByRole('img', { name: /^Workers suspended/ })).toBeInTheDocument();
+  });
+
+  it('names the workers a sleeping site suspended', () => {
+    const { getByRole } = render(SiteIndicators, {
+      props: { site: site({ idle_suspended: true, idle_suspended_workers: ['queue', 'schedule'] }) }
+    });
+    expect(getByRole('img', { name: /^Workers suspended.* Queue worker, Scheduler$/ })).toBeInTheDocument();
+  });
+});
+
+describe('SiteIndicators pinned coffee', () => {
+  const PINNED = 'Pinned, never idle-suspended';
+
+  it('shows the coffee for a pinned site and not for others', () => {
+    idleEnabled.set(true);
+    const pinned = render(SiteIndicators, { props: { site: site({ pinned: true, queue_running: true }) } });
+    expect(pinned.getByRole('img', { name: PINNED })).toBeInTheDocument();
+    const plain = render(SiteIndicators, { props: { site: site({ queue_running: true }) } });
+    expect(within(plain.container).queryByRole('img', { name: PINNED })).toBeNull();
+  });
+
+  // The same cup the site page shows: green, explained by lerd's tooltip on hover.
+  it('explains the coffee on hover the way the site page does', () => {
+    idleEnabled.set(true);
+    const { getByRole } = render(SiteIndicators, { props: { site: site({ pinned: true }) } });
+    const cup = getByRole('img', { name: PINNED });
+    expect(cup).not.toHaveAttribute('title');
+    expect(cup).toHaveClass('text-emerald-500');
+    cup.dispatchEvent(new MouseEvent('mouseenter'));
+    expect(document.querySelector('[role="tooltip"]')?.textContent).toBe(PINNED);
+    cup.dispatchEvent(new MouseEvent('mouseleave'));
+  });
+
+  // Like a stopped service's cup, a paused site's goes gray.
+  it('grays the coffee on a paused site', () => {
+    idleEnabled.set(true);
+    const { getByRole } = render(SiteIndicators, { props: { site: site({ pinned: true, paused: true }) } });
+    const cup = getByRole('img', { name: PINNED });
+    expect(cup).toHaveClass('text-gray-400');
+    expect(cup).not.toHaveClass('text-emerald-500');
+  });
+
+  it('hides the coffee while idle-suspend is off', () => {
+    idleEnabled.set(false);
+    const { queryByRole } = render(SiteIndicators, { props: { site: site({ pinned: true }) } });
+    expect(queryByRole('img', { name: PINNED })).toBeNull();
+  });
+});
+
+// The tooltip each worker dot shows on hover, in row order.
+function dotTooltips(container: HTMLElement): string[] {
+  const group = container.querySelector('[aria-label*="workers running"], [aria-label^="Workers suspended"]');
+  const dots = Array.from(group!.querySelectorAll('.rounded-full')).map((d) => d.parentElement!);
+  return dots.map((dot) => {
+    dot.dispatchEvent(new MouseEvent('mouseenter'));
+    const text = document.querySelector('[role="tooltip"]')?.textContent ?? '';
+    dot.dispatchEvent(new MouseEvent('mouseleave'));
+    return text;
+  });
+}
+
+describe('SiteIndicators worker tooltips', () => {
+  it('names each running worker on its own dot', () => {
+    const { container } = render(SiteIndicators, {
+      props: { site: site({ queue_running: true, schedule_running: true }) }
+    });
+    expect(dotTooltips(container)).toEqual(['Queue worker', 'Scheduler']);
+  });
+
+  it('uses the framework label for a framework worker', () => {
+    const { container } = render(SiteIndicators, {
+      props: {
+        site: site({ framework_workers: [{ name: 'pulse', label: 'Pulse', running: true }] } as Partial<Site>)
+      }
+    });
+    expect(dotTooltips(container)).toEqual(['Pulse']);
+  });
+
+  it('names the suspended workers while the site sleeps', () => {
+    const { container } = render(SiteIndicators, {
+      props: { site: site({ idle_suspended: true, idle_suspended_workers: ['queue', 'schedule'] }) }
+    });
+    expect(dotTooltips(container)).toEqual(['Queue worker', 'Scheduler']);
   });
 });

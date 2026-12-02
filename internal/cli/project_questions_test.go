@@ -163,6 +163,31 @@ func TestSaveProjectAnswersKeepsSQLiteOutOfServices(t *testing.T) {
 }
 
 // The dev-server answers write the proxy section link reads, port included.
+// Ticking a service asks for it, so link must not skip it as removed and leave
+// .env wired to a container that never comes up. Others stay removed.
+func TestSaveProjectAnswersBringsBackAPickedRemovedService(t *testing.T) {
+	isolateSetupPlan(t)
+	for _, name := range []string{"mailpit", "redis"} {
+		if err := config.SetServiceRemoved(name, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dir := t.TempDir()
+	writePlanFixture(t, dir, map[string]string{"composer.json": `{"require":{}}`})
+
+	if err := SaveProjectAnswers(dir, ProjectAnswers{Kind: ProjectKindPHP, Services: []string{"mailpit"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if config.ServiceIsRemoved("mailpit") {
+		t.Error("mailpit was picked but is still marked removed")
+	}
+	if !config.ServiceIsRemoved("redis") {
+		t.Error("redis was not picked and should stay removed")
+	}
+}
+
 func TestSaveProjectAnswersWritesProxyConfig(t *testing.T) {
 	isolateSetupPlan(t)
 	dir := t.TempDir()
@@ -286,6 +311,36 @@ func TestProjectConfigFromAnswersKeepsThePinWhereTheQuestionIsNotAsked(t *testin
 		}
 		if cfg.NodeVersion != "22" {
 			t.Errorf("%s: node_version = %q, want the pin kept", a.Kind, cfg.NodeVersion)
+		}
+	}
+}
+
+// app_name is never asked about, so reconfiguring a project from the dashboard
+// must not drop the name it carries. Saved and read back so the key survives
+// the file too, not only the struct.
+func TestProjectConfigFromAnswersKeepsTheAppName(t *testing.T) {
+	setNodeManaged(t, false)
+	defaults := &config.ProjectConfig{AppName: "Shop"}
+
+	for _, a := range []ProjectAnswers{
+		{Kind: ProjectKindPHP, PHPVersion: "8.3"},
+		{Kind: ProjectKindProxy, ProxyCommand: "npm run dev", ProxyPort: 5173},
+		{Kind: ProjectKindContainer, ContainerPort: 8080},
+	} {
+		dir := t.TempDir()
+		cfg, err := projectConfigFromAnswers(dir, defaults, a, true)
+		if err != nil {
+			t.Fatalf("%s: %v", a.Kind, err)
+		}
+		if err := config.SaveProjectConfig(dir, cfg); err != nil {
+			t.Fatalf("%s: save: %v", a.Kind, err)
+		}
+		got, err := config.LoadProjectConfig(dir)
+		if err != nil {
+			t.Fatalf("%s: load: %v", a.Kind, err)
+		}
+		if got.AppName != "Shop" {
+			t.Errorf("%s: app_name = %q, want the name kept", a.Kind, got.AppName)
 		}
 	}
 }

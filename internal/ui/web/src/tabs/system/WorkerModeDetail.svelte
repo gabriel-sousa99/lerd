@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DetailHeader from '$components/DetailHeader.svelte';
   import { onMount } from 'svelte';
   import {
     workerExecMode,
@@ -81,21 +82,24 @@
         return m.system_workerMode_apply_running();
     }
   }
+  // back is off when the PHP runtime's header above already carries it.
+  let { back = true }: { back?: boolean } = $props();
 </script>
 
 {#if $workerModeApplies}
   <div>
-    <div class="flex flex-wrap items-center justify-between gap-y-2 p-3 border-b border-gray-100 dark:border-lerd-border">
-      <span class="font-semibold text-gray-900 dark:text-white text-base">{m.system_workerMode_title()}</span>
+    <DetailHeader title={m.system_workerMode_title()} {back}>
+      {#snippet trailing()}
       <span
         class="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-full {$workerExecMode === 'container'
           ? 'bg-sky-100 dark:bg-sky-500/10 text-sky-700 dark:text-sky-400'
-          : 'bg-emerald-100 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-500'}"
+          : 'bg-emerald-100 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'}"
       >
         <span class="w-1.5 h-1.5 rounded-full {$workerExecMode === 'container' ? 'bg-sky-500' : 'bg-emerald-500'}"></span>
         {$workerExecMode === 'container' ? m.system_workerMode_containerBadge() : m.system_workerMode_execBadge()}
       </span>
-    </div>
+      {/snippet}
+    </DetailHeader>
 
     <div class="p-3 space-y-4">
       <p class="text-sm text-gray-600 dark:text-gray-400">{m.system_workerMode_description()}</p>
@@ -136,7 +140,7 @@
           type="button"
           onclick={openConfirm}
           disabled={!dirty || $workerModeLoading}
-          class="px-3 py-1.5 rounded-lg text-sm font-medium bg-lerd-red hover:bg-lerd-redhov text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+          class="px-3 py-1.5 rounded-lg text-sm font-medium bg-lerd-red hover:bg-lerd-redhov text-lerd-onred disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
         >{m.common_save()}</button>
       </div>
     </div>
@@ -153,7 +157,7 @@
       type="button"
       onclick={applyChange}
       disabled={$workerModeLoading}
-      class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium bg-lerd-red hover:bg-lerd-redhov text-white disabled:opacity-60 transition-colors"
+      class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium bg-lerd-red hover:bg-lerd-redhov text-lerd-onred disabled:opacity-60 transition-colors"
     >
       {#if $workerModeLoading}
         <svg class="w-3.5 h-3.5 animate-spin" fill="none" viewBox="0 0 24 24">

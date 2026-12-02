@@ -1,6 +1,7 @@
 package reqstats
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -316,5 +317,133 @@ func TestStorePruneDropsOldRows(t *testing.T) {
 	a, _ := s.SiteAnalytics("app", base.Add(-72*time.Hour), base.Add(time.Hour))
 	if a.Samples != 4 {
 		t.Errorf("remaining samples = %d, want 4", a.Samples)
+	}
+}
+
+// A recent request keeps the id it was logged with, so the dashboard can open
+// what debug capture recorded for it.
+func TestStoreRecentKeepsTheRequestID(t *testing.T) {
+	s := tempStore(t)
+	rec := RecordFrom(AccessRecord{Host: "app.test", Status: 200, RequestTime: 0.02, Method: "GET", URI: "/a", RID: "19a2b3c4d5e6f7a1"}, "app", base)
+	if err := s.Insert([]Record{rec}); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	recent, err := s.Recent("app", 1)
+	if err != nil || len(recent) != 1 {
+		t.Fatalf("Recent = %v, %v", recent, err)
+	}
+	if recent[0].RID != "19a2b3c4d5e6f7a1" {
+		t.Errorf("rid = %q", recent[0].RID)
+	}
+}
+
+// A route's time bar opens its slowest warm request, so each route names it.
+func TestStoreAnalyticsNamesEachRoutesSlowestRequest(t *testing.T) {
+	s := tempStore(t)
+	recs := []Record{
+		{At: base, Site: "acme", Method: "GET", Route: "GET /users/:id", URI: "/users/1", Status: 200, Millis: 40, RID: "r1"},
+		{At: base.Add(time.Second), Site: "acme", Method: "GET", Route: "GET /users/:id", URI: "/users/2?tab=a", Status: 200, Millis: 90, RID: "r2"},
+		{At: base.Add(2 * time.Second), Site: "acme", Method: "GET", Route: "GET /users/:id", URI: "/users/3", Status: 200, Millis: 900, Cold: true, RID: "r3"},
+	}
+	seed(t, s, recs)
+	a, err := s.SiteAnalytics("acme", base.Add(-time.Minute), base.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := a.Routes[0].Slowest
+	if got == nil || got.RID != "r2" || got.URI != "/users/2?tab=a" || got.Millis != 90 || got.AtMillis != base.Add(time.Second).UnixMilli() {
+		t.Fatalf("slowest = %+v, want the 90 ms warm request; a cold start is not the route being slow", got)
+	}
+}
+
+// A request no later one outran can still come to lead a window as older ones
+// age out of it, so it is kept before it leads; one a later request beat never can.
+func TestStoreSlowestRIDsKeepsEveryPotentialWinner(t *testing.T) {
+	s := tempStore(t)
+	at := func(m int) time.Time { return base.Add(time.Duration(m) * time.Minute) }
+	req := func(m int, site, route string, ms float64, rid string) Record {
+		return Record{At: at(m), Site: site, Method: "GET", Route: "GET " + route, URI: route, Status: 200, Millis: ms, RID: rid}
+	}
+	cold := req(-1, "acme", "/a", 5000, "cold")
+	cold.Cold = true
+	seed(t, s, []Record{
+		req(-20, "acme", "/a", 300, "beaten"),
+		req(-10, "acme", "/a", 900, "leader"),
+		req(-9, "acme", "/a", 800, "next"),
+		req(-8, "acme", "/a", 100, "newest"),
+		cold,
+		req(-5, "acme", "/a.css", 9000, "asset"),
+		req(-5, "acme", "/silenced", 700, "silenced"),
+		req(-5, "acme/feature", "/a", 50, "branch"),
+		req(-5, "acme/feature", "/silenced", 700, "branch-silenced"),
+		req(-5, "other", "/b", 30, "other"),
+	})
+	if err := s.ExcludeRoute("acme", "GET /silenced"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.SlowestRIDs(at(-60))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"leader": true, "next": true, "newest": true, "branch": true, "other": true}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("slowest rids = %v, want %v", got, want)
+	}
+}
+
+// Following the store as it grows lands on the set one full read gives, so the
+// kept requests track arrivals without rereading the window.
+func TestStoreFollowMatchesAFullRead(t *testing.T) {
+	s := tempStore(t)
+	at := func(m int) time.Time { return base.Add(time.Duration(m) * time.Minute) }
+	req := func(m int, route string, ms float64, rid string) Record {
+		return Record{At: at(m), Site: "acme", Method: "GET", Route: "GET " + route, URI: route, Status: 200, Millis: ms, RID: rid}
+	}
+	var l Leaders
+	seed(t, s, []Record{req(-20, "/a", 300, "beaten"), req(-15, "/a", 900, "leader"), req(-14, "/b", 50, "b-old")})
+	if _, err := s.Follow(&l, at(-60)); err != nil {
+		t.Fatal(err)
+	}
+	seed(t, s, []Record{req(-9, "/a", 800, "next"), req(-8, "/b", 70, "b-new"), req(-7, "/a", 100, "newest")})
+	took, err := s.Follow(&l, at(-60))
+	if err != nil || !took {
+		t.Fatalf("follow took=%v err=%v, want the new rows", took, err)
+	}
+	full, err := s.SlowestRIDs(at(-60))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"leader": true, "next": true, "newest": true, "b-new": true}
+	if fmt.Sprint(l.RIDs()) != fmt.Sprint(want) || fmt.Sprint(full) != fmt.Sprint(want) {
+		t.Fatalf("followed %v, full read %v, want %v", l.RIDs(), full, want)
+	}
+	if took, _ := s.Follow(&l, at(-60)); took {
+		t.Fatal("a follow with nothing new took rows")
+	}
+}
+
+// Emptying the store hands its rowids out again, so rows that land in their
+// place are new requests rather than ones already taken in.
+func TestStoreFollowTakesRowsThatReusedARowid(t *testing.T) {
+	s := tempStore(t)
+	at := func(m int) time.Time { return base.Add(time.Duration(m) * time.Minute) }
+	req := func(m int, route string, ms float64, rid string) Record {
+		return Record{At: at(m), Site: "acme", Method: "GET", Route: "GET " + route, URI: route, Status: 200, Millis: ms, RID: rid}
+	}
+	var l Leaders
+	seed(t, s, []Record{req(-20, "/a", 300, "old-a"), req(-19, "/b", 300, "old-b")})
+	if _, err := s.Follow(&l, at(-60)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeleteSite("acme"); err != nil {
+		t.Fatal(err)
+	}
+	seed(t, s, []Record{req(-9, "/a", 100, "new-a"), req(-8, "/b", 100, "new-b")})
+	if _, err := s.Follow(&l, at(-60)); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"new-a": true, "new-b": true}
+	if fmt.Sprint(l.RIDs()) != fmt.Sprint(want) {
+		t.Fatalf("followed %v, want %v", l.RIDs(), want)
 	}
 }

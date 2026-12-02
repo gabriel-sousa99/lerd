@@ -2,11 +2,11 @@ package cli
 
 import (
 	"fmt"
-	"runtime"
 	"sync/atomic"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/spf13/cobra"
 )
 
@@ -77,7 +77,7 @@ No manual 'lerd stop && lerd start' needed.`,
 				return nil
 			}
 			feedback.Done("worker mode set to " + feedback.Val(mode) + " (was " + prev + ")")
-			if runtime.GOOS == "darwin" {
+			if platform.Current.WorkerModes {
 				feedback.Note("active workers have been restarted in the new shape")
 			} else {
 				feedback.Note("Linux always uses the exec runtime; this setting only applies on macOS")
@@ -126,12 +126,6 @@ type WorkerModePhaseEvent struct {
 	Error   string `json:"error,omitempty"`
 }
 
-// ApplyWorkersMode is the exported wrapper around applyWorkersMode used
-// by the dashboard handler so the web toggle drives the same migration
-// path as the CLI. emit may be nil when called from the CLI; the streaming
-// path is only used by the dashboard for live progress.
-func ApplyWorkersMode(newMode string) error { return applyWorkersMode(newMode, nil) }
-
 // ApplyWorkersModeStreaming is the streaming variant called by the web
 // dashboard. Emits phase events at every meaningful step so the modal
 // shows "Stopping lerd-horizon-parkapp", "Starting lerd-schedule-frontend",
@@ -159,14 +153,14 @@ func applyWorkersMode(newMode string, emit func(WorkerModePhaseEvent)) error {
 	if err := config.SaveGlobal(cfg); err != nil {
 		return err
 	}
-	// migrateWorkersOnModeChange is a no-op on Linux (build-tag linked).
+	// migrateWorkersOnModeChangeStreaming is a no-op on Linux (build-tag linked).
 	// On macOS it executes the stop → clean → restart dance per worker.
 	return migrateWorkersOnModeChangeStreaming(prev, newMode, emit)
 }
 
 func printWorkersMode(cfg *config.GlobalConfig) error {
 	fmt.Printf("Worker mode: %s\n", cfg.WorkerExecMode())
-	if runtime.GOOS != "darwin" {
+	if !platform.Current.WorkerModes {
 		fmt.Println("  (Linux runs workers via podman exec under systemd; setting is informational.)")
 	}
 	return nil

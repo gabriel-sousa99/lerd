@@ -32,10 +32,10 @@
   }: Props = $props();
 
   const toneClass: Record<DetailButtonTone, string> = {
-    primary: 'bg-lerd-red hover:bg-lerd-redhov text-white',
+    primary: 'bg-lerd-red hover:bg-lerd-redhov text-lerd-onred border border-transparent',
     secondary:
       'bg-gray-100 dark:bg-white/5 hover:bg-gray-200 dark:hover:bg-white/10 text-gray-700 dark:text-gray-300 border border-gray-200 dark:border-lerd-border',
-    success: 'bg-emerald-600 hover:bg-emerald-700 text-white',
+    success: 'bg-emerald-600 hover:bg-emerald-700 text-white border border-transparent',
     danger:
       'bg-gray-100 dark:bg-white/5 hover:bg-red-50 dark:hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400 hover:border-red-200 dark:hover:border-red-500/30 text-gray-600 dark:text-gray-400 border border-gray-200 dark:border-lerd-border',
     warn:
@@ -46,17 +46,21 @@
 
   const cls = $derived(
     (block ? 'flex w-full justify-center' : 'inline-flex') +
-      ' items-center gap-1.5 text-xs font-medium rounded-lg px-3 py-1.5 transition-colors disabled:opacity-50 ' +
+      ' items-center gap-1.5 whitespace-nowrap shrink-0 text-xs font-medium rounded-lg px-3 py-1.5 transition-colors disabled:opacity-50 ' +
       toneClass[tone]
   );
 </script>
 
+<!-- The spinner sits in a line-high box so a loading button keeps the height
+     of one with a label, not the shorter height of a bare 12px icon. -->
 {#snippet inner()}
   {#if loading}
-    <svg class="w-3 h-3 animate-spin" fill="none" viewBox="0 0 24 24">
-      <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/>
-      <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"/>
-    </svg>
+    <span class="h-4 flex items-center">
+      <svg class="w-3 h-3 animate-spin" fill="none" viewBox="0 0 24 24">
+        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/>
+        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"/>
+      </svg>
+    </span>
   {:else}
     {#if icon}{@render icon()}{/if}
     {#if children}{@render children()}{/if}

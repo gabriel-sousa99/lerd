@@ -4,7 +4,9 @@ import (
 	"embed"
 	"fmt"
 	"path"
+	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -60,6 +62,31 @@ type PresetPlatformImage struct {
 // DefaultVersion for families that ship multiple selectable image tags. After
 // the user picks a tag, Resolve() materialises a concrete CustomService whose
 // Name and Image are version-specific while every other field stays shared.
+// DashboardLogin is a preset's description of its own login form: where it
+// lives, which field takes which provisioned credential, what submits it, and
+// what the app stores once it is in, which is also how lerd knows not to fill
+// the form again.
+type DashboardLogin struct {
+	Path   string            `yaml:"path" json:"path"`
+	Fields map[string]string `yaml:"fields" json:"fields"`
+	Submit string            `yaml:"submit" json:"submit"`
+	Done   string            `yaml:"done" json:"done"`
+	// Expires names the field inside the stored value holding the moment it
+	// stops being a session. Without it a login that expires leaves its key
+	// behind, and lerd reads that key as still being in.
+	Expires string `yaml:"expires" json:"expires"`
+}
+
+// DashboardTokenLogin is a dashboard's own login API: where the credentials are
+// POSTed, the response field holding the token, and the page that takes it,
+// with {token} and {path} (the page asked for) substituted query-escaped.
+type DashboardTokenLogin struct {
+	Request string            `yaml:"request" json:"request"`
+	Body    map[string]string `yaml:"body" json:"body"`
+	Token   string            `yaml:"token" json:"token"`
+	Open    string            `yaml:"open" json:"open"`
+}
+
 type Preset struct {
 	CustomService `yaml:",inline"`
 	// DashboardProxy asks lerd-ui to serve this dashboard same-origin under
@@ -74,12 +101,64 @@ type Preset struct {
 	// exactly as it does today. A preset carrying its own mount path in the YAML
 	// (rabbitmq's path prefix, phpmyadmin's apache alias) needs no such care and
 	// keeps using dashboard_external, which works on every binary.
-	DashboardProxy    bool                  `yaml:"dashboard_proxy,omitempty" json:"dashboard_proxy,omitempty"`
-	Versions          []PresetVersion       `yaml:"versions,omitempty"`
-	DefaultVersion    string                `yaml:"default_version,omitempty"`
-	Default           bool                  `yaml:"default,omitempty"`
-	UpdateStrategy    string                `yaml:"update_strategy,omitempty"`
-	PlatformOverrides []PresetPlatformImage `yaml:"platform_overrides,omitempty"`
+	DashboardProxy bool `yaml:"dashboard_proxy,omitempty" json:"dashboard_proxy,omitempty"`
+	// DashboardProxyStrip asks the proxy to remove its mount prefix before
+	// forwarding, for a UI that cannot be told where it is mounted (Solr serves
+	// only under /solr, the Mercure hub UI only under /.well-known). It works
+	// where that UI's own links are path-relative, which is the common case.
+	DashboardProxyStrip bool `yaml:"dashboard_proxy_strip,omitempty" json:"dashboard_proxy_strip,omitempty"`
+	// DashboardProxyRebase names HTML attributes whose root-absolute value the
+	// proxy rewrites onto the mount while the prefix is stripped. href and src
+	// are rebased anyway; this is for a page that hands its own router a base
+	// path in an attribute of its own (Mailpit's data-webroot), which nothing
+	// else would recognise as a link.
+	DashboardProxyRebase []string `yaml:"dashboard_proxy_rebase,omitempty" json:"dashboard_proxy_rebase,omitempty"`
+	// DashboardProxyReroute funnels the page's own requests back into the mount,
+	// for an app that builds its API URLs from the origin it is served at
+	// (Meilisearch's mini-dashboard reads window.location.origin, which under the
+	// mount is lerd's root rather than the upstream's). Rebasing cannot reach a
+	// URL a script computes at call time, so fetch and XHR are wrapped instead.
+	DashboardProxyReroute bool `yaml:"dashboard_proxy_reroute,omitempty" json:"dashboard_proxy_reroute,omitempty"`
+	// DashboardProxyAtPath serves the dashboard at the path its own build was
+	// compiled for rather than at /_svc/<name>/, for an app whose base path is
+	// baked in (RustFS's console is a Next build rooted at /rustfs/console).
+	// The /_svc/<name>/ mount still stands, carrying what the page asks of the
+	// upstream's root.
+	DashboardProxyAtPath bool `yaml:"dashboard_proxy_at_path,omitempty" json:"dashboard_proxy_at_path,omitempty"`
+	// DashboardProxyKeepHost forwards the Host the browser sent instead of the
+	// upstream's own. An API whose requests are signed needs it: the signature
+	// covers the Host header, so rewriting it invalidates every call the page
+	// makes.
+	DashboardProxyKeepHost bool `yaml:"dashboard_proxy_keep_host,omitempty" json:"dashboard_proxy_keep_host,omitempty"`
+	// DashboardLocaleCookies names the cookies a dashboard keeps its own language
+	// in (phpMyAdmin's pma_lang). The proxy holds them back while a language is
+	// chosen in lerd, since the app prefers them over Accept-Language.
+	DashboardLocaleCookies []string `yaml:"dashboard_locale_cookies,omitempty" json:"dashboard_locale_cookies,omitempty"`
+	// DashboardFollowsColorScheme asks the proxy to tell the embedded page which
+	// colour scheme it is in, for an app that reads prefers-color-scheme from
+	// JavaScript rather than from a media query. Flipping the query inside a
+	// stylesheet cannot reach that, and the app has a dark design of its own
+	// waiting behind it (pgAdmin ships its theme preference set to system).
+	DashboardFollowsColorScheme bool `yaml:"dashboard_follows_color_scheme,omitempty" json:"dashboard_follows_color_scheme,omitempty"`
+	// DashboardSchemeKey names where the app keeps a colour scheme it was told to
+	// remember, so lerd can forget it on the way in. An app that has been given a
+	// side once goes on taking it and never asks the question lerd is answering,
+	// and inside lerd's own overlay the dashboard's theme is the one that should
+	// win. Its own switcher still works for the session.
+	DashboardSchemeKey string `yaml:"dashboard_scheme_key,omitempty" json:"dashboard_scheme_key,omitempty"`
+	// DashboardLogin describes a login form lerd fills in with the credentials
+	// it provisioned the service with, so the dashboard opens where the user
+	// wanted to be rather than on a form asking for what lerd already knows.
+	DashboardLogin *DashboardLogin `yaml:"dashboard_login,omitempty" json:"dashboard_login,omitempty"`
+	// DashboardTokenLogin is for a dashboard that cannot be proxied, so no form
+	// can be filled: lerd-ui logs in through its API and opens it on a URL that
+	// takes the session token instead.
+	DashboardTokenLogin *DashboardTokenLogin  `yaml:"dashboard_token_login,omitempty" json:"dashboard_token_login,omitempty"`
+	Versions            []PresetVersion       `yaml:"versions,omitempty"`
+	DefaultVersion      string                `yaml:"default_version,omitempty"`
+	Default             bool                  `yaml:"default,omitempty"`
+	UpdateStrategy      string                `yaml:"update_strategy,omitempty"`
+	PlatformOverrides   []PresetPlatformImage `yaml:"platform_overrides,omitempty"`
 	// AllowMajorUpgrade lets the cross-strategy "Upgrade" button cross numeric
 	// major boundaries. Default false: major upgrades typically require manual
 	// data migration and should be installed as a separate alternate instead.
@@ -123,6 +202,7 @@ type Preset struct {
 // listing in CLI tables and the web UI without parsing every field.
 type PresetMeta struct {
 	Name           string          `json:"name"`
+	Label          string          `json:"label,omitempty"`
 	Description    string          `json:"description"`
 	Dashboard      string          `json:"dashboard,omitempty"`
 	DependsOn      []string        `json:"depends_on,omitempty"`
@@ -130,9 +210,13 @@ type PresetMeta struct {
 	Versions       []PresetVersion `json:"versions,omitempty"`
 	DefaultVersion string          `json:"default_version,omitempty"`
 	Category       string          `json:"category,omitempty"`
+	Family         string          `json:"family,omitempty"`
+	EnvRole        string          `json:"env_role,omitempty"`
 	Icon           string          `json:"icon,omitempty"`
 	Color          string          `json:"color,omitempty"`
 	AdminFor       []string        `json:"admin_for,omitempty"`
+	AdminRank      int             `json:"admin_rank,omitempty"`
+	SuggestFor     []string        `json:"suggest_for,omitempty"`
 }
 
 // ListPresets returns the metadata for all bundled service presets, sorted by
@@ -154,6 +238,7 @@ func ListPresets() ([]PresetMeta, error) {
 		// carries a "(default)" hint and DefaultVersion preselects it.
 		out = append(out, PresetMeta{
 			Name:           p.Name,
+			Label:          p.Label,
 			Description:    p.Description,
 			Dashboard:      p.Dashboard,
 			DependsOn:      p.DependsOn,
@@ -161,13 +246,24 @@ func ListPresets() ([]PresetMeta, error) {
 			Versions:       p.Versions,
 			DefaultVersion: p.DefaultVersion,
 			Category:       p.Category,
+			Family:         p.Family,
+			EnvRole:        p.EnvRole,
 			Icon:           p.Icon,
 			Color:          NormalizeBrandColor(p.Color),
 			AdminFor:       p.AdminFor,
+			AdminRank:      p.AdminRank,
+			SuggestFor:     p.SuggestFor,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
+}
+
+// FillsRole reports whether a site can take this preset up for role: it is
+// the preset of that name or a drop-in for it, pgvector for postgres, mariadb
+// for mysql. The web UI's presetsFillingRole mirrors it.
+func (p *Preset) FillsRole(role string) bool {
+	return p.Name == role || p.EnvRole == role || (p.EnvRole == "" && p.Family == role)
 }
 
 // presetCache memoises parsed Presets so the daemon doesn't re-parse on every
@@ -289,6 +385,7 @@ func (p *Preset) Resolve(version string) (*CustomService, error) {
 	if len(p.Versions) == 0 {
 		svc := p.CustomService
 		svc.Preset = p.Name
+		svc.Plugin = PresetPlugin(p.Name)
 		svc.Files = nil // files live on the preset, read via PresetFiles; never on the resolved service
 		return &svc, nil
 	}
@@ -305,49 +402,61 @@ func (p *Preset) Resolve(version string) (*CustomService, error) {
 	if picked == nil {
 		return nil, fmt.Errorf("preset %q has no version %q", p.Name, version)
 	}
-	safe := SanitizeImageTag(picked.Tag)
-	svc := p.CustomService
-	svc.Files = nil // files live on the preset, read via PresetFiles; never on the resolved service
-	svc.Image = picked.Image
-	svc.Preset = p.Name
-	svc.PresetVersion = picked.Tag
-	if picked.DataSeed != nil {
-		svc.DataSeed = append([]string(nil), picked.DataSeed...)
-	}
+	name := p.CustomService.Name
 	if !picked.Canonical {
-		svc.Name = p.Name + "-" + safe
+		name = p.Name + "-" + SanitizeImageTag(picked.Tag)
 	}
-	var hostPort string
-	if picked.HostPort > 0 {
-		hostPort = fmt.Sprintf("%d", picked.HostPort)
+	return p.materialise(picked, name, picked.HostPort), nil
+}
+
+// InstalledVersion returns the version tag an installed service runs. A bare-named
+// install from the preset's single image recorded none, so it is the canonical
+// version, but only while it runs that image line, never across a canonical flip.
+func (p *Preset) InstalledVersion(svc *CustomService) string {
+	if svc.PresetVersion != "" || len(p.Versions) == 0 || svc.Name != p.Name {
+		return svc.PresetVersion
 	}
-	repl := strings.NewReplacer(
-		"{{name}}", svc.Name,
-		"{{tag}}", picked.Tag,
-		"{{tag_safe}}", safe,
-		"{{host_port}}", hostPort,
-	)
-	if len(svc.Ports) > 0 {
-		out := make([]string, len(svc.Ports))
-		for i, port := range svc.Ports {
-			out[i] = repl.Replace(port)
-		}
-		svc.Ports = out
+	canon := p.canonicalVersion()
+	if canon == nil || !sameImageLine(svc.Image, canon.Image) {
+		return ""
 	}
-	if len(svc.EnvVars) > 0 {
-		out := make([]string, len(svc.EnvVars))
-		for i, kv := range svc.EnvVars {
-			out[i] = repl.Replace(kv)
-		}
-		svc.EnvVars = out
+	return canon.Tag
+}
+
+// splitImageTag splits an image reference at its tag; a registry port's colon
+// sits before the last slash, so it is never taken for the tag.
+func splitImageTag(image string) (repo, tag string) {
+	at := strings.LastIndex(image, ":")
+	if at < 0 || at < strings.LastIndex(image, "/") {
+		return image, ""
 	}
-	if svc.ConnectionURL != "" {
-		svc.ConnectionURL = repl.Replace(svc.ConnectionURL)
+	return image[:at], image[at+1:]
+}
+
+// imageTagParts splits a tag around its version: 3.13.7-management-alpine is
+// prefix "", numbers "3.13.7", suffix "-management-alpine".
+var imageTagParts = regexp.MustCompile(`^(\D*)(\d+(?:\.\d+)*)(.*)$`)
+
+// sameImageLine reports whether running is a patch of pinned: same repository,
+// same text around the version, same major and pinned minor. mongo:7.0.48 fits
+// mongo:7 and 8.13.5 fits 8.13.4; mysql:8.0.36 does not fit mysql:8.4.
+func sameImageLine(running, pinned string) bool {
+	if running == pinned {
+		return true
 	}
-	if svc.Dashboard != "" {
-		svc.Dashboard = repl.Replace(svc.Dashboard)
+	runRepo, runTag := splitImageTag(running)
+	pinRepo, pinTag := splitImageTag(pinned)
+	if runRepo != pinRepo {
+		return false
 	}
-	return &svc, nil
+	r, p := imageTagParts.FindStringSubmatch(runTag), imageTagParts.FindStringSubmatch(pinTag)
+	if r == nil || p == nil || r[1] != p[1] || r[3] != p[3] {
+		return false
+	}
+	// Compare as many parts as the pin names, up to the minor: only a patch moves.
+	runParts, pinParts := strings.Split(r[2], "."), strings.Split(p[2], ".")
+	keep := min(len(pinParts), 2)
+	return len(runParts) >= keep && slices.Equal(runParts[:keep], pinParts[:keep])
 }
 
 // canonicalVersion returns the version flagged canonical, or nil when none is.
@@ -386,31 +495,39 @@ func (p *Preset) ResolvePinned(tag string) (*CustomService, error) {
 	if picked == nil {
 		return nil, fmt.Errorf("preset %q has no version %q", p.Name, tag)
 	}
+	// The bare canonical instance always occupies the canonical port; only the
+	// image follows the pinned version, so {{host_port}} must not drift onto a
+	// non-canonical version's alternate port (e.g. a migrated pg16 → 18).
+	hostPort := picked.HostPort
+	if canon := p.canonicalVersion(); canon != nil {
+		hostPort = canon.HostPort
+	}
+	return p.materialise(picked, p.CustomService.Name, hostPort), nil
+}
+
+// materialise builds the service for one picked version under the given name,
+// filling the {{name}}, {{tag}}, {{tag_safe}} and {{host_port}} placeholders.
+func (p *Preset) materialise(picked *PresetVersion, name string, hostPort int) *CustomService {
 	safe := SanitizeImageTag(picked.Tag)
 	svc := p.CustomService
 	svc.Files = nil // files live on the preset, read via PresetFiles; never on the resolved service
 	svc.Image = picked.Image
 	svc.Preset = p.Name
+	svc.Plugin = PresetPlugin(p.Name)
 	svc.PresetVersion = picked.Tag
 	if picked.DataSeed != nil {
 		svc.DataSeed = append([]string(nil), picked.DataSeed...)
 	}
-	// The bare canonical instance always occupies the canonical port; only the
-	// image follows the pinned version, so {{host_port}} must not drift onto a
-	// non-canonical version's alternate port (e.g. a migrated pg16 → 18).
-	portSource := picked
-	if canon := p.canonicalVersion(); canon != nil {
-		portSource = canon
-	}
-	var hostPort string
-	if portSource.HostPort > 0 {
-		hostPort = fmt.Sprintf("%d", portSource.HostPort)
+	svc.Name = name
+	var hostPortText string
+	if hostPort > 0 {
+		hostPortText = fmt.Sprintf("%d", hostPort)
 	}
 	repl := strings.NewReplacer(
 		"{{name}}", svc.Name,
 		"{{tag}}", picked.Tag,
 		"{{tag_safe}}", safe,
-		"{{host_port}}", hostPort,
+		"{{host_port}}", hostPortText,
 	)
 	if len(svc.Ports) > 0 {
 		out := make([]string, len(svc.Ports))
@@ -432,7 +549,7 @@ func (p *Preset) ResolvePinned(tag string) (*CustomService, error) {
 	if svc.Dashboard != "" {
 		svc.Dashboard = repl.Replace(svc.Dashboard)
 	}
-	return &svc, nil
+	return &svc
 }
 
 // ApplyPlatformOverride swaps svc.Image with a platform-specific replacement

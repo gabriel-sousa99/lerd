@@ -31,7 +31,7 @@ var versionedServices = []string{"mysql", "postgres", "redis", "meilisearch"}
 func Apply(s string, ctx Ctx) string {
 	if ctx.Site != "" {
 		s = strings.ReplaceAll(s, "{{site}}", ctx.Site)
-		s = strings.ReplaceAll(s, "{{site_testing}}", ctx.Site+"_testing")
+		s = strings.ReplaceAll(s, "{{site_testing}}", ctx.Site+config.TestingDBSuffix)
 	}
 	if ctx.Bucket != "" {
 		s = strings.ReplaceAll(s, "{{bucket}}", ctx.Bucket)
@@ -51,13 +51,18 @@ func Apply(s string, ctx Ctx) string {
 	return s
 }
 
-// DBName returns the database handle for the project at path: the site's slug,
-// or the group main's database when the site is a shared-DB group secondary.
+// DBName returns the database handle for the project at path: the group main's
+// database when the site is a shared-DB group secondary, else the db.database
+// its .lerd.yaml names, else the site's slug.
 func DBName(path string) string {
 	name := filepath.Base(path)
+	explicit := ""
+	if pc, err := config.LoadProjectConfig(path); err == nil && pc != nil {
+		explicit = pc.DB.Database
+	}
 	if reg, err := config.LoadSites(); err == nil {
 		for _, s := range reg.Sites {
-			if s.Path == path {
+			if config.SamePath(s.Path, path) {
 				if shared, ok := grouping.SharedDBNameFor(&s); ok {
 					return shared
 				}
@@ -65,6 +70,9 @@ func DBName(path string) string {
 				break
 			}
 		}
+	}
+	if explicit != "" {
+		return explicit
 	}
 	return config.SiteSlug(name)
 }
@@ -92,7 +100,7 @@ func ForSite(site *config.Site) Ctx {
 func ForPath(path string) Ctx {
 	if reg, err := config.LoadSites(); err == nil {
 		for i := range reg.Sites {
-			if reg.Sites[i].Path == path {
+			if config.SamePath(reg.Sites[i].Path, path) {
 				return ForSite(&reg.Sites[i])
 			}
 		}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TypeNameToConfirm from '$components/TypeNameToConfirm.svelte';
   import Modal from '$components/Modal.svelte';
   import type { Service } from '$stores/services';
   import { m } from '../../paraglide/messages.js';
@@ -56,9 +57,10 @@
     {/if}
 
     <p class="text-sm text-gray-600 dark:text-gray-400">
-      {m.services_delete_body()}
+      {svc.external ? m.externalDb_removeBody() : m.services_delete_body()}
     </p>
 
+    {#if !svc.external}
     <label class="flex items-start gap-2 text-sm text-gray-700 dark:text-gray-300 cursor-pointer">
       <input
         type="checkbox"
@@ -72,20 +74,10 @@
         </span>
       </span>
     </label>
+    {/if}
 
     {#if requiresTypedConfirm}
-      <div class="space-y-1">
-        <label for="confirm-name" class="text-xs text-gray-600 dark:text-gray-400">
-          {m.services_confirm_typeBefore()} <span class="font-mono font-medium text-gray-800 dark:text-gray-200">{svc.name}</span> {m.services_confirm_typeAfter()}
-        </label>
-        <input
-          id="confirm-name"
-          type="text"
-          bind:value={typedName}
-          class="w-full text-sm bg-white dark:bg-lerd-bg border border-gray-200 dark:border-lerd-border rounded-sm px-2.5 py-1.5 text-gray-700 dark:text-gray-300 focus:outline-hidden focus:border-lerd-red/50"
-          autocomplete="off"
-        />
-      </div>
+      <TypeNameToConfirm name={svc.name} bind:value={typedName} />
     {/if}
   </div>
   {#snippet footer()}
@@ -98,7 +90,7 @@
       type="button"
       onclick={confirm}
       disabled={!canConfirm}
-      class="text-xs px-3 py-1.5 rounded-sm bg-lerd-red hover:bg-lerd-redhov text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+      class="text-xs px-3 py-1.5 rounded-sm bg-lerd-red hover:bg-lerd-redhov text-lerd-onred transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
     >{submitting ? m.services_delete_submitting() : m.common_remove()}</button>
   {/snippet}
 </Modal>

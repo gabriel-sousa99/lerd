@@ -42,6 +42,14 @@ describe('InstalledServiceTile', () => {
     expect(container.querySelector('.bg-emerald-500')).toBeTruthy();
   });
 
+  it('reads sleeping rather than stopped when idle-suspend stopped it', () => {
+    const { getByText, queryByText } = render(InstalledServiceTile, {
+      props: { svc: svc({ idle_suspended: true }) }
+    });
+    expect(getByText('Sleeping')).toBeTruthy();
+    expect(queryByText('Stopped')).toBeNull();
+  });
+
   it('shows version and site count when present', () => {
     const { getByText } = render(InstalledServiceTile, {
       props: { svc: svc({ version: 'v8.4', site_count: 3 }) }
@@ -55,6 +63,24 @@ describe('InstalledServiceTile', () => {
       props: { svc: svc({ update_available: true }) }
     });
     expect(getByText('↑')).toBeTruthy();
+  });
+
+  // The target version sits on the tile itself, so a glance at the grid says
+  // what an update would bring without hovering or opening the service.
+  it('shows the version an update would move to', () => {
+    const { getByText } = render(InstalledServiceTile, {
+      props: { svc: svc({ version: 'v1.27', update_available: true, latest_version: 'v1.28' }) }
+    });
+    expect(getByText('→ v1.28')).toBeTruthy();
+  });
+
+  // A rolling tag updates to a new digest under the same name, where
+  // "latest → latest" would say nothing.
+  it('shows no target for a rolling tag', () => {
+    const { queryByText } = render(InstalledServiceTile, {
+      props: { svc: svc({ version: 'latest', update_available: true, latest_version: 'latest' }) }
+    });
+    expect(queryByText('→ latest')).toBeNull();
   });
 
   // The tile now wears the preset card's shell so the installed and available
@@ -118,4 +144,12 @@ describe('InstalledServiceTile', () => {
     const { container } = render(InstalledServiceTile, { props: { svc: svc() } });
     expect(container.querySelectorAll('button')).toHaveLength(1);
   });
+});
+
+// A service a plugin installed says so, since removing that plugin removes it.
+it('names the plugin a service was installed from', () => {
+  const { getByText, rerender, queryByText } = render(InstalledServiceTile, { props: { svc: svc({ name: 'ntfy', plugin: 'ntfy-push' }) } });
+  expect(getByText('from plugin ntfy-push')).toBeTruthy();
+  rerender({ svc: svc() });
+  expect(queryByText(/from plugin/)).toBeNull();
 });

@@ -17,6 +17,7 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/download"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
 	"github.com/gabriel-sousa99/lerd/internal/origin"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/store"
 	lerdUpdate "github.com/gabriel-sousa99/lerd/internal/update"
@@ -35,8 +36,8 @@ func NewUpdateCmd(currentVersion string) *cobra.Command {
 		Short: "Update Lerd to the latest release",
 		RunE: func(_ *cobra.Command, _ []string) error {
 			if rollback {
-				if runtime.GOOS == "darwin" {
-					return fmt.Errorf("rollback is not supported on macOS — use 'brew switch lerd <version>' instead")
+				if err := rollbackSupported(); err != nil {
+					return err
 				}
 				return runRollback()
 			}
@@ -77,6 +78,11 @@ func runUpdate(currentVersion string, beta bool) error {
 
 	if !lerdUpdate.VersionGreaterThan(lat, cur) {
 		feedback.Done("already on latest v" + cur)
+		if self, err := selfPath(); err == nil {
+			if err := restoreLerdExe(self, latest); err != nil {
+				feedback.Warn("%v", err)
+			}
+		}
 		return nil
 	}
 
@@ -144,14 +150,14 @@ func runUpdate(currentVersion string, beta bool) error {
 		return fmt.Errorf("replacing binary: %w", err)
 	}
 
-	// Also replace lerd-tray if it was included in this release.
-	trayBin := filepath.Join(extracted, "lerd-tray")
-	if _, err := os.Stat(trayBin); err == nil {
-		selfTray := filepath.Join(filepath.Dir(self), "lerd-tray")
-		tmpTray := selfTray + ".tmp"
-		if err := copyFile(trayBin, tmpTray, 0755); err == nil {
-			os.Rename(tmpTray, selfTray) //nolint:errcheck
+	// Also replace the binaries shipped beside lerd that this release includes.
+	for _, name := range companionBinaries() {
+		if err := replaceCompanion(filepath.Join(extracted, name), filepath.Join(filepath.Dir(self), name)); err != nil {
+			feedback.Warn("updating %s: %v", name, err)
 		}
+	}
+	if releaseLacksLerdExe(extracted) {
+		feedback.Warn("v%s came without lerd.exe, so lerd wsl:setup cannot set up the Windows side", lat)
 	}
 
 	// Update the cache so lerd status / doctor stop showing a stale notice.
@@ -513,6 +519,7 @@ func refreshGlobalMCPSkills() {
 		feedback.Note("re-registering lerd with Claude Code (was missing)")
 		ensureClaudeMCPRegistered()
 	}
+	refreshWindowsAIClients(true)
 }
 
 // refreshProjectMCPSkills re-writes per-project AI artefacts for every opted-in
@@ -557,6 +564,11 @@ func gatherProjectPaths() []string {
 		abs, err := filepath.Abs(p)
 		if err != nil {
 			return
+		}
+		// Where /home links to /var/home a site is registered under one
+		// spelling and parked under the other, and it is still one project.
+		if real, err := filepath.EvalSymlinks(abs); err == nil {
+			abs = real
 		}
 		seen[abs] = struct{}{}
 	}
@@ -609,11 +621,15 @@ func pluralS(n int) string {
 // users who enabled globally without Claude Code (Cursor-only, Junie-only) and
 // users whose `claude` CLI is temporarily unavailable.
 func mcpEnabledGlobally(home string) bool {
-	if IsMCPGloballyRegistered() {
-		return true
-	}
+	return IsMCPGloballyRegistered() || MCPGlobalConfigured(home)
+}
+
+// MCPGlobalConfigured reports whether mcp:enable-global's marker files are in
+// place. It reads files only, never the claude CLI, so the dashboard can ask on
+// every settings load without starting a process.
+func MCPGlobalConfigured(home string) bool {
 	markers := []string{
-		filepath.Join(home, ".claude", "skills", "lerd", "SKILL.md"),
+		globalContextPath(home, filepath.Join(".claude", "skills", "lerd", "SKILL.md")),
 		filepath.Join(home, ".cursor", "rules", "lerd.mdc"),
 	}
 	for _, p := range markers {
@@ -693,16 +709,12 @@ func isSystemPackageManaged(path string) bool {
 	if strings.HasPrefix(path, "/nix/store/") {
 		return true
 	}
-	// The /usr prefixes only mean "packaged" where a deb/rpm/pacman could have
-	// put it there. On macOS /usr/local is an ordinary install prefix (and where
-	// Intel Homebrew lives), with no package manager to hand the job to.
-	if runtime.GOOS != "linux" {
-		return false
+	for _, prefix := range packagedPrefixes {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
 	}
-	// /var/usrlocal is what /usr/local resolves to on ostree systems
-	// (Silverblue), where selfPath's symlink resolution hides the /usr prefix.
-	return strings.HasPrefix(path, "/usr/") ||
-		strings.HasPrefix(path, "/var/usrlocal/")
+	return false
 }
 
 // lookPath is a seam for tests.
@@ -786,6 +798,86 @@ func copyFile(src, dest string, mode os.FileMode) error {
 
 func stripV(v string) string { return lerdUpdate.StripV(v) }
 
+// companionBinaries ship beside lerd in a release: the tray, and on WSL lerd.exe,
+// its Windows side, which wsl:setup and lerd install copy out.
+func companionBinaries() []string {
+	if platform.Current.WindowsSide {
+		return []string{"lerd-tray", "lerd.exe"}
+	}
+	return []string{"lerd-tray"}
+}
+
+// replaceCompanion swaps src in for dst. An archive without src is not an
+// error, since not every architecture ships every companion.
+func replaceCompanion(src, dst string) error {
+	if _, err := os.Stat(src); err != nil {
+		return nil
+	}
+	tmp := dst + ".tmp"
+	if err := copyFile(src, tmp, 0755); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// fetchRelease downloads a release archive. Seam for tests.
+var fetchRelease = downloadReleaseBinary
+
+// lerdExeMissing reports whether a WSL install lacks the lerd.exe wsl:setup
+// copies out to Windows.
+func lerdExeMissing(self string) bool {
+	if !platform.Current.WindowsSide {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(filepath.Dir(self), "lerd.exe"))
+	return err != nil
+}
+
+// releaseLacksLerdExe reports whether a WSL install got an extracted release
+// without lerd.exe. It reads the archive because an older copy on disk would
+// otherwise pass for the new one.
+func releaseLacksLerdExe(extracted string) bool {
+	if !platform.Current.WindowsSide {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(extracted, "lerd.exe"))
+	return err != nil
+}
+
+// restoreLerdExe puts back a missing lerd.exe from the release, which is the
+// only place it ships: it has no asset of its own, it rides in the Linux archive.
+func restoreLerdExe(self, latest string) error {
+	if !lerdExeMissing(self) {
+		return nil
+	}
+	if isHomebrewManaged(self) || isSystemPackageManaged(self) {
+		return fmt.Errorf("lerd.exe is missing and %s belongs to a package manager, so lerd update cannot add it; install lerd with the installer for the Windows side", self)
+	}
+	dl := feedback.Start("restoring lerd.exe")
+	extracted, cleanup, err := fetchRelease(latest)
+	if err != nil {
+		dl.Fail(err)
+		return fmt.Errorf("restoring lerd.exe: %w", err)
+	}
+	defer cleanup()
+	if releaseLacksLerdExe(extracted) {
+		err := fmt.Errorf("release %s has no lerd.exe for this architecture", latest)
+		dl.Fail(err)
+		return err
+	}
+	dst := filepath.Join(filepath.Dir(self), "lerd.exe")
+	if err := replaceCompanion(filepath.Join(extracted, "lerd.exe"), dst); err != nil {
+		dl.Fail(err)
+		return fmt.Errorf("restoring lerd.exe: %w", err)
+	}
+	dl.OK("")
+	return nil
+}
+
 // backupBinary copies the current binary and version to backup locations for rollback.
 func backupBinary(self, currentVersion string) {
 	if err := copyFile(self, config.BackupBinaryFile(), 0755); err != nil {
@@ -793,11 +885,13 @@ func backupBinary(self, currentVersion string) {
 		return
 	}
 
-	// Back up lerd-tray if it exists next to the main binary.
-	trayPath := filepath.Join(filepath.Dir(self), "lerd-tray")
-	if _, err := os.Stat(trayPath); err == nil {
-		if err := copyFile(trayPath, config.BackupTrayFile(), 0755); err != nil {
-			feedback.Warn("could not back up lerd-tray: %v", err)
+	for _, name := range companionBinaries() {
+		path := filepath.Join(filepath.Dir(self), name)
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+		if err := copyFile(path, config.BackupCompanionFile(name), 0755); err != nil {
+			feedback.Warn("could not back up %s: %v", name, err)
 		}
 	}
 
@@ -833,19 +927,15 @@ func runRollback() error {
 		return fmt.Errorf("replacing binary: %w", err)
 	}
 
-	// Restore lerd-tray if a backup exists.
-	trayBak := config.BackupTrayFile()
-	if _, err := os.Stat(trayBak); err == nil {
-		selfTray := filepath.Join(filepath.Dir(self), "lerd-tray")
-		tmpTray := selfTray + ".tmp"
-		if err := copyFile(trayBak, tmpTray, 0755); err == nil {
-			os.Rename(tmpTray, selfTray) //nolint:errcheck
-		}
+	for _, name := range companionBinaries() {
+		replaceCompanion(config.BackupCompanionFile(name), filepath.Join(filepath.Dir(self), name))
 	}
 
 	// Remove backup files so you can't double-rollback.
 	os.Remove(bakPath)
-	os.Remove(config.BackupTrayFile())
+	for _, name := range companionBinaries() {
+		os.Remove(config.BackupCompanionFile(name))
+	}
 	os.Remove(config.BackupVersionFile())
 
 	// Update the cache.
@@ -867,6 +957,7 @@ func runRollback() error {
 	// on sd_notify(READY=1) which the old binary never sends. Strip it so
 	// the cache picks up Type=simple immediately.
 	prepUserUnitsForRollback("lerd-ui.service", "lerd-watcher.service")
+	prepDNSForRollback()
 
 	feedback.Note(fmt.Sprintf("Rolled back to v%s, applying infrastructure changes...", prevVersion))
 

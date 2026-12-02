@@ -17,6 +17,10 @@ import (
 // extraction by clobbering each other's vendor/composer/tmp-*.zip files.
 var inFlightWorktrees sync.Map
 
+// sitePollInterval is how often the site list is re-read, which is also how a
+// site that became a git repository after start gets its watches.
+var sitePollInterval = 30 * time.Second
+
 // WatchWorktrees monitors the .git/worktrees/ directory for each site returned
 // by getSites and calls onAdded/onRemoved when entries appear or disappear.
 // It calls onChanged when worktree metadata changes, such as HEAD being
@@ -43,17 +47,20 @@ func WatchWorktrees(
 	// siteForEntryDir maps <site>/.git/worktrees/<name>/ → site path
 	siteForEntryDir := map[string]string{}
 
-	addWorktreesWatch := func(sitePath string) {
+	// addWorktreesWatch returns the entry dirs it started watching, so a caller
+	// that re-watches after a gap can report the worktrees created during it.
+	addWorktreesWatch := func(sitePath string) []string {
 		worktreesDir := filepath.Join(sitePath, ".git", "worktrees")
 		if _, already := siteForWorktreesDir[worktreesDir]; already {
-			return
+			return nil
 		}
 		if _, err := os.Stat(worktreesDir); err != nil {
-			return
+			return nil
 		}
 		if err := w.Add(worktreesDir); err == nil {
 			siteForWorktreesDir[worktreesDir] = sitePath
 		}
+		var added []string
 		entries, _ := os.ReadDir(worktreesDir)
 		for _, e := range entries {
 			if !e.IsDir() {
@@ -65,47 +72,83 @@ func WatchWorktrees(
 			}
 			if err := w.Add(entryDir); err == nil {
 				siteForEntryDir[entryDir] = sitePath
+				added = append(added, entryDir)
 			}
 		}
+		return added
 	}
 
-	addSite := func(sitePath string) {
+	// addSite returns the worktree entries it found already in place.
+	addSite := func(sitePath string) []string {
 		gitDir := filepath.Join(sitePath, ".git")
 		if _, already := siteForGitDir[gitDir]; already {
-			return
+			return nil
 		}
 		if info, err := os.Stat(gitDir); err != nil || !info.IsDir() {
-			return
+			return nil
 		}
 		if err := w.Add(gitDir); err == nil {
 			siteForGitDir[gitDir] = sitePath
 		}
-		addWorktreesWatch(sitePath)
+		return addWorktreesWatch(sitePath)
 	}
 
+	forgetSite := func(sitePath string) {
+		for _, m := range []map[string]string{siteForGitDir, siteForWorktreesDir, siteForEntryDir} {
+			for k, v := range m {
+				if v == sitePath {
+					delete(m, k)
+				}
+			}
+		}
+	}
+
+	// Worktrees present at start are the daemon's boot pass to handle.
 	for _, sitePath := range getSites() {
 		addSite(sitePath)
 	}
 
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(sitePollInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ticker.C:
+			// A site picked up here became a repo since the last poll, and its
+			// first worktree can predate the watch that would have reported it.
 			for _, sitePath := range getSites() {
-				addSite(sitePath)
+				for _, entryDir := range addSite(sitePath) {
+					go handleNewEntry(entryDir, sitePath, filepath.Base(entryDir), onAdded)
+				}
 			}
 
 		case event, ok := <-w.Events:
 			if !ok {
 				return nil
 			}
+			// The repository itself was deleted or moved: its watches are gone, so
+			// forget the site and let the next poll watch whatever replaces it.
+			if sitePath, known := siteForGitDir[event.Name]; known && event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+				forgetSite(sitePath)
+				continue
+			}
+
 			dir := filepath.Dir(event.Name)
 
 			// Event inside .git/ — watch for worktrees/ being (re-)created.
 			if sitePath, known := siteForGitDir[dir]; known {
+				// A deleted worktrees/ takes its watch with it; a stale map entry
+				// would stop addWorktreesWatch from watching the re-created dir.
+				if filepath.Base(event.Name) == "worktrees" && event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+					delete(siteForWorktreesDir, event.Name)
+					// On kqueue this can land after git has already re-created the dir,
+					// and fsnotify drops the watch by path, the new dir's included.
+					for _, entryDir := range addWorktreesWatch(sitePath) {
+						go handleNewEntry(entryDir, sitePath, filepath.Base(entryDir), onAdded)
+					}
+				}
 				if filepath.Base(event.Name) == "worktrees" && event.Op&fsnotify.Create != 0 {
+					delete(siteForWorktreesDir, event.Name)
 					addWorktreesWatch(sitePath)
 					// Git may have already written entries by the time we receive
 					// this event (race: worktrees/ created and populated before our
@@ -151,10 +194,7 @@ func WatchWorktrees(
 
 				case event.Op&fsnotify.Remove != 0:
 					onRemoved(sitePath, name)
-					// If the worktrees dir itself was deleted (fsnotify fires a
-					// Remove for the watched dir), remove it from our map so we
-					// can re-watch it when git re-creates it.
-					delete(siteForWorktreesDir, event.Name)
+					delete(siteForEntryDir, event.Name)
 				}
 				continue
 			}

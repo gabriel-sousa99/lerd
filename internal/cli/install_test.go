@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -59,6 +58,56 @@ func TestIsShell_empty(t *testing.T) {
 	if isShell("", "bash") {
 		t.Error("expected empty shell not to match")
 	}
+}
+
+func TestNginxStartError(t *testing.T) {
+	busy := []PortCheck{
+		{Port: "80", Label: "nginx HTTP", Container: "lerd-nginx"},
+		{Port: "443", Label: "nginx HTTPS", Container: "lerd-nginx"},
+		{Port: "5300", Label: "DNS", Container: "lerd-dns"},
+	}
+
+	t.Run("nginx started means no error", func(t *testing.T) {
+		if err := nginxStartError(nil, busy, ""); err != nil {
+			t.Fatalf("expected nil, got %v", err)
+		}
+	})
+
+	t.Run("a holder is named and the find command stays", func(t *testing.T) {
+		// A running service is only a guess at the holder, so the way to check stays.
+		err := nginxStartError(fmt.Errorf("exit status 126"), busy, "another process, possibly the system nginx service")
+		if err == nil {
+			t.Fatal("expected an error when nginx did not start")
+		}
+		for _, want := range []string{"in use by another process, possibly the system nginx service", "sudo " + FindListenerCmd("80")} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("message %q lacks %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("an unknown holder gets the sudo find command", func(t *testing.T) {
+		err := nginxStartError(fmt.Errorf("exit status 126"), busy, "")
+		if err == nil {
+			t.Fatal("expected an error when nginx did not start")
+		}
+		msg := err.Error()
+		for _, want := range []string{"lerd-nginx did not start", "port 80/443", "sudo " + FindListenerCmd("80"), "lerd install"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("message %q lacks %q", msg, want)
+			}
+		}
+		if strings.Contains(msg, "5300") {
+			t.Errorf("message %q names the DNS port, which does not stop nginx", msg)
+		}
+	})
+
+	t.Run("no known conflict points at lerd doctor", func(t *testing.T) {
+		err := nginxStartError(fmt.Errorf("exit status 1"), nil, "")
+		if err == nil || !strings.Contains(err.Error(), "lerd doctor") {
+			t.Fatalf("expected a lerd doctor hint, got %v", err)
+		}
+	})
 }
 
 func TestPortPreflightConflicts(t *testing.T) {
@@ -122,79 +171,43 @@ func TestEnsurePortForwarding(t *testing.T) {
 	}
 }
 
-func TestNeedsDNSServiceInstall(t *testing.T) {
-	if runtime.GOOS == "linux" {
-		if needsDNSServiceInstall() {
-			t.Error("needsDNSServiceInstall should return false on linux")
-		}
-	}
-	// On macOS the result depends on whether plists exist — skip assertion
-}
-
-func TestIsDNSContainerUnit(t *testing.T) {
-	if runtime.GOOS == "linux" {
-		if !isDNSContainerUnit() {
-			t.Error("isDNSContainerUnit should return true on linux")
-		}
-	} else {
-		if isDNSContainerUnit() {
-			t.Error("isDNSContainerUnit should return false on macOS")
-		}
+// The NetworkManager dispatcher restarts lerd-dns on every interface event, so
+// a resume that brings several links back at once can fire more restarts than
+// systemd's default allows and park the unit in failed for good (#1087). The
+// directive only works in [Unit], which is how #1087 shipped broken.
+func TestDNSServiceHasNoStartRateLimit(t *testing.T) {
+	unit, _, _ := strings.Cut(dnsServiceContent("/bin/lerd", "127.0.0.1"), "[Service]")
+	if !strings.Contains(unit, "StartLimitIntervalSec=0") {
+		t.Errorf("StartLimitIntervalSec=0 must sit in [Unit]:\n%s", unit)
 	}
 }
 
-func TestPullDNSImages(t *testing.T) {
-	jobs := pullDNSImages()
-	if runtime.GOOS == "linux" {
-		if len(jobs) == 0 {
-			t.Error("pullDNSImages should return build jobs on linux")
-		}
-	} else {
-		if len(jobs) != 0 {
-			t.Error("pullDNSImages should return nil on macOS")
+func TestDNSServiceRunsTheBuiltInServer(t *testing.T) {
+	got := dnsServiceContent("/home/u/.local/bin/lerd", "127.0.0.1")
+	for _, want := range []string{
+		"ExecStart=/home/u/.local/bin/lerd dns-serve --listen 127.0.0.1\n",
+		"Restart=always",
+		"WantedBy=default.target",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("unit is missing %q:\n%s", want, got)
 		}
 	}
 }
 
-func TestFileChangedBy(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "f")
+// Where lerd-dns answers the LAN itself it has to take every interface, or
+// lan:expose would leave remote machines with nothing on lanIP:5300.
+func TestDNSListenHostFollowsWhoBindsTheLAN(t *testing.T) {
+	prev := lerdDNSBindsLANPort
+	t.Cleanup(func() { lerdDNSBindsLANPort = prev })
 
-	// Missing before, written after -> changed.
-	changed, err := fileChangedBy(path, func() error { return os.WriteFile(path, []byte("a"), 0644) })
-	if err != nil {
-		t.Fatalf("unexpected err: %v", err)
+	lerdDNSBindsLANPort = false
+	if got := dnsListenHost(); got != "127.0.0.1" {
+		t.Errorf("behind the forwarder lerd-dns must stay on loopback, got %s", got)
 	}
-	if !changed {
-		t.Error("creating the file should count as a change")
-	}
-
-	// Same content rewritten -> not changed.
-	changed, err = fileChangedBy(path, func() error { return os.WriteFile(path, []byte("a"), 0644) })
-	if err != nil {
-		t.Fatalf("unexpected err: %v", err)
-	}
-	if changed {
-		t.Error("rewriting identical content should not count as a change")
-	}
-
-	// Different content -> changed.
-	changed, err = fileChangedBy(path, func() error { return os.WriteFile(path, []byte("b"), 0644) })
-	if err != nil {
-		t.Fatalf("unexpected err: %v", err)
-	}
-	if !changed {
-		t.Error("new content should count as a change")
-	}
-
-	// mutate error is propagated and reported as no change.
-	wantErr := errors.New("boom")
-	changed, err = fileChangedBy(path, func() error { return wantErr })
-	if !errors.Is(err, wantErr) {
-		t.Errorf("expected mutate error to propagate, got %v", err)
-	}
-	if changed {
-		t.Error("a failed mutate should report no change")
+	lerdDNSBindsLANPort = true
+	if got := dnsListenHost(); got != "0.0.0.0" {
+		t.Errorf("answering the LAN itself needs every interface, got %s", got)
 	}
 }
 
@@ -267,11 +280,6 @@ func TestInstallAutostart(t *testing.T) {
 	if mgr.enabled != "lerd-autostart" {
 		t.Errorf("enabled %q, want lerd-autostart", mgr.enabled)
 	}
-}
-
-func TestInstallCleanupScript(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	installCleanupScript()
 }
 
 func TestAddShellShims_LaravelShim(t *testing.T) {
@@ -548,11 +556,15 @@ func TestAddShellShims_LaravelShimRespectsComposerHome(t *testing.T) {
 func TestAddShellShims_NodeShimChecksDefaultAlias(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", tmp)
+	t.Setenv("XDG_CONFIG_HOME", tmp)
 	t.Setenv("HOME", tmp)
 	t.Setenv("SHELL", "/bin/sh")
 
 	binDir := filepath.Join(tmp, "lerd", "bin")
 	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "fnm"), []byte("x"), 0755); err != nil {
 		t.Fatal(err)
 	}
 	if err := addShellShims(true); err != nil {
@@ -644,7 +656,7 @@ func TestDetectSystemNode_findsNvmDirEvenWhenPathIsEmpty(t *testing.T) {
 	}
 }
 
-// detectNvm resolves the nvm dir through the global config first and, on macOS,
+// detectUserManager resolves the nvm dir through the global config first and, on macOS,
 // through the Homebrew prefixes, so without this the assertions read whatever
 // the developer's own machine has installed.
 func isolateNvmLookup(t *testing.T) {
@@ -655,21 +667,57 @@ func isolateNvmLookup(t *testing.T) {
 	t.Cleanup(func() { hostbin.ExtraDirs = prev })
 }
 
+// A user's own fnm counts like an nvm, an nvm next to it wins, and an fnm lerd
+// installed is not the user's.
+func TestDetectUserManager_Fnm(t *testing.T) {
+	isolateNvmLookup(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("NVM_DIR", "")
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	write := func(path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write(filepath.Join(home, ".cargo", "bin", "fnm"))
+	if got := detectUserManager(); got != "fnm" {
+		t.Errorf("user's fnm: got %q", got)
+	}
+	write(filepath.Join(home, ".nvm", "nvm.sh"))
+	if got := detectUserManager(); got != "nvm" {
+		t.Errorf("nvm next to fnm: got %q", got)
+	}
+	if err := os.Remove(filepath.Join(home, ".nvm", "nvm.sh")); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(config.BinDir(), "fnm"))
+	if got := detectUserManager(); got != "" {
+		t.Errorf("lerd's own fnm: got %q", got)
+	}
+}
+
 // An nvm with no Node versions in it is invisible to detectSystemNode, so
-// detectNvm is what makes the management question reach that user at all.
-func TestDetectNvm(t *testing.T) {
+// detectUserManager is what makes the management question reach that user at all.
+func TestDetectUserManager_Nvm(t *testing.T) {
 	t.Run("empty nvm dir under NVM_DIR counts", func(t *testing.T) {
 		isolateNvmLookup(t)
 		tmp := t.TempDir()
 		t.Setenv("NVM_DIR", tmp)
-		if detectNvm() {
-			t.Error("detectNvm true for a directory with no nvm.sh")
+		if detectUserManager() == "nvm" {
+			t.Error("detectUserManager true for a directory with no nvm.sh")
 		}
 		if err := os.WriteFile(filepath.Join(tmp, "nvm.sh"), []byte("#!/bin/bash\n"), 0644); err != nil {
 			t.Fatal(err)
 		}
-		if !detectNvm() {
-			t.Error("detectNvm false even though $NVM_DIR holds nvm.sh")
+		if detectUserManager() != "nvm" {
+			t.Error("detectUserManager false even though $NVM_DIR holds nvm.sh")
 		}
 	})
 
@@ -684,8 +732,8 @@ func TestDetectNvm(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(tmp, ".nvm", "nvm.sh"), []byte("#!/bin/bash\n"), 0644); err != nil {
 			t.Fatal(err)
 		}
-		if !detectNvm() {
-			t.Error("detectNvm false for an nvm.sh in the default ~/.nvm")
+		if detectUserManager() != "nvm" {
+			t.Error("detectUserManager false for an nvm.sh in the default ~/.nvm")
 		}
 	})
 }

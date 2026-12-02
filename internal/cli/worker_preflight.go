@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -33,7 +34,23 @@ func validateWorkerUnitFields(unitName string, fields map[string]string) error {
 			return fmt.Errorf("worker unit %q: %s must not contain newline or NUL", unitName, name)
 		}
 	}
-	return nil
+	return validateRestartPolicy(unitName, fields["restart"])
+}
+
+// knownRestartPolicies are the systemd Restart= values lerd writes. systemd
+// ignores a value it cannot parse and falls back to Restart=no, so a policy
+// added to the store after this binary shipped would produce a worker that
+// starts once and never returns from its first crash. Refuse it instead, the
+// way an unknown env format is refused rather than written.
+var knownRestartPolicies = []string{
+	"no", "always", "on-success", "on-failure", "on-abnormal", "on-abort", "on-watchdog",
+}
+
+func validateRestartPolicy(unitName, restart string) error {
+	if restart == "" || slices.Contains(knownRestartPolicies, restart) {
+		return nil
+	}
+	return fmt.Errorf("worker unit %q: restart policy %q is not one this version of lerd can write; update lerd to use this framework definition", unitName, restart)
 }
 
 // workerStartPreflight gates a WorkerStartForSite call on the framework's
@@ -77,6 +94,13 @@ func workerStartPreflight(sitePath, workerName string, w config.FrameworkWorker)
 	if msg := missingWorkerProgramMsg(workerName, sitePath, w); msg != "" {
 		return errors.New(msg)
 	}
+	return workerRulesBlock(sitePath, workerName, w)
+}
+
+// workerRulesBlock reports why check or exclude_check rule the worker out here.
+// lerd start asks too: a saved worker can stop applying (Horizon after a switch
+// away from Redis) and would otherwise start from its old unit.
+func workerRulesBlock(sitePath, workerName string, w config.FrameworkWorker) error {
 	if w.Check != nil && !config.MatchesRule(sitePath, *w.Check) {
 		if msg := hostWorkerNotReadyMsg(workerName, sitePath, w); msg != "" {
 			return errors.New(msg)
@@ -107,7 +131,7 @@ func missingRequiredServiceMsg(workerName, sitePath string, w config.FrameworkWo
 	if running, _ := podman.ContainerRunning("lerd-" + name); running {
 		return ""
 	}
-	return fmt.Sprintf("worker %q needs the %s service, which is not running\nStart it first: lerd services start %s", workerName, name, name)
+	return fmt.Sprintf("worker %q needs the %s service, which is not running\nStart it first: lerd service start %s", workerName, name, name)
 }
 
 // requiredServiceFor returns the service the worker needs on this site, or ""
@@ -200,9 +224,14 @@ func errNoUsableNode() error {
 // Keeps the message short — the user only needs to know which dependency
 // triggered the gate, not the full rule shape.
 func describeRule(r config.FrameworkRule) string {
+	if r.WhenEnv != "" {
+		return describeRule(config.FrameworkRule{Composer: r.Composer, Package: r.Package, File: r.File}) + " with " + r.WhenEnv
+	}
 	switch {
 	case r.Composer != "":
 		return "composer package " + r.Composer
+	case r.Package != nil:
+		return "package " + r.Package.Name + " in " + r.Package.File
 	case r.File != "":
 		return "file " + r.File
 	default:

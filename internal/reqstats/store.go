@@ -2,6 +2,7 @@ package reqstats
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -22,6 +23,7 @@ func RecordFrom(r AccessRecord, site string, at time.Time) Record {
 		Status: r.Status,
 		Millis: r.SecondsToMillis(),
 		URI:    StripQueryFragment(r.URI),
+		RID:    r.RID,
 	}
 }
 
@@ -72,6 +74,11 @@ type Record struct {
 	// (suspended workers waking, cold caches) whose inflated time would skew the
 	// timing view, so it's kept out of the percentiles but still counted.
 	Cold bool
+	// RID is the request id debug capture grouped the request's events under.
+	RID string
+	// ID is the row's rowid, set on read: two requests can share a millisecond,
+	// so it is what tells the newer apart.
+	ID int64
 }
 
 // LatencyBucket is one bar of the response-time histogram. UpperMillis is the
@@ -128,6 +135,11 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate cold column: %w", err)
 	}
+	if _, err := db.Exec(`ALTER TABLE requests ADD COLUMN rid TEXT NOT NULL DEFAULT ''`); err != nil &&
+		!strings.Contains(err.Error(), "duplicate column name") {
+		db.Close()
+		return nil, fmt.Errorf("migrate rid column: %w", err)
+	}
 	return &Store{db: db}, nil
 }
 
@@ -140,7 +152,8 @@ CREATE TABLE IF NOT EXISTS requests (
   status INTEGER NOT NULL,
   ms     REAL    NOT NULL,
   uri    TEXT    NOT NULL,
-  cold   INTEGER NOT NULL DEFAULT 0
+  cold   INTEGER NOT NULL DEFAULT 0,
+  rid    TEXT    NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_requests_site_at ON requests(site, at_ms);
 -- The site-first index cannot serve a bare at_ms range, which is what every
@@ -160,14 +173,14 @@ func (s *Store) Insert(recs []Record) error {
 	if err != nil {
 		return err
 	}
-	stmt, err := tx.Prepare(`INSERT INTO requests(at_ms, site, route, method, status, ms, uri, cold) VALUES(?,?,?,?,?,?,?,?)`)
+	stmt, err := tx.Prepare(`INSERT INTO requests(at_ms, site, route, method, status, ms, uri, cold, rid) VALUES(?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		tx.Rollback()
 		return err
 	}
 	defer stmt.Close()
 	for _, r := range recs {
-		if _, err := stmt.Exec(r.At.UnixMilli(), r.Site, r.Route, r.Method, r.Status, r.Millis, r.URI, boolToInt(r.Cold)); err != nil {
+		if _, err := stmt.Exec(r.At.UnixMilli(), r.Site, r.Route, r.Method, r.Status, r.Millis, r.URI, boolToInt(r.Cold), r.RID); err != nil {
 			tx.Rollback()
 			return err
 		}
@@ -273,7 +286,7 @@ func (s *Store) Recent(site string, limit int) ([]Record, error) {
 	// Over-fetch and drop static assets in Go, so a burst of asset requests can't
 	// crowd real requests out of the list; the scan is capped so it stays cheap.
 	rows, err := s.db.Query(
-		`SELECT at_ms, route, method, status, ms, uri, cold FROM requests WHERE site = ? ORDER BY at_ms DESC LIMIT ?`,
+		`SELECT rowid, at_ms, route, method, status, ms, uri, cold, rid FROM requests WHERE site = ? ORDER BY at_ms DESC, rowid DESC LIMIT ?`,
 		site, limit*20+100)
 	if err != nil {
 		return nil, err
@@ -288,7 +301,7 @@ func (s *Store) Recent(site string, limit int) ([]Record, error) {
 		var atMs int64
 		var cold int
 		var r = Record{Site: site}
-		if err := rows.Scan(&atMs, &r.Route, &r.Method, &r.Status, &r.Millis, &r.URI, &cold); err != nil {
+		if err := rows.Scan(&r.ID, &atMs, &r.Route, &r.Method, &r.Status, &r.Millis, &r.URI, &cold, &r.RID); err != nil {
 			return nil, err
 		}
 		if !IsAppRequest(r.Status, r.URI, r.Millis) || excluded[r.Route] {
@@ -307,7 +320,7 @@ func (s *Store) Recent(site string, limit int) ([]Record, error) {
 // percentile and local request volumes are small.
 func (s *Store) SiteAnalytics(site string, since, until time.Time) (Analytics, error) {
 	rows, err := s.db.Query(
-		`SELECT at_ms, route, method, status, ms, uri, cold FROM requests
+		`SELECT at_ms, route, method, status, ms, uri, cold, rid FROM requests
 		 WHERE site = ? AND at_ms >= ? AND at_ms < ? ORDER BY at_ms ASC`,
 		site, since.UnixMilli(), until.UnixMilli())
 	if err != nil {
@@ -322,16 +335,17 @@ func (s *Store) SiteAnalytics(site string, since, until time.Time) (Analytics, e
 		method, example string
 		warm            []float64
 		total           int
+		slowest         *Sample
 	}
 	routes := map[string]*agg{}
 	minutes := map[int64]int{}
 
 	for rows.Next() {
 		var atMs int64
-		var route, method, uri string
+		var route, method, uri, rid string
 		var status, cold int
 		var ms float64
-		if err := rows.Scan(&atMs, &route, &method, &status, &ms, &uri, &cold); err != nil {
+		if err := rows.Scan(&atMs, &route, &method, &status, &ms, &uri, &cold, &rid); err != nil {
 			return Analytics{}, err
 		}
 		// New ones aren't recorded; filtering on read also drops any already stored
@@ -360,6 +374,9 @@ func (s *Store) SiteAnalytics(site string, since, until time.Time) (Analytics, e
 		warm = append(warm, ms)
 		a.Distribution[bucketIndex(ms)].Count++
 		r.warm = append(r.warm, ms)
+		if r.slowest == nil || ms > r.slowest.Millis {
+			r.slowest = &Sample{AtMillis: atMs, URI: uri, Status: status, Millis: ms, RID: rid}
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return Analytics{}, err
@@ -383,6 +400,7 @@ func (s *Store) SiteAnalytics(site string, since, until time.Time) (Analytics, e
 			P95Millis:       round1(percentile(r.warm, 95)),
 			RecentP95Millis: round1(percentile(recent, 95)),
 			Samples:         r.total,
+			Slowest:         r.slowest,
 		})
 	}
 	sort.Slice(a.Routes, func(i, j int) bool {
@@ -439,4 +457,109 @@ func classify(s *StatusCounts, status int) {
 	case 5:
 		s.C5xx++
 	}
+}
+
+// SlowestRIDs names every request since the given time that leads, or can
+// still come to lead, its route's slowest in a window ending now: one no later
+// request outran. As a window slides, its leader ages out and the slowest of
+// what follows takes over, so keeping only today's leaders would lose the next.
+// Rows are filtered as SiteAnalytics filters them, so the two never disagree.
+func (s *Store) SlowestRIDs(since time.Time) (map[string]bool, error) {
+	var l Leaders
+	if _, err := s.Follow(&l, since); err != nil {
+		return nil, err
+	}
+	return l.RIDs(), nil
+}
+
+// Leaders is what SlowestRIDs names, held per route so it can follow the store
+// one arrival at a time. The zero value is empty and reads from the start.
+type Leaders struct {
+	routes map[[2]string][]leader
+	// last is the newest row taken in, and lastAt and lastRID what it held, so
+	// a rowid handed out again once its row was deleted is told apart.
+	last    int64
+	lastAt  int64
+	lastRID string
+}
+
+type leader struct {
+	rid string
+	ms  float64
+}
+
+// RIDs is the set of leading requests that carry a request id.
+func (l *Leaders) RIDs() map[string]bool {
+	out := map[string]bool{}
+	for _, route := range l.routes {
+		for _, ld := range route {
+			if ld.rid != "" {
+				out[ld.rid] = true
+			}
+		}
+	}
+	return out
+}
+
+// add takes in a request newer than every one held: it leads its route from
+// now on, and whatever it outran never can again. A route's leaders run from
+// slowest to fastest, so the ones it outran are all at the end.
+func (l *Leaders) add(k [2]string, rid string, ms float64) {
+	if l.routes == nil {
+		l.routes = map[[2]string][]leader{}
+	}
+	route := l.routes[k]
+	for len(route) > 0 && route[len(route)-1].ms < ms {
+		route = route[:len(route)-1]
+	}
+	l.routes[k] = append(route, leader{rid: rid, ms: ms})
+}
+
+// Follow takes the requests stored since the last call into l, reporting
+// whether there were any. Rows older than since never enter, so dropping
+// requests that aged out means following again from a fresh Leaders.
+func (s *Store) Follow(l *Leaders, since time.Time) (bool, error) {
+	if l.last > 0 {
+		var at int64
+		var rid string
+		err := s.db.QueryRow(`SELECT at_ms, rid FROM requests WHERE rowid = ?`, l.last).Scan(&at, &rid)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && (at != l.lastAt || rid != l.lastRID)) {
+			*l = Leaders{}
+		} else if err != nil {
+			return false, err
+		}
+	}
+	excluded, err := s.AllExcludedRoutes()
+	if err != nil {
+		return false, err
+	}
+	rows, err := s.db.Query(
+		`SELECT rowid, at_ms, site, route, status, ms, uri, rid FROM requests
+		 WHERE rowid > ? AND at_ms >= ? AND cold = 0 ORDER BY at_ms, rowid`,
+		l.last, since.UnixMilli())
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+
+	took := false
+	for rows.Next() {
+		var id, at int64
+		var key, route, uri, rid string
+		var status int
+		var ms float64
+		if err := rows.Scan(&id, &at, &key, &route, &status, &ms, &uri, &rid); err != nil {
+			return took, err
+		}
+		if id > l.last {
+			l.last, l.lastAt, l.lastRID = id, at, rid
+		}
+		site, _ := SplitKey(key)
+		if !IsAppRequest(status, uri, ms) || excluded[site][route] {
+			continue
+		}
+		l.add([2]string{key, route}, rid, ms)
+		took = true
+	}
+	return took, rows.Err()
 }

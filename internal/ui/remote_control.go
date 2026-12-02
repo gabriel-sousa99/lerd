@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
-	"runtime"
 	"strings"
 	"time"
 
 	lerdcli "github.com/gabriel-sousa99/lerd/internal/cli"
 	"github.com/gabriel-sousa99/lerd/internal/config"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
+	"github.com/gabriel-sousa99/lerd/internal/lanip"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -28,9 +29,19 @@ var loopbackOnlyRoutes = []string{
 	"/api/lerd/stop",            // shuts down all lerd containers
 	"/api/lerd/quit",            // exits the dashboard process
 	"/api/lerd/update-terminal", // spawns a terminal emulator on the host
+	"/api/tray/action",          // stops lerd and runs lerd commands, like the buttons above
+	"/api/desktop/ws",           // the desktop app's feed of desktop notifications
 	"/api/logs/terminal",        // spawns a terminal emulator on the host
 	"/api/browse",               // browses host filesystem
 	"/api/push/test",            // fires notifications onto subscribed devices
+	"/api/settings/mcp",         // writes AI assistants' config under the host user's home
+	"/api/sites/branch-switch",  // runs composer, npm and migrations; restores database snapshots
+	"/api/sites/branch-plan",    // reads the site's database and its snapshots
+	"/api/sites/pull",           // pulls with the host user's git credentials, then runs composer, npm and migrations
+	"/api/sites/pull-plan",      // fetches with the host user's git credentials
+	"/api/sites/pull-undo",      // resets the checkout, runs composer and npm, restores database snapshots
+	"/api/sites/git-diff",       // reads uncommitted files, untracked secrets included
+	"/api/sites/git-commit",     // commits and pushes with the host user's git identity and credentials
 }
 
 // loopbackOnlyRoutePrefixes are endpoint subtrees restricted in full, so a
@@ -52,6 +63,8 @@ var loopbackOnlyRoutePrefixes = []string{
 	// what a directory would be configured with to do it.
 	"/api/runs",
 	"/api/project",
+	// Installs code that later runs as the user.
+	"/api/plugin-manager",
 }
 
 // loopbackOnlyServiceSubactions are the per-service actions (under
@@ -70,8 +83,10 @@ var loopbackOnlyServiceSubactions = []string{
 var loopbackOnlySiteSubactions = []string{
 	"/terminal", // opens an interactive shell on the host
 	"/env",      // raw .env content + backups + restore (APP_KEY, DB creds, tokens)
-	"/tinker",   // evaluates arbitrary PHP in the site's container (full env: DB creds, secrets) — host RCE, same risk class as /terminal
-	"/editor",   // spawns a GUI editor process on the host, same class as /terminal
+	"/tinker",
+	"/editor",
+	"/git:fetch", // both talk to the remote with the host user's git credentials
+	"/git:push",
 }
 
 // remoteFullAccessEnabled reports whether authenticated remote sessions have
@@ -140,7 +155,7 @@ func isLoopbackOnlyPath(path string) bool {
 			return true
 		}
 	}
-	if matchesSubaction(path, "/api/sites/", loopbackOnlySiteSubactions) {
+	if isLoopbackOnlyPluginPath(path) || matchesSubaction(path, "/api/sites/", loopbackOnlySiteSubactions) {
 		return true
 	}
 	return matchesSubaction(path, "/api/services/", loopbackOnlyServiceSubactions)
@@ -197,7 +212,7 @@ const csrfHeader = "X-Lerd-CSRF"
 func csrfExemptPath(path string) bool {
 	switch path {
 	case "/api/remote-setup", "/api/webhooks/mailpit", "/api/internal/notify",
-		"/api/internal/snapshot-run":
+		"/api/internal/snapshot-run", "/api/internal/plugin-failed":
 		return true
 	}
 	return strings.HasPrefix(path, "/api/sites/") && strings.HasSuffix(path, "/unpause")
@@ -218,6 +233,9 @@ func csrfExemptPath(path string) bool {
 // preflight for its own origins, so the header's presence is proof enough.
 func passesCSRF(r *http.Request) bool {
 	if v, _ := r.Context().Value(ctxKeyUnixSocket{}).(bool); v {
+		return true
+	}
+	if hasValidPluginToken(r) {
 		return true
 	}
 	switch r.Header.Get("Sec-Fetch-Site") {
@@ -391,6 +409,7 @@ func handleAccessMode(w http.ResponseWriter, r *http.Request) {
 	lanExposed := cfg != nil && cfg.LAN.Exposed
 	writeJSON(w, map[string]any{
 		"local_control": hasHostActionAuthority(r),
+		"local":         isLocalControlRequest(r),
 		"lan_exposed":   lanExposed,
 	})
 }
@@ -417,14 +436,14 @@ func handleLANStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		lanIP := ""
 		if exposed {
-			lanIP = uiPrimaryLANIP()
+			lanIP = lanip.Primary()
 		}
 		writeJSON(w, map[string]any{
 			"exposed":            exposed,
 			"services_enabled":   servicesEnabled,
 			"services_reachable": exposed && servicesEnabled,
 			"lan_ip":             lanIP,
-			"macos":              runtime.GOOS == "darwin",
+			"macos":              platform.Current.UsesMachineVM,
 		})
 		return
 
@@ -533,31 +552,6 @@ func handleLANStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-}
-
-// uiPrimaryLANIP duplicates the dial-trick from cli/dns.go because importing
-// cli from ui would risk a cycle. Cheap.
-func uiPrimaryLANIP() string {
-	conn, err := net.Dial("udp4", "1.1.1.1:80")
-	if err == nil {
-		defer conn.Close()
-		return conn.LocalAddr().(*net.UDPAddr).IP.String()
-	}
-	ifaces, _ := net.Interfaces()
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addrs, _ := iface.Addrs()
-		for _, addr := range addrs {
-			if ipnet, ok := addr.(*net.IPNet); ok {
-				if v4 := ipnet.IP.To4(); v4 != nil && !v4.IsLoopback() {
-					return v4.String()
-				}
-			}
-		}
-	}
-	return ""
 }
 
 // handleRemoteControl serves /api/remote-control. The middleware already
@@ -698,7 +692,7 @@ func handleRemoteSetupGenerate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	lanIP := uiPrimaryLANIP()
+	lanIP := lanip.Primary()
 	target := lanIP
 	if target == "" {
 		target = "<server-ip>"
@@ -743,17 +737,14 @@ func hasValidTrustToken(r *http.Request) bool {
 	if claimed == "" {
 		return false
 	}
-	token, err := nginx.LoadOrGenerateTrustToken()
+	token, err := webserver.LoadOrGenerateTrustToken()
 	return err == nil && token != "" &&
 		subtle.ConstantTimeCompare([]byte(claimed), []byte(token)) == 1
 }
 
 func isLocalControlRequest(r *http.Request) bool {
-	if v, _ := r.Context().Value(ctxKeyUnixSocket{}).(bool); v {
-		return true
-	}
-	if hasValidTrustToken(r) {
-		return true
+	if relayedByVhost(r) {
+		return vhostIsLocal(r)
 	}
 	if forwardedByProxy(r) {
 		return false
@@ -799,15 +790,14 @@ func hasHostActionAuthority(r *http.Request) bool {
 //     per-install token. Kept for backward compatibility with old vhosts
 //     that may still inject the header; new installs use the unix socket.
 func isLoopbackRequest(r *http.Request) bool {
-	if v, _ := r.Context().Value(ctxKeyUnixSocket{}).(bool); v {
-		return true
+	// The vhost goes first: on macOS gvproxy hands it over from a loopback peer.
+	if relayedByVhost(r) {
+		return vhostIsLocal(r)
 	}
 	peer, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		peer = r.RemoteAddr
 	}
-	if ip := net.ParseIP(peer); ip != nil && ip.IsLoopback() {
-		return true
-	}
-	return hasValidTrustToken(r)
+	ip := net.ParseIP(peer)
+	return ip != nil && ip.IsLoopback()
 }

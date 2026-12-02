@@ -45,7 +45,7 @@ describe('HeroStatus', () => {
     sites.set([]);
     unhealthyWorkers.set([]);
     version.set({ current: '1.0.0', latest: '1.0.0', hasUpdate: false } as never);
-    accessMode.set({ localControl: true, lanExposed: false, checked: true });
+    accessMode.set({ localControl: true, local: true, lanExposed: false, checked: true });
     lerdStarting.set(false);
     lerdStartStep.set('');
     lerdStartUnit.set('');
@@ -83,7 +83,7 @@ describe('HeroStatus', () => {
 
   // A LAN viewer cannot run host commands, so it gets the link only.
   it('hides the start button without local control', () => {
-    accessMode.set({ localControl: false, lanExposed: true, checked: true });
+    accessMode.set({ localControl: false, local: false, lanExposed: true, checked: true });
     setStatus({ nginx: { running: false } });
     const { queryByText, getByText } = render(HeroStatus);
     expect(queryByText('Start Lerd')).toBeNull();
@@ -124,10 +124,18 @@ describe('HeroStatus', () => {
     expect(getByText('mysql')).toBeTruthy();
   });
 
-  // Failing workers are healed, not started: that branch keeps its own action.
-  it('leaves the worker failure banner alone', () => {
+  // The healthy summary lives in the dashboard header, so a healthy stack
+  // costs no row of its own.
+  it('renders nothing while everything is running', () => {
+    const { container } = render(HeroStatus);
+    expect(container.textContent?.trim()).toBe('');
+  });
+
+  // Failing workers already get the floating heal toast; a second banner
+  // here would say the same thing twice.
+  it('leaves failing workers to the heal toast', () => {
     unhealthyWorkers.set([{ unit: 'lerd-q', worker: 'queue', site: 'app.test' }] as never);
-    const { queryByText } = render(HeroStatus);
-    expect(queryByText('Start Lerd')).toBeNull();
+    const { container } = render(HeroStatus);
+    expect(container.textContent?.trim()).toBe('');
   });
 });

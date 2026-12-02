@@ -13,14 +13,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/gabriel-sousa99/lerd/internal/certs"
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/envfile"
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/siteops"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 // ComputeSecondaryDomain returns the domain a secondary occupies on the group
@@ -78,10 +79,14 @@ func AssignSecondary(main, secondary *config.Site, label string, shareDB bool) e
 	if siblingLabelUsed(reg, main.Name, label, secondary.Name) {
 		return fmt.Errorf("another secondary in group %q already uses the subdomain %q", main.Name, label)
 	}
-	if taken, err := WorktreeLabelTaken(main, label); err != nil {
+	if err := mainLabelFree(main, label); err != nil {
 		return err
-	} else if taken {
-		return fmt.Errorf("the main site %q has a git worktree using the subdomain %q; pick another label", main.Name, label)
+	}
+
+	if shareDB {
+		if err := sharableDatabases(main, secondary); err != nil {
+			return err
+		}
 	}
 
 	mainPromoted := false
@@ -145,6 +150,11 @@ func SetSecondarySharedDB(secondary *config.Site, shareDB bool) error {
 	if main == nil {
 		return fmt.Errorf("group %q has no main site", secondary.Group)
 	}
+	if shareDB {
+		if err := sharableDatabases(main, secondary); err != nil {
+			return err
+		}
+	}
 	secondary.GroupSharedDB = shareDB
 	if err := config.AddSite(*secondary); err != nil {
 		return fmt.Errorf("updating site registry: %w", err)
@@ -157,11 +167,35 @@ func SetSecondarySharedDB(secondary *config.Site, shareDB bool) error {
 	return nil
 }
 
-// MainDBName returns the database name a shared-DB secondary should use: the
-// group main's DB_DATABASE, falling back to the main's canonical slug.
+// sharableDatabases refuses a share when either site keeps its database in a
+// file: its DB_DATABASE is a path, so a schema name written there points the
+// app at a file that does not exist.
+func sharableDatabases(main, secondary *config.Site) error {
+	for _, s := range []*config.Site{main, secondary} {
+		if usesFileDatabase(s.Path) {
+			return fmt.Errorf("site %q keeps its database in a file, so the group cannot share one database", s.Name)
+		}
+	}
+	return nil
+}
+
+// usesFileDatabase reports whether the site's .env names a driver no database
+// engine serves, SQLite being the one in practice.
+func usesFileDatabase(path string) bool {
+	v := envfile.ReadKey(filepath.Join(path, ".env"), "DB_CONNECTION")
+	return v != "" && !config.IsServerDBDriver(v)
+}
+
+// MainDBName returns the database a shared-DB secondary should use: the one the
+// main's env file names if it passes the name check (it reaches {{site}} in
+// shell commands), else the main's db.database, else its slug.
 func MainDBName(main *config.Site) string {
-	if db := envfile.ReadKey(filepath.Join(main.Path, ".env"), "DB_DATABASE"); db != "" {
+	binding := config.DBEnvBindingFor(main.Path)
+	if db := binding.Database(envfile.Reader(filepath.Join(main.Path, binding.File), binding.Format)); config.ValidateDatabaseName(db) == nil {
 		return db
+	}
+	if pc, err := config.LoadProjectConfig(main.Path); err == nil && pc.DB.Database != "" {
+		return pc.DB.Database
 	}
 	return config.SiteSlug(main.Name)
 }
@@ -186,13 +220,28 @@ func SharedDBNameFor(s *config.Site) (string, bool) {
 
 // applySharedDBEnv rewrites DB_DATABASE in the secondary's .env, but only when
 // the file already declares it (a site with no database is left untouched).
+// Its worktrees sharing that database follow; an isolated one keeps its own.
 func applySharedDBEnv(secondary *config.Site, dbName string) {
 	envPath := filepath.Join(secondary.Path, ".env")
-	if envfile.ReadKey(envPath, "DB_DATABASE") == "" {
+	old := envfile.ReadKey(envPath, "DB_DATABASE")
+	if old == "" || usesFileDatabase(secondary.Path) {
 		return
 	}
-	if err := envfile.ApplyUpdates(envPath, map[string]string{"DB_DATABASE": dbName}); err != nil {
+	change := map[string]string{"DB_DATABASE": dbName}
+	if err := envfile.ApplyUpdates(envPath, change); err != nil {
 		fmt.Fprintf(os.Stderr, "lerd: updating DB_DATABASE for %s: %v\n", secondary.Name, err)
+		return
+	}
+	worktrees, _ := gitpkg.DetectWorktrees(secondary.Path, secondary.PrimaryDomain())
+	for _, wt := range worktrees {
+		wtEnv := filepath.Join(wt.Path, ".env")
+		carried := envfile.CarriedValues(envfile.ReadValues(wtEnv), map[string]string{"DB_DATABASE": old}, change)
+		if len(carried) == 0 {
+			continue
+		}
+		if err := envfile.ApplyUpdates(wtEnv, carried); err != nil {
+			fmt.Fprintf(os.Stderr, "lerd: updating DB_DATABASE for worktree %s of %s: %v\n", wt.Branch, secondary.Name, err)
+		}
 	}
 }
 
@@ -261,10 +310,8 @@ func SetSecondaryLabel(secondary *config.Site, newLabel string) error {
 	if siblingLabelUsed(reg, secondary.Group, newLabel, secondary.Name) {
 		return fmt.Errorf("another secondary in group %q already uses the subdomain %q", secondary.Group, newLabel)
 	}
-	if taken, err := WorktreeLabelTaken(main, newLabel); err != nil {
+	if err := mainLabelFree(main, newLabel); err != nil {
 		return err
-	} else if taken {
-		return fmt.Errorf("the main site %q has a git worktree using the subdomain %q; pick another label", main.Name, newLabel)
 	}
 
 	orig := snapshot(secondary)
@@ -338,6 +385,20 @@ func DissolveGroup(group string) error {
 	return firstErr
 }
 
+// mainLabelFree refuses a label the main site already serves on: a git
+// worktree's subdomain or one of its workers' proxy subdomains.
+func mainLabelFree(main *config.Site, label string) error {
+	if taken, err := WorktreeLabelTaken(main, label); err != nil {
+		return err
+	} else if taken {
+		return fmt.Errorf("the main site %q has a git worktree using the subdomain %q; pick another label", main.Name, label)
+	}
+	if slices.Contains(config.WorkerSubdomainHosts(*main), ComputeSecondaryDomain(main.PrimaryDomain(), label)) {
+		return fmt.Errorf("the main site %q serves a worker on the subdomain %q; pick another label", main.Name, label)
+	}
+	return nil
+}
+
 // WorktreeLabelTaken reports whether the main site has an active git worktree
 // whose subdomain would collide with the given label.
 func WorktreeLabelTaken(main *config.Site, label string) (bool, error) {
@@ -380,7 +441,7 @@ var regenerateSecondary = func(secondary *config.Site, oldPrimary string) error 
 		return err
 	}
 	_ = podman.WriteContainerHosts()
-	if err := nginx.Reload(); err != nil && !errors.Is(err, nginx.ErrNotRunning) {
+	if err := webserver.Reload(); err != nil && !errors.Is(err, webserver.ErrNotRunning) {
 		fmt.Fprintf(os.Stderr, "lerd: reloading nginx: %v\n", err)
 	}
 	if err := siteops.SyncEnvIfPrimaryChanged(secondary, oldPrimary); err != nil {

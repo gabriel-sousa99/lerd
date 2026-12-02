@@ -204,6 +204,24 @@ func TestAssignSecondary_rejectsWorktreeLabelCollision(t *testing.T) {
 	}
 }
 
+// A label the main site's worker already serves on is refused, the same as one
+// a worktree uses, so the secondary never shadows a declared worker subdomain.
+func TestAssignSecondary_rejectsWorkerSubdomainCollision(t *testing.T) {
+	setup(t)
+	mainPath := t.TempDir()
+	proj := &config.ProjectConfig{Framework: "laravel", CustomWorkers: map[string]config.FrameworkWorker{
+		"docs": {Command: "npx vitepress dev", Proxy: &config.WorkerProxy{Subdomain: "docs"}},
+	}}
+	if err := config.SaveProjectConfig(mainPath, proj); err != nil {
+		t.Fatal(err)
+	}
+	mustAdd(t, config.Site{Name: "starlane", Domains: []string{"starlane.test"}, Path: mainPath, Framework: "laravel"})
+	mustAdd(t, config.Site{Name: "docs", Domains: []string{"docs.test"}, Path: "/srv/docs"})
+	if err := AssignSecondary(reload(t, "starlane"), reload(t, "docs"), "docs", false); err == nil {
+		t.Error("expected error when a main-site worker already serves on the label")
+	}
+}
+
 func TestAssignSecondary_rejectsMainThatIsSecondary(t *testing.T) {
 	setup(t)
 	mustAdd(t, config.Site{Name: "sub", Domains: []string{"sub.starlane.test"}, Path: "/srv/sub", Group: "starlane", GroupSubdomain: "sub"})
@@ -456,5 +474,153 @@ func TestWorktreeLabelTaken(t *testing.T) {
 	}
 	if taken, err := WorktreeLabelTaken(main, "free"); err != nil || taken {
 		t.Errorf("expected free label available, got taken=%v err=%v", taken, err)
+	}
+}
+
+// A worktree of the secondary sharing its database follows it into the
+// group's shared one; a worktree with its own isolated database keeps it.
+func TestSetSecondarySharedDB_worktreesFollow(t *testing.T) {
+	setup(t)
+	mainDir := siteWithEnv(t, "starlane")
+	secDir := siteWithEnv(t, "admin_starlane")
+	shared, isolated := t.TempDir(), t.TempDir()
+	for name, dir := range map[string]string{"feat": shared, "iso": isolated} {
+		meta := filepath.Join(secDir, ".git", "worktrees", name)
+		if err := os.MkdirAll(meta, 0755); err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(filepath.Join(meta, "HEAD"), []byte("ref: refs/heads/"+name+"\n"), 0644)
+		os.WriteFile(filepath.Join(meta, "gitdir"), []byte(filepath.Join(dir, ".git")+"\n"), 0644)
+	}
+	os.WriteFile(filepath.Join(shared, ".env"), []byte("DB_DATABASE=admin_starlane\n"), 0644)
+	os.WriteFile(filepath.Join(isolated, ".env"), []byte("DB_DATABASE=admin_starlane_iso\n"), 0644)
+	mustAdd(t, config.Site{Name: "starlane", Domains: []string{"starlane.test"}, Path: mainDir})
+	mustAdd(t, config.Site{Name: "admin-starlane", Domains: []string{"admin-starlane.test"}, Path: secDir})
+	if err := AssignSecondary(reload(t, "starlane"), reload(t, "admin-starlane"), "admin", false); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SetSecondarySharedDB(reload(t, "admin-starlane"), true); err != nil {
+		t.Fatalf("SetSecondarySharedDB on: %v", err)
+	}
+	if got := envDB(t, shared); got != "starlane" {
+		t.Errorf("sharing worktree DB_DATABASE = %q, want starlane", got)
+	}
+	if got := envDB(t, isolated); got != "admin_starlane_iso" {
+		t.Errorf("isolated worktree DB_DATABASE = %q, want admin_starlane_iso", got)
+	}
+}
+
+func sqliteSite(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	env := "DB_CONNECTION=sqlite\nDB_DATABASE=database/database.sqlite\n"
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(env), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// A SQLite site's DB_DATABASE is a file path, so writing a schema name into it
+// points the app at a file that does not exist. Sharing is refused on either
+// side, and nothing is written.
+func TestSetSecondarySharedDB_refusesAFileDatabase(t *testing.T) {
+	setup(t)
+	mainDir := siteWithEnv(t, "starlane")
+	secDir := sqliteSite(t)
+	mustAdd(t, config.Site{Name: "starlane", Domains: []string{"starlane.test"}, Path: mainDir})
+	mustAdd(t, config.Site{Name: "sq", Domains: []string{"sq.test"}, Path: secDir})
+	if err := AssignSecondary(reload(t, "starlane"), reload(t, "sq"), "admin", false); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SetSecondarySharedDB(reload(t, "sq"), true); err == nil {
+		t.Error("sharing a database with a SQLite secondary was accepted")
+	}
+	if got := envDB(t, secDir); got != "database/database.sqlite" {
+		t.Errorf("DB_DATABASE = %q, want the SQLite file left alone", got)
+	}
+	if reload(t, "sq").GroupSharedDB {
+		t.Error("GroupSharedDB was recorded for a refused share")
+	}
+}
+
+func TestAssignSecondary_sharedDBRefusesASQLiteMain(t *testing.T) {
+	setup(t)
+	mainDir := sqliteSite(t)
+	secDir := siteWithEnv(t, "admin_sq")
+	mustAdd(t, config.Site{Name: "sq", Domains: []string{"sq.test"}, Path: mainDir})
+	mustAdd(t, config.Site{Name: "admin-sq", Domains: []string{"admin-sq.test"}, Path: secDir})
+
+	if err := AssignSecondary(reload(t, "sq"), reload(t, "admin-sq"), "admin", true); err == nil {
+		t.Error("sharing a SQLite main's database was accepted")
+	}
+	if got := envDB(t, secDir); got != "admin_sq" {
+		t.Errorf("secondary DB_DATABASE = %q, want it untouched", got)
+	}
+	if reload(t, "admin-sq").IsGroupSecondary() {
+		t.Error("the refused share still grouped the site")
+	}
+}
+
+// A secondary recorded as shared by an older binary still has to come back
+// from `separate` with its SQLite file intact.
+func TestSetSecondarySharedDB_separateLeavesAFileDatabaseAlone(t *testing.T) {
+	setup(t)
+	mainDir := siteWithEnv(t, "starlane")
+	secDir := sqliteSite(t)
+	mustAdd(t, config.Site{Name: "starlane", Domains: []string{"starlane.test"}, Group: "starlane", Path: mainDir})
+	mustAdd(t, config.Site{Name: "sq", Domains: []string{"admin.starlane.test"}, Group: "starlane", GroupSubdomain: "admin", GroupSharedDB: true, Path: secDir})
+
+	if err := SetSecondarySharedDB(reload(t, "sq"), false); err != nil {
+		t.Fatalf("separate: %v", err)
+	}
+	if got := envDB(t, secDir); got != "database/database.sqlite" {
+		t.Errorf("DB_DATABASE = %q, want the SQLite file left alone", got)
+	}
+}
+
+// A WordPress main keeps its database in wp-config.php, not .env, so its shared
+// secondaries must follow the database its .lerd.yaml names.
+func TestSharedDBNameForFollowsMainProjectDatabase(t *testing.T) {
+	setup(t)
+	mainDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(mainDir, ".lerd.yaml"), []byte("db:\n  service: mysql\n  database: starlane_dk\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustAdd(t, config.Site{Name: "starlane", Domains: []string{"starlane.test"}, Path: mainDir, Group: "starlane"})
+	shared := config.Site{Name: "admin", Domains: []string{"admin.starlane.test"}, Path: "/srv/admin", Group: "starlane", GroupSubdomain: "admin", GroupSharedDB: true}
+	mustAdd(t, shared)
+	if name, ok := SharedDBNameFor(&shared); !ok || name != "starlane_dk" {
+		t.Errorf("SharedDBNameFor = %q,%v, want starlane_dk,true", name, ok)
+	}
+}
+
+// The main's env file holds the database it really uses, an override included,
+// so it outranks the name .lerd.yaml asks for.
+func TestSharedDBNameForPrefersMainEffectiveDatabase(t *testing.T) {
+	setup(t)
+	mainDir := siteWithEnv(t, "pinned_db")
+	if err := os.WriteFile(filepath.Join(mainDir, ".lerd.yaml"), []byte("db:\n  service: mysql\n  database: starlane_dk\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustAdd(t, config.Site{Name: "starlane", Domains: []string{"starlane.test"}, Path: mainDir, Group: "starlane"})
+	shared := config.Site{Name: "admin", Domains: []string{"admin.starlane.test"}, Path: "/srv/admin", Group: "starlane", GroupSubdomain: "admin", GroupSharedDB: true}
+	mustAdd(t, shared)
+	if name, ok := SharedDBNameFor(&shared); !ok || name != "pinned_db" {
+		t.Errorf("SharedDBNameFor = %q,%v, want pinned_db,true", name, ok)
+	}
+}
+
+// The shared name reaches {{site}} in shell commands, so a main whose env file
+// names an unsafe database must not hand it to its secondaries.
+func TestSharedDBNameForRefusesUnsafeMainDatabase(t *testing.T) {
+	setup(t)
+	mainDir := siteWithEnv(t, "'app; id #'")
+	mustAdd(t, config.Site{Name: "starlane", Domains: []string{"starlane.test"}, Path: mainDir, Group: "starlane"})
+	shared := config.Site{Name: "admin", Domains: []string{"admin.starlane.test"}, Path: "/srv/admin", Group: "starlane", GroupSubdomain: "admin", GroupSharedDB: true}
+	mustAdd(t, shared)
+	if name, ok := SharedDBNameFor(&shared); !ok || name != "starlane" {
+		t.Errorf("SharedDBNameFor = %q,%v, want starlane,true", name, ok)
 	}
 }

@@ -13,10 +13,16 @@
 @theme {
   --color-lerd-red: var(--lerd-accent, #ff2d20);
   --color-lerd-redhov: var(--lerd-accent-hover, #e02419);
+  --color-lerd-onred: var(--lerd-on-accent, #ffffff);
   --color-lerd-bg: var(--lerd-bg, #0d0d0d);
   --color-lerd-card: var(--lerd-card, #161616);
   --color-lerd-border: var(--lerd-border, #262626);
   --color-lerd-muted: var(--lerd-muted, #404040);
+  --color-lerd-header: var(--lerd-header, var(--lerd-card, #161616));
+  --color-lerd-header-light: var(--lerd-header-light, var(--lerd-chrome-light, #ffffff));
+  --color-lerd-headerborder: var(--lerd-header-border, var(--lerd-chrome-border, #e5e7eb));
+  --color-lerd-chrome-light: var(--lerd-chrome-light, #ffffff);
+  --color-lerd-chromeborder: var(--lerd-chrome-border, #e5e7eb);
 
   --font-sans: Inter, ui-sans-serif, system-ui, sans-serif;
 }
@@ -64,6 +70,85 @@
 
 button {
   cursor: pointer;
+}
+
+/* Top strip of every page, painted like the nav rail so the two read as one
+   frame, and as tall as the list panel header so their borders line up
+   whether or not the strip carries buttons. */
+@utility page-header {
+  min-height: 49px;
+  background-color: var(--color-lerd-header-light);
+  border-bottom: 1px solid var(--color-lerd-headerborder);
+  &:is(.dark *) {
+    background-color: var(--color-lerd-header);
+  }
+}
+
+/* List hidden: the header makes room for the restore button and the body takes
+   the list's border, with the curved corner under the header. rail-edge draws
+   the border and corner alone, for a page that never has a list beside it. */
+.list-hidden::before,
+.rail-edge::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 1px;
+  z-index: 5;
+  pointer-events: none;
+  background: var(--color-lerd-headerborder);
+}
+.list-hidden .page-header,
+.rail-edge .page-header {
+  position: relative;
+  z-index: 6;
+}
+.list-hidden .page-header {
+  padding-left: 2.75rem;
+}
+/* Some headers pad an inner row instead of themselves; drop that so the gap
+   after the button matches the one before it. */
+.list-hidden .page-header > :first-child {
+  padding-left: 0;
+}
+.list-hidden .page-header::after,
+.rail-edge .page-header::after {
+  content: '';
+  position: absolute;
+  top: 100%;
+  left: 0;
+  width: 0.75rem;
+  height: 0.75rem;
+  z-index: 10;
+  pointer-events: none;
+  background: radial-gradient(
+    circle at 100% 100%,
+    transparent calc(0.75rem - 1px),
+    var(--color-lerd-headerborder) calc(0.75rem - 1px) 0.75rem,
+    var(--color-lerd-header-light) 0.75rem
+  );
+}
+.dark .list-hidden .page-header::after,
+.dark .rail-edge .page-header::after {
+  background: radial-gradient(
+    circle at 100% 100%,
+    transparent calc(0.75rem - 1px),
+    var(--color-lerd-headerborder) calc(0.75rem - 1px) 0.75rem,
+    var(--color-lerd-header) 0.75rem
+  );
+}
+
+/* The scrollbar keeps its room but only shows its thumb while the area is
+   hovered. The standard properties, unlike ::-webkit-scrollbar, repaint on an
+   ancestor's :hover, and they give the bar the same width in both states. */
+@utility scrollbar-autohide {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+  &:hover {
+    scrollbar-color: #ccc transparent;
+  }
+  &:is(.dark *):hover {
+    scrollbar-color: #333 transparent;
+  }
 }
 
 @utility no-scrollbar {
@@ -357,6 +442,36 @@ button {
   animation: lerd-panel-in 0.2s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+/* $lib/marquee: the clipped text drops its ellipsis and its content slides by
+   the measured overflow, pausing at each end. */
+@keyframes lerd-marquee {
+  0%,
+  15% {
+    transform: translateX(0);
+  }
+  85%,
+  100% {
+    transform: translateX(var(--marquee-shift));
+  }
+}
+.lerd-marquee {
+  text-overflow: clip;
+}
+.lerd-marquee > * {
+  display: inline-block;
+  animation: lerd-marquee var(--marquee-duration) ease-in-out infinite alternate;
+}
+
+/* The looping animations stop while the window is blurred or hidden (see
+   $lib/windowIdle): an unfocused window still repaints them every frame.
+   Transitions go too, so a background poll repaints once instead of animating. */
+:root[data-window-idle] :is(.animate-ping, .animate-pulse, .animate-spin, .lerd-pulse-ping, .lerd-marquee > *) {
+  animation-play-state: paused;
+}
+:root[data-window-idle] * {
+  transition: none !important;
+}
+
 /* Someone who asked their system for less motion gets none of it, including the
    transitions Svelte compiles to CSS animations. */
 @media (prefers-reduced-motion: reduce) {
@@ -368,4 +483,11 @@ button {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* The rail's rules fade out at both ends, so they read as a pause between groups
+   rather than a box edge. */
+.rail-rule {
+  height: 1px;
+  background: linear-gradient(to right, transparent, var(--color-lerd-headerborder) 30%, var(--color-lerd-headerborder) 70%, transparent);
 }

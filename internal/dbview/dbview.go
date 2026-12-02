@@ -9,14 +9,13 @@ import (
 	"sort"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
-	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/serviceops"
 	"github.com/gabriel-sousa99/lerd/internal/siteinfo"
 )
 
-// TestingSuffix names the paired testing database lerd creates alongside every
+// TestingSuffix names the paired testing database lerd creates alongside a
 // project database.
-const TestingSuffix = "_testing"
+const TestingSuffix = config.TestingDBSuffix
 
 // Owner is the site a database belongs to: the parent site's domain, plus the
 // branch when the database is a worktree's isolated one. The branch is what
@@ -155,7 +154,7 @@ func InstalledEngines() []string {
 // when the container is running. siteIndex is that engine's slice of
 // SiteIndexes; pass nil to leave owners unresolved.
 func Load(name string, siteIndex map[string]Owner) Engine {
-	status, _ := podman.UnitStatus("lerd-" + name)
+	status := serviceops.ServiceStatus(name)
 	snapOps := serviceops.SnapshotSupported(name, false)
 	eng := Engine{
 		Service:          name,

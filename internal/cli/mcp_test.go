@@ -7,7 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/gabriel-sousa99/lerd/internal/mcp"
+	"github.com/gabriel-sousa99/lerd/internal/plugins"
 )
 
 // TestEveryMCPToolIsDocumented guards against doc drift: the single canonical
@@ -39,7 +42,7 @@ func TestEveryMCPActionIsDocumented(t *testing.T) {
 	}
 }
 
-func TestWriteGlobalAISkills_writesAllThreeFiles(t *testing.T) {
+func TestWriteGlobalAISkills_writesEveryClientFile(t *testing.T) {
 	home := t.TempDir()
 
 	if err := WriteGlobalAISkills(home, false); err != nil {
@@ -48,6 +51,7 @@ func TestWriteGlobalAISkills_writesAllThreeFiles(t *testing.T) {
 
 	expect := []string{
 		filepath.Join(home, ".claude", "skills", "lerd", "SKILL.md"),
+		filepath.Join(home, ".claude", "skills", "lerd", "plugins.md"),
 		filepath.Join(home, ".cursor", "rules", "lerd.mdc"),
 		filepath.Join(home, ".junie", "guidelines.md"),
 	}
@@ -174,6 +178,35 @@ func TestMcpEnabledGlobally_detectsCursorRules(t *testing.T) {
 	}
 }
 
+func TestMCPGlobalConfigured_readsTheMarkersAlone(t *testing.T) {
+	home := t.TempDir()
+	if MCPGlobalConfigured(home) {
+		t.Errorf("expected false when no markers present")
+	}
+	rules := filepath.Join(home, ".cursor", "rules", "lerd.mdc")
+	if err := os.MkdirAll(filepath.Dir(rules), 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(rules, []byte("x"), 0644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if !MCPGlobalConfigured(home) {
+		t.Errorf("expected true once enable-global's marker exists")
+	}
+}
+
+func TestMCPGlobalConfigured_neverAsksClaude(t *testing.T) {
+	asked := false
+	prev := claudeMCP
+	claudeMCP = func(args ...string) ([]byte, error) { asked = true; return nil, nil }
+	t.Cleanup(func() { claudeMCP = prev })
+
+	MCPGlobalConfigured(t.TempDir())
+	if asked {
+		t.Error("the dashboard's check ran the claude CLI; it reads files only")
+	}
+}
+
 func TestWriteGlobalAISkills_replacesExistingLerdBlock(t *testing.T) {
 	home := t.TempDir()
 
@@ -279,6 +312,77 @@ func TestWriteProjectAISkills_writesAllArtefacts(t *testing.T) {
 	}
 	if !ProjectHasLerdSkills(dir) {
 		t.Errorf("ProjectHasLerdSkills should return true after WriteProjectAISkills")
+	}
+}
+
+// A plugin's skill lands beside lerd's own as lerd-<plugin>, and goes with it.
+func TestWriteProjectAISkills_writesAndRemovesPluginSkills(t *testing.T) {
+	isolatePlugins(t)
+	if err := plugins.Scaffold("hello", filepath.Join(plugins.Dir(), "hello")); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := WriteProjectAISkills(dir, false); err != nil {
+		t.Fatalf("WriteProjectAISkills: %v", err)
+	}
+	skill := filepath.Join(dir, ".claude", "skills", "lerd-hello", "SKILL.md")
+	data, err := os.ReadFile(skill)
+	if err != nil || !strings.Contains(string(data), "hello_greet") {
+		t.Fatalf("plugin skill not written: %v %q", err, data)
+	}
+	if err := RemoveProjectAISkills(dir, false); err != nil {
+		t.Fatalf("RemoveProjectAISkills: %v", err)
+	}
+	if _, err := os.Stat(skill); !os.IsNotExist(err) {
+		t.Errorf("plugin skill should be removed with lerd's, err=%v", err)
+	}
+}
+
+// Eject runs after the plugin may be gone, so it cannot learn the skill to
+// remove from the plugins installed now.
+func TestRemoveProjectAISkills_removesTheSkillOfAPluginSinceRemoved(t *testing.T) {
+	isolatePlugins(t)
+	if err := plugins.Scaffold("hello", filepath.Join(plugins.Dir(), "hello")); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := WriteProjectAISkills(dir, false); err != nil {
+		t.Fatalf("WriteProjectAISkills: %v", err)
+	}
+	if err := plugins.Remove("hello"); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveProjectAISkills(dir, false); err != nil {
+		t.Fatalf("RemoveProjectAISkills: %v", err)
+	}
+	skill := filepath.Join(dir, ".claude", "skills", "lerd-hello", "SKILL.md")
+	if _, err := os.Stat(skill); !os.IsNotExist(err) {
+		t.Errorf("a removed plugin's skill must go on eject, err=%v", err)
+	}
+}
+
+// A refresh drops the skill of a plugin removed since it was written, so the
+// assistant is not told about tools that no longer exist.
+func TestWriteProjectAISkills_dropsTheSkillOfAPluginSinceRemoved(t *testing.T) {
+	isolatePlugins(t)
+	if err := plugins.Scaffold("hello", filepath.Join(plugins.Dir(), "hello")); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := WriteProjectAISkills(dir, false); err != nil {
+		t.Fatalf("WriteProjectAISkills: %v", err)
+	}
+	if err := plugins.Remove("hello"); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteProjectAISkills(dir, false); err != nil {
+		t.Fatalf("WriteProjectAISkills: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".claude", "skills", "lerd-hello")); !os.IsNotExist(err) {
+		t.Errorf("a removed plugin's skill must go on refresh, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".claude", "skills", "lerd", "SKILL.md")); err != nil {
+		t.Errorf("lerd's own skill must stay: %v", err)
 	}
 }
 
@@ -633,8 +737,90 @@ func TestLerdReference_underSizeCeiling(t *testing.T) {
 	// by what composer.json declares; and a key .lerd.local.yaml owns cannot be
 	// set from here at all. Each one looks like a broken tool if it arrives
 	// unexplained. The site_doctor entry was compressed first.
-	const ceiling = 36500
+	//
+	// 36500 → 36850 for browser logs: the loop that reads a page's own
+	// JavaScript errors, and that an empty result means nothing while it is off,
+	// then 36850 → 37000 for the presets that add a frontend library's events,
+	// then 37000 → 37450 for the request tool, which reads one request's lenses
+	// by the id its recent row carries, then 37450 → 37600 for dumps_buffer,
+	// which makes room when a request left the buffer before it was read.
+	//
+	// 37600 → 38150 for what 1.37 leaves an assistant to misread: secrets an
+	// env_provider keeps out of .env on purpose, a sleeping service that wakes
+	// on its own, and front_controller in place of a hand-written override.
+	//
+	// 38150 → 38300 for fastcgi_params, which keeps a framework-wide param in
+	// its definition rather than in a per-site location override.
+	const ceiling = 39000 // 38300 → 38750 for the plugin tool and its guide, → 39000 for lerd lsp
 	if got := len(lerdReference); got > ceiling {
 		t.Errorf("lerd-reference.md is %d bytes, ceiling is %d — trim before raising", got, ceiling)
+	}
+}
+
+func TestSkillDescription_mentionsWorktrees(t *testing.T) {
+	if !strings.Contains(skillDescription, "worktree") {
+		t.Error("skill description should name worktrees so worktree requests load the skill")
+	}
+}
+
+func TestSkillDescription_mentionsBrowserErrors(t *testing.T) {
+	for name, d := range map[string]string{"skill": skillDescription, "cursor": cursorDescription} {
+		if !strings.Contains(d, "JavaScript errors") || !strings.Contains(d, "console warnings") {
+			t.Errorf("%s description should name JavaScript errors and console warnings so a broken page loads the skill", name)
+		}
+	}
+}
+
+func TestGlobalAISkills_followClaudeConfigDir(t *testing.T) {
+	home := t.TempDir()
+	profile := filepath.Join(home, ".claude-work")
+	t.Setenv("CLAUDE_CONFIG_DIR", profile)
+	skill := filepath.Join(profile, "skills", "lerd", "SKILL.md")
+
+	if err := WriteGlobalAISkills(home, false); err != nil {
+		t.Fatalf("WriteGlobalAISkills: %v", err)
+	}
+	if _, err := os.Stat(skill); err != nil {
+		t.Fatalf("skill not written under CLAUDE_CONFIG_DIR: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".claude")); !os.IsNotExist(err) {
+		t.Errorf("~/.claude was written although CLAUDE_CONFIG_DIR is set (err=%v)", err)
+	}
+	if !MCPGlobalConfigured(home) {
+		t.Error("MCPGlobalConfigured misses the skill under CLAUDE_CONFIG_DIR")
+	}
+
+	if err := RemoveGlobalAISkills(home, false); err != nil {
+		t.Fatalf("RemoveGlobalAISkills: %v", err)
+	}
+	if _, err := os.Stat(skill); !os.IsNotExist(err) {
+		t.Errorf("skill under CLAUDE_CONFIG_DIR not removed (err=%v)", err)
+	}
+}
+
+// TestRenderClaudeSkill_frontmatterIsValidYAML guards against unquoted colons
+// such as "MCP tools: run", which make strict YAML readers reject the skill.
+func TestRenderClaudeSkill_frontmatterIsValidYAML(t *testing.T) {
+	skill := renderClaudeSkill()
+	rest, ok := strings.CutPrefix(skill, "---\n")
+	if !ok {
+		t.Fatal("SKILL.md does not start with frontmatter")
+	}
+	end := strings.Index(rest, "\n---")
+	if end < 0 {
+		t.Fatal("frontmatter is never closed")
+	}
+	var meta struct {
+		Name        string `yaml:"name"`
+		Description string `yaml:"description"`
+	}
+	if err := yaml.Unmarshal([]byte(rest[:end]), &meta); err != nil {
+		t.Fatalf("frontmatter is not valid YAML: %v", err)
+	}
+	if meta.Name != "lerd" {
+		t.Errorf("frontmatter name is %q, want lerd", meta.Name)
+	}
+	if meta.Description != skillDescription {
+		t.Errorf("quoted description does not round-trip the text")
 	}
 }

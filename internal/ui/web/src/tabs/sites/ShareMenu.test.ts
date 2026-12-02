@@ -95,6 +95,23 @@ describe('ShareMenu', () => {
     );
   });
 
+  it('offers a plugin tool under its plugin name and starts it by id', async () => {
+    mockFetch({
+      ...toolsPayload,
+      tools: [...toolsPayload.tools, { name: 'relay:tunnel', label: 'Relay', binary: 'relay', installed: true }]
+    });
+    const { container } = render(Harness, { props: { site } });
+    await openMenu(container);
+    await waitFor(() => expect(screen.getByText('Relay')).toBeInTheDocument());
+    const row = screen.getByText('Relay').closest('button')!;
+    expect(row).not.toBeDisabled();
+    expect(row).toHaveTextContent('relay');
+    await fireEvent.click(row);
+    await waitFor(() =>
+      expect(fetchCalls.some((u) => u.includes('/api/sites/app.test/tunnel:start?tool=relay%3Atunnel'))).toBe(true)
+    );
+  });
+
   it('shows the running tunnel with its URL and a stop action', async () => {
     const running = { ...site, tunnel_url: 'https://x.trycloudflare.com', tunnel_tool: 'cloudflare' } as unknown as Site;
     const { container } = render(Harness, { props: { site: running } });
@@ -165,9 +182,33 @@ describe('ShareMenu', () => {
     await waitFor(() => expect(fetchCalls.some((u) => u.includes('tunnel:start'))).toBe(true));
 
     const trigger = screen.getByLabelText('Share on LAN');
-    expect(trigger).toBeDisabled();
+    expect(trigger).toHaveAttribute('aria-disabled', 'true');
     await fireEvent.click(trigger);
     expect(fn).not.toHaveBeenCalled();
+  });
+
+  // A disabled button drops keyboard focus to the page, so a busy trigger is
+  // only marked disabled and keeps the focus Enter left it with.
+  it('keeps focus on the trigger while the LAN share switches', async () => {
+    const { rerender } = render(Harness, { props: { site } });
+    const trigger = screen.getByLabelText('Share on LAN');
+    trigger.focus();
+    await rerender({ site, lanBusy: true });
+    expect(trigger).not.toBeDisabled();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  // Tabbing through the header must not leave one menu open over the next.
+  it('closes as soon as keyboard focus leaves it', async () => {
+    const { container } = render(Harness, { props: { site } });
+    const wrapper = container.querySelector('div.relative')!;
+    await fireEvent.focusIn(wrapper);
+    expect(screen.getByTestId('share-menu')).toBeInTheDocument();
+    const outside = document.createElement('button');
+    document.body.appendChild(outside);
+    await fireEvent.focusOut(wrapper, { relatedTarget: outside });
+    expect(screen.queryByTestId('share-menu')).not.toBeInTheDocument();
+    outside.remove();
   });
 
   it('announces stopping the public share while one is live', async () => {
@@ -485,5 +526,71 @@ describe('ShareMenu ngrok without a binary or a token', () => {
 
     expect(screen.getByTestId('share-token-input')).toBeInTheDocument();
     expect(fetchCalls.some((u) => u.includes('tunnel:start'))).toBe(false);
+  });
+});
+
+describe('ShareMenu plugin tool settings', () => {
+  const withOptions = {
+    ...toolsPayload,
+    tools: [
+      ...toolsPayload.tools,
+      {
+        name: 'relay:tunnel',
+        label: 'Relay',
+        binary: 'relay',
+        installed: true,
+        options: [
+          { key: 'region', label: 'Region', type: 'text', description: 'Where the relay runs', value: 'eu', set: true },
+          { key: 'token', label: 'Token', type: 'secret', set: true }
+        ]
+      },
+      { name: 'plain:tunnel', label: 'Plain', binary: 'plain', installed: true }
+    ]
+  };
+
+  async function openSettings(container: HTMLElement) {
+    await openMenu(container);
+    await waitFor(() => expect(screen.getByTestId('share-options-cog-relay:tunnel')).toBeInTheDocument());
+    await fireEvent.click(screen.getByTestId('share-options-cog-relay:tunnel'));
+  }
+
+  it('offers a cog only on a plugin tool that declares settings', async () => {
+    mockShareFetch(withOptions);
+    const { container } = render(Harness, { props: { site } });
+    await openMenu(container);
+    await waitFor(() => expect(screen.getByText('Plain')).toBeInTheDocument());
+    expect(screen.getByTestId('share-options-cog-relay:tunnel')).toBeInTheDocument();
+    expect(screen.queryByTestId('share-options-cog-plain:tunnel')).not.toBeInTheDocument();
+  });
+
+  it('shows text values, keeps secrets masked and empty, and saves only what changed', async () => {
+    const bodies = mockShareFetch(withOptions);
+    const { container } = render(Harness, { props: { site } });
+    await openSettings(container);
+
+    const region = screen.getByTestId('share-option-region') as HTMLInputElement;
+    const token = screen.getByTestId('share-option-token') as HTMLInputElement;
+    expect(region.value).toBe('eu');
+    expect(screen.getByText('Where the relay runs')).toBeInTheDocument();
+    expect(token.type).toBe('password');
+    expect(token.value).toBe('');
+
+    await fireEvent.input(region, { target: { value: 'us' } });
+    await fireEvent.click(screen.getByText('Save'));
+    await waitFor(() =>
+      expect(bodies.map((b) => JSON.parse(b))).toContainEqual({ tool: 'relay:tunnel', options: { region: 'us' } })
+    );
+    expect(fetchCalls.some((u) => u.includes('tunnel:start'))).toBe(false);
+  });
+
+  it('clears a stored secret', async () => {
+    const bodies = mockShareFetch(withOptions);
+    const { container } = render(Harness, { props: { site } });
+    await openSettings(container);
+    await fireEvent.click(screen.getByTestId('share-option-clear-token'));
+    await fireEvent.click(screen.getByText('Save'));
+    await waitFor(() =>
+      expect(bodies.map((b) => JSON.parse(b))).toContainEqual({ tool: 'relay:tunnel', options: { token: '' } })
+    );
   });
 });

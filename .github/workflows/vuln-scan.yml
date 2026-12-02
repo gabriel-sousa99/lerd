@@ -1,0 +1,92 @@
+name: Vulnerability Scan
+
+# Daily scan of what CI's govulncheck does not cover: the UI's npm tree, the
+# published PHP base images and the pinned host tools. A base image with an
+# Alpine fix out is rebuilt, since its build runs apk upgrade (#2333).
+on:
+  schedule:
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+
+env:
+  GRYPE: docker.io/anchore/grype:v0.120.1
+
+permissions:
+  contents: read
+
+jobs:
+  ui:
+    name: UI dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: npm audit
+        working-directory: internal/ui/web
+        run: npm audit --audit-level=high
+
+  images:
+    name: PHP base images
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Scan the published images
+        id: scan
+        run: python3 .github/scripts/vuln_scan.py
+
+      # A failed scan of one image still rebuilds the ones that were read.
+      - name: Trigger base image rebuild
+        if: ${{ !cancelled() && steps.scan.outputs.stale != '' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'base-images.yml',
+              ref: 'main',
+              inputs: {
+                force_rebuild: 'true',
+                versions: '${{ steps.scan.outputs.stale }}'
+              }
+            });
+
+  tools:
+    name: Host tools
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Every platform's build of every pin, each in its own directory, since
+      # they are separate binaries.
+      - name: Download the pinned tools
+        run: |
+          set -euo pipefail
+          FILE=internal/tools/tools.yaml
+          for tool in $(yq -r '.tools | keys | .[]' "$FILE"); do
+            version=$(yq -r ".tools.\"${tool}\".version" "$FILE")
+            template=$(yq -r ".tools.\"${tool}\".url" "$FILE")
+            assets=$(yq -r ".tools.\"${tool}\".assets // {} | to_entries | .[].value" "$FILE" | sort -u)
+            for asset in ${assets:-none}; do
+              asset="${asset//\{version\}/$version}"
+              url="${template//\{version\}/$version}"
+              url="${url//\{asset\}/$asset}"
+              dir="/tmp/tools/${tool}/${asset}"
+              mkdir -p "$dir"
+              curl -fsSL -o "${dir}/${url##*/}" "$url"
+              case "$url" in
+                *.tar.gz) tar -xzf "${dir}/${url##*/}" -C "$dir" ;;
+                *.zip) unzip -qo "${dir}/${url##*/}" -d "$dir" ;;
+              esac
+            done
+          done
+
+      - name: Scan
+        run: docker run --rm -v /tmp/tools:/scan:ro "$GRYPE" dir:/scan --only-fixed --fail-on high

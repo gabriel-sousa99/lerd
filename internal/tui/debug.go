@@ -30,6 +30,9 @@ var debugLenses = []struct {
 	{lerddumps.KindCache, "Cache"},
 	{lerddumps.KindEvent, "Events"},
 	{lerddumps.KindHTTP, "HTTP"},
+	{lerddumps.KindLog, "Logs"},
+	{lerddumps.KindException, "Exceptions"},
+	{lerddumps.KindMessage, "Messages"},
 }
 
 // inDebugView reports whether the Debug lenses are on screen: the global D
@@ -56,20 +59,20 @@ func (m *Model) cycleDebugLens(delta int) {
 	m.dumpsScroll = 0
 }
 
-// toggleDebugWorkers flips capture of queue/scheduler worker events, the TUI
-// equivalent of the dashboard's "Show worker queries" toggle. devtoolsops
-// writes the sentinel and config flag; the next render reads the new state.
+// toggleDebugWorkers shows or hides queue/scheduler worker events, the TUI
+// equivalent of the dashboard's "Show worker queries" toggle. The next render
+// reads the new state.
 func (m *Model) toggleDebugWorkers() tea.Cmd {
 	cfg, _ := config.LoadGlobal()
 	enabled := cfg != nil && cfg.IsDevtoolsWorkers()
 	if _, err := devtoolsops.SetWorkers(!enabled); err != nil {
-		m.setStatus("worker capture: "+err.Error(), 4*time.Second)
+		m.setStatus("worker events: "+err.Error(), 4*time.Second)
 		return nil
 	}
 	if enabled {
-		m.setStatus("worker capture off", 3*time.Second)
+		m.setStatus("worker events hidden", 3*time.Second)
 	} else {
-		m.setStatus("worker capture on", 3*time.Second)
+		m.setStatus("worker events shown", 3*time.Second)
 	}
 	return nil
 }
@@ -104,9 +107,15 @@ func debugMatches(ev lerddumps.Event, needle string) bool {
 func (m *Model) debugFiltered(site string) []lerddumps.Event {
 	kind := m.activeLensKind()
 	needle := strings.ToLower(strings.TrimSpace(m.dumpsFilter))
+	cfg, _ := config.LoadGlobal()
+	// Jobs are a worker's own feedback, so they show whatever the toggle says.
+	hideWorkers := (cfg == nil || !cfg.IsDevtoolsWorkers()) && kind != lerddumps.KindJob
 	out := make([]lerddumps.Event, 0, len(m.debug))
 	for _, ev := range m.debug {
 		if ev.Kind != kind {
+			continue
+		}
+		if hideWorkers && ev.Ctx.Worker != "" {
 			continue
 		}
 		if site != "" && ev.Ctx.Site != site {
@@ -420,25 +429,9 @@ func appendGroupedLens(m *Model, focused bool, innerW int, out []string) ([]stri
 	cursorLine := len(out)
 	row := 0
 	for _, g := range groups {
-		meta := fmt.Sprintf("  %s · %d", shortTime(g.ts), len(g.events))
-		if g.worker != "" {
-			meta = "  worker" + meta
-		}
-		head := "  " + accentStyle.Render(g.label) + dimStyle.Render(meta)
-		if g.nPlusOne {
-			head += "  " + failingStyle.Render("N+1")
-		}
-		add(head)
+		add(debugGroupHead(g))
 
-		var dup map[string]int
-		if kind == lerddumps.KindQuery {
-			dup = map[string]int{}
-			for _, ev := range g.events {
-				if q, ok := ev.Query(); ok {
-					dup[normalizeSQL(q.SQL)]++
-				}
-			}
-		}
+		dup := repeatedQueries(kind, g.events)
 
 		for _, ev := range g.events {
 			marker := "  "
@@ -479,6 +472,12 @@ func lensNoun(kind string) string {
 		return "events"
 	case lerddumps.KindHTTP:
 		return "HTTP calls"
+	case lerddumps.KindLog:
+		return "log entries"
+	case lerddumps.KindException:
+		return "exceptions"
+	case lerddumps.KindMessage:
+		return "messages"
 	default:
 		return "events"
 	}
@@ -563,6 +562,34 @@ type namedData struct {
 	Name string `json:"name"`
 }
 
+// logData covers the log, exception and message lenses, which share the
+// level/channel facets the web window filters on.
+type logData struct {
+	Message      string `json:"message"`
+	Level        string `json:"level"`
+	Channel      string `json:"channel"`
+	Type         string `json:"type"`
+	Source       string `json:"source"`
+	Body         string `json:"body"`
+	Notification string `json:"notification"`
+	To           string `json:"to"`
+	From         string `json:"from"`
+	Transport    string `json:"transport"`
+	Previous     string `json:"previous"`
+}
+
+func levelTag(level string) string {
+	switch level {
+	case "emergency", "alert", "critical", "error":
+		return failingStyle.Render(level)
+	case "warning", "notice":
+		return pausedStyle.Render(level)
+	case "":
+		return ""
+	}
+	return dimStyle.Render(level)
+}
+
 // debugRowMain returns the one-line summary for an event in the given lens.
 // dup is the per-group fingerprint counts (query lens only) for the ×N badge.
 func debugRowMain(kind string, ev lerddumps.Event, dup map[string]int) string {
@@ -619,6 +646,33 @@ func debugRowMain(kind string, ev lerddumps.Event, dup map[string]int) string {
 			line += "  " + dimStyle.Render("sent")
 		}
 		return line
+	case lerddumps.KindLog:
+		var d logData
+		_ = json.Unmarshal(ev.Data, &d)
+		return oneLine(d.Message) + "  " + levelTag(d.Level) + dimStyle.Render("  "+d.Channel)
+	case lerddumps.KindException:
+		var d logData
+		_ = json.Unmarshal(ev.Data, &d)
+		line := oneLine(d.Message)
+		if d.Type != "" && d.Type != "message" {
+			line = d.Type + "  " + line
+		}
+		return line + "  " + levelTag(d.Level)
+	case lerddumps.KindMessage:
+		var d logData
+		_ = json.Unmarshal(ev.Data, &d)
+		body := d.Body
+		if body == "" {
+			body = d.Notification
+		}
+		if body == "" {
+			body = "(no body)"
+		}
+		line := oneLine(body)
+		if d.To != "" {
+			line += dimStyle.Render("  → " + d.To)
+		}
+		return line + dimStyle.Render("  "+d.Channel)
 	default: // events
 		var d namedData
 		_ = json.Unmarshal(ev.Data, &d)
@@ -688,7 +742,26 @@ func debugRowDetail(kind string, ev lerddumps.Event) []string {
 		if d.Store != "" {
 			out = append(out, "store: "+d.Store)
 		}
-	default: // http, events
+	case lerddumps.KindException:
+		var d logData
+		_ = json.Unmarshal(ev.Data, &d)
+		if d.Source != "" {
+			out = append(out, "source: "+d.Source)
+		}
+		if d.Previous != "" {
+			out = append(out, "previous: "+oneLine(d.Previous))
+		}
+		out = appendCaller(out, ev)
+	case lerddumps.KindMessage:
+		var d logData
+		_ = json.Unmarshal(ev.Data, &d)
+		if d.From != "" {
+			out = append(out, "from: "+d.From)
+		}
+		if d.Transport != "" {
+			out = append(out, "transport: "+d.Transport)
+		}
+	default: // http, events, logs
 		out = appendCaller(out, ev)
 	}
 	return out
@@ -737,4 +810,33 @@ func fmtMS(n float64) string {
 		return fmt.Sprintf("%.2f", n)
 	}
 	return fmt.Sprintf("%.1f", n)
+}
+
+// debugGroupHead is a request group's heading line: its label, when it ran,
+// how many events it holds, and an N+1 flag.
+func debugGroupHead(g debugGroup) string {
+	meta := fmt.Sprintf("  %s · %d", shortTime(g.ts), len(g.events))
+	if g.worker != "" {
+		meta = "  worker" + meta
+	}
+	head := "  " + accentStyle.Render(g.label) + dimStyle.Render(meta)
+	if g.nPlusOne {
+		head += "  " + failingStyle.Render("N+1")
+	}
+	return head
+}
+
+// repeatedQueries counts each normalised SQL statement in a query group, so a
+// row can flag the ones that ran more than once. Nil for other kinds.
+func repeatedQueries(kind string, events []lerddumps.Event) map[string]int {
+	if kind != lerddumps.KindQuery {
+		return nil
+	}
+	dup := map[string]int{}
+	for _, ev := range events {
+		if q, ok := ev.Query(); ok {
+			dup[normalizeSQL(q.SQL)]++
+		}
+	}
+	return dup
 }

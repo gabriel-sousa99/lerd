@@ -13,6 +13,7 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/nginx"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/siteops"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 // nginxQuadletRestartTimeout bounds the readiness wait after a quadlet-changing
@@ -90,6 +91,10 @@ func handleNginxRoutes(w http.ResponseWriter, r *http.Request) {
 		handleNginxConfigRestore(w, r)
 	case rest == "reset":
 		handleNginxConfigReset(w, r)
+	case rest == "update":
+		handleNginxUpdate(w, r)
+	case rest == "check":
+		handleNginxCheck(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -120,17 +125,7 @@ func handleNginxConfigBackupContent(w http.ResponseWriter, r *http.Request, name
 		return
 	}
 	data, err := globalNginxFile().ReadBackup(name)
-	if err != nil {
-		if os.IsNotExist(err) {
-			http.NotFound(w, r)
-			return
-		}
-		http.Error(w, "reading backup: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(data)
+	writeBackupContent(w, r, data, err)
 }
 
 // handleNginxConfigReset deletes the global http override so nginx.conf falls
@@ -268,7 +263,7 @@ func handleNginxConfig(w http.ResponseWriter, r *http.Request) {
 
 	if quadletChanged {
 		_ = podman.DaemonReloadFn()
-		restartErr := podman.RestartUnit("lerd-nginx")
+		restartErr := podman.RestartUnit(podman.WebServerUnit)
 		if restartErr == nil {
 			// RestartUnit returning nil only means systemd issued the restart,
 			// not that nginx accepted the edited config. The container now
@@ -285,7 +280,7 @@ func handleNginxConfig(w http.ResponseWriter, r *http.Request) {
 				// can flash "active" mid-loop, fooling the readiness probe).
 				// Roll back on either; a neighbour's broken vhost on a healthy,
 				// running container is left alone, matching the reload path.
-				if running, _ := podman.ContainerRunning("lerd-nginx"); !running || cfgedit.MentionsFile(out, f.Path) {
+				if running := webserver.Running(); !running || cfgedit.MentionsFile(out, f.Path) {
 					restartErr = errors.New("invalid config: " + out)
 				}
 			}
@@ -296,7 +291,7 @@ func handleNginxConfig(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			_ = nginx.EnsureNginxConfig()
-			if rb2Err := podman.RestartUnit("lerd-nginx"); rb2Err != nil {
+			if rb2Err := podman.RestartUnit(podman.WebServerUnit); rb2Err != nil {
 				writeJSON(w, NginxConfigWriteResponse{OK: false, Error: "nginx config invalid and rollback restart failed: " + rb2Err.Error() + " (original: " + restartErr.Error() + ")"})
 				return
 			}

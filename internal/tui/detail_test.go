@@ -92,15 +92,14 @@ func TestWorktreeWorkerStateText_Suspended(t *testing.T) {
 	}
 }
 
-func TestDetailContent_ShowsAppName(t *testing.T) {
-	m := &Model{}
+func TestSiteHeader_ShowsAppName(t *testing.T) {
+	m := NewModel("test")
 	s := &siteinfo.EnrichedSite{
 		Name:    "shop",
 		Domains: []string{"shop.test"},
 		AppName: "My Shop",
 	}
-	lines, _ := detailContentLines(m, s, true, 80)
-	joined := strings.Join(lines, "\n")
+	joined := stripANSI(strings.Join(m.siteHeader(s, 80), "\n"))
 	if !strings.Contains(joined, "My Shop") {
 		t.Errorf("detail header should surface the app name, got:\n%s", joined)
 	}
@@ -300,6 +299,12 @@ func TestSiteHasManagedDB(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("services=%v: got %v, want %v", tc.services, got, tc.want)
 		}
+	}
+}
+
+func TestSiteHasManagedDB_ExternalService(t *testing.T) {
+	if !siteHasManagedDB(&siteinfo.EnrichedSite{ExternalDB: "dbngin", Services: []string{"dbngin"}}) {
+		t.Error("a site on an external service can isolate its worktrees")
 	}
 }
 

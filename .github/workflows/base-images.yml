@@ -15,6 +15,13 @@ on:
         description: 'Force rebuild for upstream updates'
         required: false
         default: 'false'
+      versions:
+        description: 'Comma-separated PHP versions the force applies to (empty: all)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -36,7 +43,7 @@ jobs:
           - { name: amd64, runner: ubuntu-latest }
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Compute base image tag and short version
         id: tag
@@ -65,7 +72,7 @@ jobs:
           # Prereleases have no plain <version>-fpm-alpine tag until GA, so they
           # build FROM the -rc tag. Mirrors config.UpstreamPHPTag; drop the
           # version from PRERELEASE on release day.
-          PRERELEASE = {'8.6'}
+          PRERELEASE = {}
           version = sys.argv[1]
           tag = version + '-rc' if version in PRERELEASE else version
           with open('internal/podman/quadlets/lerd-php-fpm.Containerfile') as f:
@@ -80,7 +87,7 @@ jobs:
           EOF
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -89,7 +96,11 @@ jobs:
       - name: Check if image already exists
         id: check
         run: |
-          if [ "${{ inputs.force_rebuild }}" = "true" ]; then
+          # A forced run rebuilds only the versions it names, so an upstream
+          # refresh of one version leaves the frozen ones alone.
+          VERSIONS="${{ inputs.versions }}"
+          if [ "${{ inputs.force_rebuild }}" = "true" ] && { [ -z "$VERSIONS" ] || [[ ",${VERSIONS}," == *",${{ matrix.php }},"* ]]; }; then
+            echo "forced=true" >> "$GITHUB_OUTPUT"
             echo "exists=false" >> "$GITHUB_OUTPUT"
             echo "Force rebuild requested, skipping existence check."
           else
@@ -102,18 +113,29 @@ jobs:
             fi
           fi
 
+      # A forced build republishes the tag in place, so the image it replaces
+      # is read first for the package changelog the summary carries.
+      - name: Record the packages of the image being replaced
+        if: steps.check.outputs.forced == 'true'
+        run: |
+          IMG="ghcr.io/gabriel-sousa99/lerd-php${{ steps.tag.outputs.php_short }}-fpm-base:${{ steps.tag.outputs.tag }}-${{ matrix.arch.name }}"
+          docker run --rm --pull always "$IMG" apk info -v 2>/dev/null | sort > /tmp/packages-before.txt || true
+
       - name: Set up Docker Buildx
         if: steps.check.outputs.exists != 'true'
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build and push
         if: steps.check.outputs.exists != 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: /tmp/Containerfile
           push: true
-          pull: ${{ inputs.force_rebuild == 'true' }}
+          pull: ${{ steps.check.outputs.forced == 'true' }}
+          # A forced run is how Alpine fixes get in (#2333); a cached apk layer
+          # would republish the very packages it was forced to replace.
+          no-cache: ${{ steps.check.outputs.forced == 'true' }}
           platforms: linux/${{ matrix.arch.name }}
           tags: ghcr.io/gabriel-sousa99/lerd-php${{ steps.tag.outputs.php_short }}-fpm-base:${{ steps.tag.outputs.tag }}-${{ matrix.arch.name }}
           cache-from: type=gha,scope=php-${{ matrix.php }}-${{ matrix.arch.name }}
@@ -145,9 +167,22 @@ jobs:
             exit 1
           fi
 
+      - name: Package changelog
+        if: steps.check.outputs.forced == 'true'
+        run: |
+          IMG="ghcr.io/gabriel-sousa99/lerd-php${{ steps.tag.outputs.php_short }}-fpm-base:${{ steps.tag.outputs.tag }}-${{ matrix.arch.name }}"
+          docker run --rm "$IMG" apk info -v | sort > /tmp/packages-after.txt
+          changes=$(diff /tmp/packages-before.txt /tmp/packages-after.txt | grep '^[<>]' | sed 's/^</-/; s/^>/+/' || true)
+          {
+            echo "### PHP ${{ matrix.php }} (${{ matrix.arch.name }}) package changes"
+            echo '```diff'
+            echo "${changes:-no changes}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Set up Go
         if: steps.check.outputs.exists != 'true'
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -179,7 +214,7 @@ jobs:
         php: ["7.4", "8.0", "8.1", "8.2", "8.3", "8.4", "8.5", "8.6"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Compute base image tag and short version
         id: tag
@@ -201,7 +236,7 @@ jobs:
           echo "php_short=${PHP_SHORT}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -225,7 +260,11 @@ jobs:
       - name: Check if manifest already exists
         id: check
         run: |
-          if [ "${{ inputs.force_rebuild }}" = "true" ]; then
+          # A forced run rebuilds only the versions it names, so an upstream
+          # refresh of one version leaves the frozen ones alone.
+          VERSIONS="${{ inputs.versions }}"
+          if [ "${{ inputs.force_rebuild }}" = "true" ] && { [ -z "$VERSIONS" ] || [[ ",${VERSIONS}," == *",${{ matrix.php }},"* ]]; }; then
+            echo "forced=true" >> "$GITHUB_OUTPUT"
             echo "exists=false" >> "$GITHUB_OUTPUT"
             echo "Force rebuild requested, recreating manifest."
           else
@@ -260,17 +299,20 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       entries: ${{ steps.plan.outputs.entries }}
+      versions: ${{ steps.plan.outputs.versions }}
       count: ${{ steps.plan.outputs.count }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Collect the recipe hashes recent releases pull
         id: plan
+        env:
+          ONLY: ${{ inputs.versions }}
         run: |
-          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
-          import hashlib, json, re, subprocess, time
+          python3 - <<'EOF'
+          import hashlib, json, os, re, subprocess, time
 
           RECIPE = 'internal/podman/quadlets/lerd-php-fpm.Containerfile'
           # Stable releases only, from the last month, and at most two distinct
@@ -280,6 +322,11 @@ jobs:
           WINDOW = 30 * 24 * 3600
           MAX_HASHES = 2
           STABLE = re.compile(r'^v[0-9]+\.[0-9]+(\.[0-9]+)?$')
+          # Stable PHP only: a prerelease is newer than these release tags, so
+          # no binary they built ever asks for its base image.
+          PHP = ['7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5', '8.6']
+          only = [v for v in os.environ['ONLY'].split(',') if v]
+          versions = [v for v in PHP if not only or v in only]
 
           def recipe_hash(blob):
               for ph in ('{{.CustomExtensions}}', '{{.CustomExtensionsRuntime}}',
@@ -314,8 +361,12 @@ jobs:
               seen.add(h)
               (entries if len(entries) < MAX_HASHES else dropped).append({'tag': tag, 'hash': h})
 
-          print(f'entries={json.dumps(entries)}')
-          print(f'count={len(entries)}')
+          # The notices below are workflow commands, so the outputs go straight
+          # to the file rather than through a redirect of the whole stdout.
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f'entries={json.dumps(entries)}\n')
+              out.write(f'versions={json.dumps(versions)}\n')
+              out.write(f'count={len(entries) if versions else 0}\n')
           for e in entries:
               print(f"::notice::rebuilding historic base {e['hash']} (from {e['tag']})")
           for e in dropped:
@@ -332,11 +383,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Stable only: a prerelease is newer than these release tags, so no
-        # binary they built ever asks for its base image.
-        php: ["7.4", "8.0", "8.1", "8.2", "8.3", "8.4", "8.5"]
-        # amd64 only, same reason as the main matrix: Oracle ships no
-        # linux.arm64 Instant Client for 21.x, so oci8 cannot link on aarch64.
+        php: ${{ fromJSON(needs.historic-plan.outputs.versions) }}
         arch:
           - { name: amd64, runner: ubuntu-latest }
         entry: ${{ fromJSON(needs.historic-plan.outputs.entries) }}
@@ -346,49 +393,51 @@ jobs:
       # source and its marker asserts the compiled extension matches that
       # recipe, so building from a newer tree would publish new source under a
       # tag that promises the old one.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ matrix.entry.tag }}
+
+      # The script that renders it comes from this run's own ref, since an old
+      # tree predates it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: current
+          sparse-checkout: .github/scripts
 
       - name: Preprocess the historic Containerfile
         id: prep
         run: |
-          python3 - "${{ matrix.php }}" <<'EOF'
-          import sys
-          version = sys.argv[1]
-          with open('internal/podman/quadlets/lerd-php-fpm.Containerfile') as f:
-              content = f.read()
-          content = content.replace('{{.Version}}', version)
-          for ph in ('{{.CustomExtensions}}', '{{.CustomExtensionsRuntime}}',
-                     '{{.CustomPackages}}', '{{.MkcertCA}}'):
-              content = content.replace(ph, '')
-          with open('/tmp/Containerfile', 'w') as f:
-              f.write(content)
-          EOF
+          python3 current/.github/scripts/historic_recipe.py "${{ matrix.php }}" \
+            internal/podman/quadlets/lerd-php-fpm.Containerfile /tmp/Containerfile
           PHP_SHORT=$(echo "${{ matrix.php }}" | tr -d '.')
           echo "php_short=${PHP_SHORT}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: /tmp/Containerfile
           push: true
           pull: true
+          # Every historic build is a forced one, so a cached apk layer would
+          # republish the packages it is there to replace.
+          no-cache: true
           platforms: linux/${{ matrix.arch.name }}
           tags: ghcr.io/gabriel-sousa99/lerd-php${{ steps.prep.outputs.php_short }}-fpm-base:${{ matrix.entry.hash }}-${{ matrix.arch.name }}
           cache-from: type=gha,scope=php-${{ matrix.php }}-${{ matrix.arch.name }}-${{ matrix.entry.hash }}
-          cache-to: type=gha,mode=max,scope=php-${{ matrix.php }}-${{ matrix.arch.name }}-${{ matrix.entry.hash }}
+          # Min mode: each historic hash gets its own scope, and max mode's
+          # intermediate layers for all of them overran the 10 GB cache quota.
+          cache-to: type=gha,scope=php-${{ matrix.php }}-${{ matrix.arch.name }}-${{ matrix.entry.hash }}
 
       - name: Smoke-test built image
         run: |
@@ -406,7 +455,7 @@ jobs:
           docker run --rm "$IMG" composer --version >/dev/null
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -431,12 +480,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ["7.4", "8.0", "8.1", "8.2", "8.3", "8.4", "8.5"]
+        php: ${{ fromJSON(needs.historic-plan.outputs.versions) }}
         entry: ${{ fromJSON(needs.historic-plan.outputs.entries) }}
 
     steps:
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}

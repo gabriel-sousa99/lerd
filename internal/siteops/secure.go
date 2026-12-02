@@ -3,10 +3,12 @@ package siteops
 import (
 	"fmt"
 	"net/http"
+	"strconv"
 
 	"github.com/gabriel-sousa99/lerd/internal/certs"
 	"github.com/gabriel-sousa99/lerd/internal/config"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
+	"github.com/gabriel-sousa99/lerd/internal/plugins"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 // Indirection points so tests can swap in inert stubs without touching mkcert,
@@ -15,7 +17,7 @@ var (
 	secureCertFn   = certs.SecureSite
 	unsecureCertFn = certs.UnsecureSite
 	reissueCertFn  = certs.ReissueCertForWorktree
-	nginxReloadFn  = nginx.Reload
+	nginxReloadFn  = webserver.Reload
 	notifyDaemonFn = defaultNotifyDaemon
 )
 
@@ -91,6 +93,8 @@ func SetSecuredCascade(site *config.Site, secured bool) ([]string, error) {
 		}
 	}
 	site.Secured = secured
+	// An explicit toggle outranks the scheme remembered across a DNS disable.
+	site.SecuredBeforeDNSOff = false
 	if err := config.AddSite(*site); err != nil {
 		return nil, fmt.Errorf("updating site registry: %w", err)
 	}
@@ -106,6 +110,9 @@ func SetSecuredCascade(site *config.Site, secured bool) ([]string, error) {
 	_ = notifyDaemonFn(site.PrimaryDomain(), "stripe:refresh")
 	_ = notifyDaemonFn(site.PrimaryDomain(), "lan:refresh")
 	RefreshDevServers(site)
+	payload := plugins.SitePayload(site)
+	payload["secured"] = strconv.FormatBool(secured)
+	plugins.Emit(plugins.EventSiteSecured, payload)
 	if secured && site.IsGroupMain() {
 		return cascadeGroupSecondaries(site)
 	}

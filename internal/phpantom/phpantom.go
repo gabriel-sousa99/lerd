@@ -1,12 +1,6 @@
-// Package phpantom manages the phpantom_lsp PHP language server binary that
-// powers tinker autocomplete, diagnostics, and hover in the web UI.
-//
-// phpantom_lsp (https://github.com/PHPantom-dev/phpantom_lsp) is a single,
-// self-contained Rust binary: it bundles phpstorm-stubs and the Mago parser
-// and needs no PHP runtime to analyze a project. That lets lerd run it on the
-// host pointed at the project directory, alongside the other host tools it
-// already manages (fnm, mkcert, composer) in BinDir, rather than baking it
-// into the per-version PHP container images.
+// Package phpantom manages the phpantom_lsp language server behind tinker's
+// autocomplete, diagnostics and hover. It is a self-contained Rust binary that
+// needs no PHP, so it runs on the host from BinDir instead of in the PHP images.
 package phpantom
 
 import (
@@ -16,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -26,13 +21,54 @@ import (
 
 // Version pins the phpantom_lsp release lerd installs. Bump alongside a
 // tested upgrade; the binary is re-fetched when the on-disk copy is missing.
-const Version = "0.10.0"
+const Version = "1.1.0"
 
 const binName = "phpantom_lsp"
 
 // BinPath is the managed location of the phpantom_lsp executable.
 func BinPath() string {
 	return filepath.Join(config.BinDir(), binName)
+}
+
+// fullTokensConfig is the global config lerd hands phpantom. Its default
+// "contextual" mode assumes an editor grammar colours classes and calls, which
+// Monaco's PHP grammar cannot, so tinker asks for the full token stream.
+const fullTokensConfig = "[semantic_tokens]\nmode = \"full\"\n"
+
+// Command returns a phpantom_lsp process rooted at dir. XDG_CONFIG_HOME points
+// at a lerd-owned folder because a .phpantom.toml is the only way to pick the
+// token mode; a project's own .phpantom.toml still overrides it.
+func Command(ctx context.Context, dir string) (*exec.Cmd, error) {
+	home := filepath.Join(config.DataDir(), "phpantom")
+	cfgDir := filepath.Join(home, "phpantom_lsp")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := writeConfig(cfgDir); err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, BinPath())
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+home)
+	return cmd, nil
+}
+
+// writeConfig replaces the config through a rename, so a phpantom started by
+// another tinker tab never reads a half-written file.
+func writeConfig(dir string) error {
+	tmp, err := os.CreateTemp(dir, ".phpantom-*.toml")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.WriteString(fullTokensConfig); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), filepath.Join(dir, ".phpantom.toml"))
 }
 
 // stampPath is the sidecar that records which Version the on-disk binary is, so

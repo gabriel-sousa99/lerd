@@ -8,8 +8,8 @@ INSTALLER="$BATS_TEST_DIRNAME/../../install.sh"
 # The guard at the bottom prevents main() from running when sourced.
 setup() {
   # Isolate HOME so the installer never touches the real shell rc files. The
-  # XDG variables go with it: LERD_DATA_DIR falls back to $HOME only when they
-  # are unset, so leaving them would point the data directory at the real one.
+  # XDG variables go with it: LERD_CONFIG_DIR falls back to $HOME only when
+  # they are unset, so leaving them would point it at the real config.
   export HOME="$BATS_TMPDIR/home-$$"
   unset XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME
   mkdir -p "$HOME"
@@ -49,12 +49,11 @@ run_with_tty() {
 }
 
 # Pins the isolation the whole file rests on: whatever the environment running
-# the suite looks like, the directories the uninstall removes must sit inside
-# the throwaway HOME and never in the real one.
-@test "the harness keeps the config and data directories inside the test HOME" {
+# the suite looks like, the config directory the installer reads must sit
+# inside the throwaway HOME and never in the real one.
+@test "the harness keeps the config directory inside the test HOME" {
   [[ "$HOME" == "$BATS_TMPDIR/"* ]]
   [[ "$LERD_CONFIG_DIR" == "$HOME/"* ]]
-  [[ "$LERD_DATA_DIR" == "$HOME/"* ]]
 }
 
 # ── detect_arch ───────────────────────────────────────────────────────────────
@@ -179,6 +178,30 @@ run_with_tty() {
   check_certutil >/dev/null 2>&1
   [ "${#MISSING_PKGS[@]}" -eq 1 ]
   [ "${MISSING_PKGS[0]}" = "nss-tools" ]
+}
+
+# ── check_dns_resolver ────────────────────────────────────────────────────────
+
+@test "check_dns_resolver leaves resolved to lerd install on WSL" {
+  function systemctl() { return 1; }
+  export -f systemctl
+  function is_wsl() { return 0; }
+  export -f is_wsl
+
+  MISSING_PKGS=()
+  check_dns_resolver >/dev/null 2>&1
+  [ "${#MISSING_PKGS[@]}" -eq 0 ]
+}
+
+@test "check_dns_resolver queues NetworkManager off WSL with no resolver" {
+  function systemctl() { return 1; }
+  export -f systemctl
+  function is_wsl() { return 1; }
+  export -f is_wsl
+
+  MISSING_PKGS=()
+  check_dns_resolver >/dev/null 2>&1
+  [ "${MISSING_PKGS[0]}" = "networkmanager" ]
 }
 
 # ── check_nm_dnsmasq ──────────────────────────────────────────────────────────
@@ -319,7 +342,7 @@ run_with_tty() {
   [[ "$output" == *"Neither curl nor wget"* ]]
 }
 
-# ── add_to_path / remove_from_path ────────────────────────────────────────────
+# ── add_to_path ────────────────────────────────────────────
 
 # install.sh writes .bash_profile for bash on Darwin and .bashrc on Linux.
 # These cases assert the Linux bash path; pin detect_os so they stay valid when
@@ -364,28 +387,7 @@ _force_linux_os() {
   grep -q "fish_add_path" "$HOME/.config/fish/conf.d/lerd.fish"
 }
 
-@test "remove_from_path removes the Lerd block from .bashrc" {
-  export SHELL="/bin/bash"
-  _force_linux_os
-  INSTALL_DIR="$HOME/.local/bin"
-  printf '\n# Added by Lerd installer\nexport PATH="%s:$PATH"\n' "$INSTALL_DIR" > "$HOME/.bashrc"
 
-  remove_from_path
-
-  run grep "Added by Lerd installer" "$HOME/.bashrc"
-  [ "$status" -ne 0 ]
-}
-
-@test "remove_from_path is a no-op when marker is absent" {
-  export SHELL="/bin/bash"
-  _force_linux_os
-  echo "unrelated content" > "$HOME/.bashrc"
-
-  remove_from_path
-
-  run cat "$HOME/.bashrc"
-  [ "$output" = "unrelated content" ]
-}
 
 # ── installed_version ─────────────────────────────────────────────────────────
 
@@ -673,194 +675,171 @@ EOF
   echo "$d"
 }
 
-@test "offer_desktop_app yes enables native and prints the install command" {
-  local d; d="$(_fake_lerd_dir)"
-  INSTALL_DIR="$d"; BINARY="lerd"
-  ask() { return 0; }
-  run offer_desktop_app
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"$DESKTOP_INSTALL_CMD"* ]]
-  grep -q "notify target native" "$d/calls"
-}
-
-@test "offer_desktop_app no selects browser and still prints the install command" {
-  local d; d="$(_fake_lerd_dir)"
-  INSTALL_DIR="$d"; BINARY="lerd"
-  ask() { return 1; }
-  run offer_desktop_app
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"$DESKTOP_INSTALL_CMD"* ]]
-  grep -q "notify target browser" "$d/calls"
-}
-
-# ── uninstall_linux_dns ───────────────────────────────────────────────────────
-
-_stub_dns_files() {
-  local d="$BATS_TMPDIR/dnsconf-$$"
-  mkdir -p "$d"
-  : > "$d/lerd-dns-link.service"
-  LERD_DNS_FILES=("$d/lerd-dns-link.service")
-}
-
-@test "uninstall_linux_dns runs the teardown when accepted" {
-  local d; d="$(_fake_lerd_dir)"
+# _fake_flatpak puts a flatpak on PATH that logs its args and exits with $2,
+# or with $3 for `flatpak info` (default 1: the app is not installed).
+_fake_flatpak() {
+  local d="$1" rc="$2" info_rc="${3:-1}"
+  cat > "$d/flatpak" <<EOF
+#!/usr/bin/env bash
+echo "flatpak \$@" >> "$d/calls"
+[ "\$1" = info ] && exit $info_rc
+exit $rc
+EOF
+  chmod +x "$d/flatpak"
   PATH="$d:$PATH"
-  _stub_dns_files
-  ask() { return 0; }
-  run uninstall_linux_dns
-  [ "$status" -eq 0 ]
-  grep -q "dns:disable" "$d/calls"
 }
 
-@test "uninstall_linux_dns prints the manual removal when declined" {
-  local d; d="$(_fake_lerd_dir)"
-  PATH="$d:$PATH"
-  _stub_dns_files
-  ask() { return 1; }
-  run uninstall_linux_dns
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"lerd-dns-link.service"* ]]
-  [[ "$output" == *"systemd-resolved"* ]]
-  [ ! -f "$d/calls" ]
-}
-
-@test "uninstall_linux_dns falls back to the manual removal when the binary is gone" {
-  function command() {
-    case "$2" in
-      lerd) return 1 ;;
-      *) builtin command "$@" ;;
-    esac
+# _answers makes ask_yes reply from a list, logging each question it was asked.
+_answers() {
+  ANSWERS=("$@")
+  ask_yes() {
+    echo "$*" >> "$d/asked"
+    local a="${ANSWERS[0]}"; ANSWERS=("${ANSWERS[@]:1}")
+    [ "$a" = y ]
   }
-  export -f command
-  _stub_dns_files
-  ask() { return 0; }
-  run uninstall_linux_dns
+}
+
+@test "offer_desktop_app with flatpak installs the app and selects native without a second question" {
+  local d; d="$(_fake_lerd_dir)"; rm -f "$d/asked"
+  INSTALL_DIR="$d"; BINARY="lerd"
+  _fake_flatpak "$d" 0
+  _answers y
+  run offer_desktop_app
   [ "$status" -eq 0 ]
-  [[ "$output" == *"only root can remove it"* ]]
+  grep -q "flatpak install --user .*lerd.flatpakref" "$d/calls"
+  grep -q "notify target native" "$d/calls"
+  [ "$(wc -l < "$d/asked")" -eq 1 ]
 }
 
-@test "lerd_dns_cleanup_hint lists the sudoers grant for hand removal" {
-  # The passwordless DNS grant is a root-owned file the setup writes; left
-  # behind it is a standing NOPASSWD root grant for a tool being removed.
-  [[ " ${LERD_DNS_FILES[*]} " == *" /etc/sudoers.d/lerd "* ]]
-  run lerd_dns_cleanup_hint
-  [[ "$output" == *"/etc/sudoers.d/lerd"* ]]
-}
-
-@test "uninstall_linux_dns stays quiet when lerd never configured DNS" {
-  local d; d="$(_fake_lerd_dir)"
-  PATH="$d:$PATH"
-  LERD_DNS_FILES=("$BATS_TMPDIR/nope-$$/lerd-dns-link.service")
-  ask() { return 0; }
-  run uninstall_linux_dns
+@test "offer_desktop_app with the app already installed asks nothing and selects native" {
+  local d; d="$(_fake_lerd_dir)"; rm -f "$d/asked"
+  INSTALL_DIR="$d"; BINARY="lerd"
+  _fake_flatpak "$d" 0 0
+  _answers
+  run offer_desktop_app
   [ "$status" -eq 0 ]
-  [ "$output" = "" ]
-  [ ! -f "$d/calls" ]
+  ! grep -q "flatpak install" "$d/calls"
+  grep -q "notify target native" "$d/calls"
+  [ ! -f "$d/asked" ]
 }
 
-@test "cmd_uninstall_linux tears the DNS down before removing the binary" {
-  local body; body="$(declare -f cmd_uninstall_linux)"
-  local dns_at; dns_at="$(echo "$body" | grep -n 'uninstall_linux_dns' | head -1 | cut -d: -f1)"
-  local bin_at; bin_at="$(echo "$body" | grep -n 'INSTALL_DIR' | head -1 | cut -d: -f1)"
-  [ -n "$dns_at" ]
-  [ -n "$bin_at" ]
-  [ "$dns_at" -lt "$bin_at" ]
-}
-
-# ── remove_lerd_dir ───────────────────────────────────────────────────────────
-
-# A service tree written as a subuid looks exactly like this to the uninstall:
-# a directory whose contents rm cannot touch. Everything here stays under the
-# isolated HOME the setup exports.
-_undeletable_dir() {
-  local dir="$HOME/share/lerd"
-  mkdir -p "$dir/redis"
-  : > "$dir/redis/dump.rdb"
-  chmod 500 "$dir/redis"
-  echo "$dir"
-}
-
-@test "remove_lerd_dir removes an ordinary directory" {
-  local dir="$HOME/config/lerd"
-  mkdir -p "$dir/certs"
-  run remove_lerd_dir "$dir"
+@test "offer_desktop_app with flatpak declined asks about native notifications next" {
+  local d; d="$(_fake_lerd_dir)"; rm -f "$d/asked"
+  INSTALL_DIR="$d"; BINARY="lerd"
+  _fake_flatpak "$d" 0
+  _answers n y
+  run offer_desktop_app
   [ "$status" -eq 0 ]
-  [ ! -e "$dir" ]
+  ! grep -q "flatpak install" "$d/calls"
+  grep -q "notify target native" "$d/calls"
+  [[ "$output" == *"$DESKTOP_INSTALL_CMD"* ]]
+  sed -n 2p "$d/asked" | grep -qi "notifications"
 }
 
-@test "remove_lerd_dir is a no-op when the directory was never there" {
-  run remove_lerd_dir "$HOME/nothing-here"
+@test "offer_desktop_app falls back to the notifications question when the flatpak install fails" {
+  local d; d="$(_fake_lerd_dir)"; rm -f "$d/asked"
+  INSTALL_DIR="$d"; BINARY="lerd"
+  _fake_flatpak "$d" 1
+  _answers y n
+  run offer_desktop_app
   [ "$status" -eq 0 ]
-  [ "$output" = "" ]
+  [[ "$output" == *"Could not install"* ]]
+  grep -q "notify target browser" "$d/calls"
+  [ "$(wc -l < "$d/asked")" -eq 2 ]
 }
 
-@test "remove_lerd_dir falls back to podman unshare on a subuid-owned tree" {
-  [ "$(id -u)" -eq 0 ] && skip "root removes the tree without the fallback"
-  local dir; dir="$(_undeletable_dir)"
-  podman() { chmod -R u+w "$4"; command rm -rf "$4"; }
-  run remove_lerd_dir "$dir"
+@test "offer_desktop_app without flatpak only asks about native notifications" {
+  local d; d="$(_fake_lerd_dir)"; rm -f "$d/asked"
+  INSTALL_DIR="$d"; BINARY="lerd"
+  command() { [ "$1 $2" = "-v flatpak" ] && return 1; builtin command "$@"; }
+  _answers n
+  run offer_desktop_app
   [ "$status" -eq 0 ]
-  [ ! -e "$dir" ]
+  grep -q "notify target browser" "$d/calls"
+  [ "$(wc -l < "$d/asked")" -eq 1 ]
+  grep -qi "notifications" "$d/asked"
 }
 
-@test "remove_lerd_dir reports the directory when the fallback fails too" {
-  [ "$(id -u)" -eq 0 ] && skip "root removes the tree without the fallback"
-  local dir; dir="$(_undeletable_dir)"
-  podman() { return 1; }
-  run remove_lerd_dir "$dir"
-  chmod -R u+w "$dir"
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"Could not remove $dir"* ]]
-  [[ "$output" == *"podman unshare rm -rf $dir"* ]]
+@test "default_yes takes Enter and yes, refuses no and anything else" {
+  default_yes ""
+  default_yes "y"
+  default_yes "YES"
+  ! default_yes "n"
+  ! default_yes "No"
+  ! default_yes "maybe"
 }
 
-@test "both uninstall paths route the data removal through remove_lerd_dir" {
-  for fn in cmd_uninstall_linux cmd_uninstall_macos; do
-    local body; body="$(declare -f "$fn")"
-    [[ "$body" == *'remove_lerd_dir "$LERD_DATA_DIR"'* ]]
-    [[ "$body" == *'remove_lerd_dir "$LERD_CONFIG_DIR"'* ]]
-    [[ "$body" != *'rm -rf "$LERD_DATA_DIR"'* ]]
-  done
+@test "is_wsl true on a WSL kernel" {
+  OSRELEASE_FILE="$BATS_TMPDIR/osrelease-$$"
+  echo "6.18.33.2-microsoft-standard-WSL2" > "$OSRELEASE_FILE"
+  run is_wsl
+  [ "$status" -eq 0 ]
 }
 
-# The cache is written without ceremony and nothing in it is state a user would
-# miss, which is exactly why an uninstall that leaves it behind reads as one
-# that did not finish.
-@test "both uninstall paths remove the cache directory too" {
-  for fn in cmd_uninstall_linux cmd_uninstall_macos; do
-    local body; body="$(declare -f "$fn")"
-    [[ "$body" == *'remove_lerd_dir "$LERD_CACHE_DIR"'* ]]
-  done
-}
-
-# The tray ships beside the binary, so removing one and not the other leaves a
-# tray on PATH polling an API that is gone.
-@test "the linux uninstall removes the tray binary and its unit" {
-  local body; body="$(declare -f cmd_uninstall_linux)"
-  [[ "$body" == *"lerd-tray"* ]]
-  [[ "$body" == *"reset-failed"* ]]
-}
-
-@test "remove_from_path removes the unmarked lerd bin entry" {
-  export SHELL="/bin/bash"
-  _force_linux_os
-  printf 'export PATH="%s/bin:$PATH"\n' "$LERD_DATA_DIR" > "$HOME/.bashrc"
-
-  remove_from_path
-
-  run grep "$LERD_DATA_DIR/bin" "$HOME/.bashrc"
+@test "is_wsl false on a regular kernel" {
+  OSRELEASE_FILE="$BATS_TMPDIR/osrelease-$$"
+  echo "7.2.7-1-cachyos" > "$OSRELEASE_FILE"
+  run is_wsl
   [ "$status" -ne 0 ]
 }
 
-@test "remove_from_path leaves an unrelated PATH entry alone" {
-  export SHELL="/bin/bash"
-  _force_linux_os
-  echo 'export PATH="$HOME/other/bin:$PATH"' > "$HOME/.bashrc"
+# ── Omarchy ──────────────────────────────────────────────────────────────────
 
-  remove_from_path
+# Omarchy's plugin CLI stands in for the whole desktop: where it is on PATH the
+# bar is Omarchy's and the Glance plugin replaces the tray.
+_fake_omarchy() {
+  local d; d="$(_fake_lerd_dir)"
+  for c in omarchy-plugin-add omarchy-plugin-remove; do
+    printf '#!/usr/bin/env bash\necho "%s $*" >> "%s/calls"\n' "$c" "$d" > "$d/$c"
+    chmod +x "$d/$c"
+  done
+  echo "$d"
+}
 
-  run grep -c "other/bin" "$HOME/.bashrc"
-  [ "$output" = "1" ]
+@test "setup_omarchy turns the tray off and adds the Glance plugin" {
+  local d; d="$(_fake_omarchy)"
+  INSTALL_DIR="$d"; BINARY="lerd"; PATH="$d:$PATH"
+  run setup_omarchy
+  [ "$status" -eq 0 ]
+  grep -q "^tray off" "$d/calls"
+  grep -q "^omarchy-plugin-add $OMARCHY_PLUGIN_REPO --enable --yes" "$d/calls"
+}
+
+@test "setup_omarchy leaves an already installed Glance plugin alone" {
+  local d; d="$(_fake_omarchy)"
+  INSTALL_DIR="$d"; BINARY="lerd"; PATH="$d:$PATH"
+  mkdir -p "$OMARCHY_PLUGINS_DIR/$OMARCHY_PLUGIN_ID"
+  run setup_omarchy
+  [ "$status" -eq 0 ]
+  grep -q "^tray off" "$d/calls"
+  ! grep -q "^omarchy-plugin-add" "$d/calls"
+}
+
+@test "setup_omarchy does nothing off Omarchy" {
+  local d; d="$(_fake_lerd_dir)"
+  INSTALL_DIR="$d"; BINARY="lerd"
+  command() { [ "$2" = "omarchy-plugin-add" ] && return 1; builtin command "$@"; }
+  run setup_omarchy
+  [ "$status" -eq 0 ]
+  [ ! -f "$d/calls" ]
+}
+
+# ── cmd_uninstall ─────────────────────────────────────────────────────────────
+
+@test "cmd_uninstall hands the teardown to lerd uninstall" {
+  local d; d="$(_fake_lerd_dir)"
+  INSTALL_DIR="$d"; BINARY="lerd"
+  run cmd_uninstall
+  [ "$status" -eq 0 ]
+  [ "$(cat "$d/calls")" = "uninstall" ]
+}
+
+@test "cmd_uninstall fails when lerd is not installed" {
+  INSTALL_DIR="$BATS_TMPDIR/nobin-$$"; BINARY="lerd"
+  command() { [ "$2" = "lerd" ] && return 1; builtin command "$@"; }
+  run cmd_uninstall
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not installed"* ]]
 }
 
 # ── controlling terminal detection ────────────────────────────────────────────
@@ -952,4 +931,194 @@ EOF
 @test "should_pass_dns_mode leaves the saved choice alone when lerd is installed" {
   run should_pass_dns_mode "1.33.0"
   [ "$status" -ne 0 ]
+}
+
+@test "should_pass_dns_mode leaves the saved choice alone after an uninstall that kept data" {
+  run should_pass_dns_mode "" "localhost"
+  [ "$status" -ne 0 ]
+}
+
+# ── offer_desktop_app_macos ───────────────────────────────────────────────────
+
+@test "offer_desktop_app_macos with the app already installed asks nothing and selects native" {
+  local d; d="$(_fake_lerd_dir)"; rm -f "$d/asked"
+  INSTALL_DIR="$d"; BINARY="lerd"
+  desktop_app_macos_path() { echo /Applications/Lerd.app; }
+  _answers
+  run offer_desktop_app_macos
+  [ "$status" -eq 0 ]
+  grep -q "notify target native" "$d/calls"
+  [ ! -f "$d/asked" ]
+}
+
+@test "offer_desktop_app_macos installs the app on yes and selects native" {
+  local d; d="$(_fake_lerd_dir)"; rm -f "$d/asked"
+  INSTALL_DIR="$d"; BINARY="lerd"
+  desktop_app_macos_path() { return 1; }
+  install_desktop_app_macos() { echo installed >> "$d/calls"; }
+  _answers y
+  run offer_desktop_app_macos
+  [ "$status" -eq 0 ]
+  grep -q "installed" "$d/calls"
+  grep -q "notify target native" "$d/calls"
+  [ "$(wc -l < "$d/asked")" -eq 1 ]
+}
+
+# macOS has no native notifier of its own, so without the app there is nothing
+# to ask about notifications.
+@test "offer_desktop_app_macos declined points at the download and asks nothing else" {
+  local d; d="$(_fake_lerd_dir)"; rm -f "$d/asked"
+  INSTALL_DIR="$d"; BINARY="lerd"
+  desktop_app_macos_path() { return 1; }
+  install_desktop_app_macos() { echo installed >> "$d/calls"; }
+  _answers n
+  run offer_desktop_app_macos
+  [ "$status" -eq 0 ]
+  [ ! -f "$d/calls" ]
+  [[ "$output" == *"lerd-desktop/releases/latest"* ]]
+  [ "$(wc -l < "$d/asked")" -eq 1 ]
+}
+
+@test "offer_desktop_app_macos reports a failed install and leaves notifications alone" {
+  local d; d="$(_fake_lerd_dir)"; rm -f "$d/asked"
+  INSTALL_DIR="$d"; BINARY="lerd"
+  desktop_app_macos_path() { return 1; }
+  install_desktop_app_macos() { return 1; }
+  _answers y
+  run offer_desktop_app_macos
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Could not install"* ]]
+  [ ! -f "$d/calls" ]
+}
+
+# The app and lerd's launcher share the name Lerd.app; the app may replace the
+# launcher, never anything else of that name.
+@test "desktop_app_slot takes an empty slot or the launcher, never another app" {
+  [ "$(uname -s)" = Darwin ] || skip "reads app bundles with PlistBuddy"
+  local dir="$BATS_TMPDIR/apps-$$"; rm -rf "$dir"; mkdir -p "$dir"
+  desktop_app_slot "$dir"
+  for id in sh.lerd.launcher com.example.other; do
+    mkdir -p "$dir/Lerd.app/Contents"
+    printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>%s</string></dict></plist>' "$id" > "$dir/Lerd.app/Contents/Info.plist"
+    if [ "$id" = sh.lerd.launcher ]; then desktop_app_slot "$dir"; else ! desktop_app_slot "$dir"; fi
+  done
+  rm -rf "$dir"
+}
+
+# ── install_desktop_app_macos ─────────────────────────────────────────────────
+
+# _fake_macos_tools writes stand-ins for the macOS tools and prints their dir:
+# the DMG mounts with a Lerd.app inside, and codesign reports team $1 and
+# exits $2 on verify. Callers put the dir on PATH themselves.
+_fake_macos_tools() {
+  local team="$1" verify_rc="$2"
+  local d="$BATS_TMPDIR/macbin-$$"; rm -rf "$d"; mkdir -p "$d"
+  cat > "$d/hdiutil" <<EOF
+#!/usr/bin/env bash
+echo "hdiutil \$1" >> "$d/calls"
+if [ "\$1" = attach ]; then
+  while [ \$# -gt 0 ]; do [ "\$1" = -mountpoint ] && mnt="\$2"; shift; done
+  mkdir -p "\$mnt/Lerd.app/Contents" && echo app > "\$mnt/Lerd.app/Contents/marker"
+fi
+EOF
+  cat > "$d/codesign" <<EOF
+#!/usr/bin/env bash
+[ "\$1" = --verify ] && exit $verify_rc
+echo "TeamIdentifier=$team" >&2
+EOF
+  printf '#!/usr/bin/env bash\ncp -R "$1" "$2"\n' > "$d/ditto"
+  chmod +x "$d/hdiutil" "$d/codesign" "$d/ditto"
+  echo "$d"
+}
+
+# _macos_apps points the install at an empty folder of the test's own, and keeps
+# the fake app out of the real LaunchServices database.
+_macos_apps() {
+  MACOS_APPS_DIR="$BATS_TMPDIR/apps-$$"; rm -rf "$MACOS_APPS_DIR"; mkdir -p "$MACOS_APPS_DIR"
+  LSREGISTER=true
+}
+
+@test "install_desktop_app_macos copies the app signed by Lerd and unmounts the image" {
+  local d; d="$(_fake_macos_tools "$DESKTOP_TEAM_ID" 0)"; PATH="$d:$PATH"; _macos_apps
+  fetch() { echo dmg > "$2"; }
+  run install_desktop_app_macos
+  [ "$status" -eq 0 ]
+  [ -f "$MACOS_APPS_DIR/Lerd.app/Contents/marker" ]
+  grep -q "hdiutil detach" "$d/calls"
+}
+
+@test "install_desktop_app_macos refuses an app signed by another team" {
+  local d; d="$(_fake_macos_tools SOMEONEELSE 0)"; PATH="$d:$PATH"; _macos_apps
+  fetch() { echo dmg > "$2"; }
+  run install_desktop_app_macos
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not signed by Lerd"* ]]
+  [ ! -e "$MACOS_APPS_DIR/Lerd.app" ]
+  grep -q "hdiutil detach" "$d/calls"
+}
+
+@test "install_desktop_app_macos refuses an app whose signature does not verify" {
+  local d; d="$(_fake_macos_tools "$DESKTOP_TEAM_ID" 1)"; PATH="$d:$PATH"; _macos_apps
+  fetch() { echo dmg > "$2"; }
+  run install_desktop_app_macos
+  [ "$status" -ne 0 ]
+  [ ! -e "$MACOS_APPS_DIR/Lerd.app" ]
+}
+
+@test "install_desktop_app_macos stops when the download fails, mounting nothing" {
+  local d; d="$(_fake_macos_tools "$DESKTOP_TEAM_ID" 0)"; PATH="$d:$PATH"; _macos_apps
+  fetch() { return 22; }
+  run install_desktop_app_macos
+  [ "$status" -ne 0 ]
+  [ ! -f "$d/calls" ]
+  [ ! -e "$MACOS_APPS_DIR/Lerd.app" ]
+}
+
+# ── ask_php_runtime / apply_php_runtime ───────────────────────────────────────
+
+@test "ask_php_runtime picks native on yes" {
+  ask() { return 0; }
+  ask_php_runtime >/dev/null
+  [ "$PHP_RUNTIME" = "native" ]
+}
+
+@test "ask_php_runtime keeps containers on the default answer" {
+  ask() { return 1; }
+  ask_php_runtime >/dev/null
+  [ "$PHP_RUNTIME" = "container" ]
+}
+
+@test "apply_php_runtime leaves a container install alone" {
+  local d; d="$(_fake_lerd_dir)"
+  INSTALL_DIR="$d"; BINARY="lerd"; PHP_RUNTIME="container"
+  run apply_php_runtime
+  [ "$status" -eq 0 ]
+  [ ! -f "$d/calls" ]
+}
+
+@test "apply_php_runtime switches a native choice" {
+  local d; d="$(_fake_lerd_dir)"
+  INSTALL_DIR="$d"; BINARY="lerd"; PHP_RUNTIME="native"
+  run apply_php_runtime
+  [ "$status" -eq 0 ]
+  grep -q "^php:runtime native$" "$d/calls"
+}
+
+@test "apply_php_runtime switches back to containers when the switch fails" {
+  local d; d="$(_fake_lerd_dir)"
+  printf '#!/usr/bin/env bash\necho "$@" >> "%s/calls"\n[ "$2" != native ]\n' "$d" > "$d/lerd"
+  INSTALL_DIR="$d"; BINARY="lerd"; PHP_RUNTIME="native"
+  run apply_php_runtime
+  [ "$status" -eq 0 ]
+  grep -q "^php:runtime container$" "$d/calls"
+  [[ "$output" == *"Retry with: lerd php:runtime native"* ]]
+}
+
+@test "apply_php_runtime names the way back when switching back fails too" {
+  local d; d="$(_fake_lerd_dir)"
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$d/lerd"
+  INSTALL_DIR="$d"; BINARY="lerd"; PHP_RUNTIME="native"
+  run apply_php_runtime
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Run: lerd php:runtime container"* ]]
 }

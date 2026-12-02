@@ -10,13 +10,20 @@
   import DetailButton from '$components/DetailButton.svelte';
   import { resumeSite, loadSites, activeWorktreeDomain, siteHasLogSources, type Site } from '$stores/sites';
   import { routeRest, goToTab } from '$stores/route';
+  import { debugLens, isDebugLens, type DebugLens } from '$stores/debugLens';
+  import { status as dumpsStatus, refreshStatus } from '$stores/dumps';
+  import { debugCaptureEnabled } from '$stores/queries';
+  import { notifyLocalFailure } from '$lib/notify';
   import { m } from '../../paraglide/messages.js';
+  import PluginFrame from '$components/PluginFrame.svelte';
+  import { siteTabPlugins, whenApplies, checkoutOf } from '$stores/plugins';
 
   let resumeBusy = $state(false);
   async function onResume() {
     resumeBusy = true;
     try {
-      await resumeSite(site.domain);
+      const res = await resumeSite(site.domain);
+      if (!res.ok) notifyLocalFailure('site_resume', site.domain, res.error || m.common_failed());
       await loadSites();
     } finally {
       resumeBusy = false;
@@ -28,13 +35,14 @@
   }
   let { site }: Props = $props();
 
-  type TabId = 'overview' | 'logs' | 'tinker' | 'env' | 'dumps';
+  // A plugin's tab is plugin:<name>.
+  type TabId = 'overview' | 'logs' | 'tinker' | 'env' | 'dumps' | `plugin:${string}`;
   const TAB_STORAGE_KEY = 'lerd:siteDetailTab';
 
   function readStoredTab(): TabId {
     if (typeof localStorage === 'undefined') return 'overview';
     const v = localStorage.getItem(TAB_STORAGE_KEY);
-    if (v === 'logs' || v === 'tinker' || v === 'env' || v === 'dumps') return v;
+    if (v === 'logs' || v === 'tinker' || v === 'env' || v === 'dumps' || v?.startsWith('plugin:')) return v as TabId;
     return 'overview';
   }
 
@@ -42,7 +50,10 @@
   let activeWorktreeBranch = $state<string>('');
   let nginxOpen = $state(false);
   const canTinker = $derived(Boolean(site.uses_php));
-  const canDumps = $derived(Boolean(site.uses_php));
+  // A site without PHP has only browser events to show, so its Debug tab
+  // appears once debug capture is on.
+  const canDumps = $derived(Boolean(site.uses_php) || $debugCaptureEnabled);
+  void refreshStatus();
   const canEnv = $derived(Boolean(site.has_env));
   // Logs get their own tab in the resource layout rather than living under the
   // overview. Offer it whenever the site exposes any log source, including a
@@ -50,25 +61,42 @@
   const canLogs = $derived(siteHasLogSources(site));
   // A lone Overview tab can't be switched to anything, so don't render the tab
   // row at all when no other tab is available (e.g. static sites).
-  const hasExtraTabs = $derived(canLogs || canEnv || canTinker || canDumps);
+  // Plugin tabs show until hidden, where `when` holds for the checkout shown.
+  const checkout = $derived(checkoutOf(site, activeWorktreeBranch));
+  const tabPlugins = $derived(
+    $siteTabPlugins.filter(
+      (p) => !(site.hidden_tabs ?? []).includes(p.name) && whenApplies(p.site_tab?.cond, checkout)
+    )
+  );
+  const hasExtraTabs = $derived(canLogs || canEnv || canTinker || canDumps || tabPlugins.length > 0);
+  const activePlugin = $derived(tabPlugins.find((p) => active === `plugin:${p.name}`));
+  // A tab whose plugin is gone, hidden or not loaded yet shows the overview,
+  // and the tab row marks it, without forgetting the choice for when it returns.
+  const shown = $derived(active.startsWith('plugin:') && !activePlugin ? 'overview' : active);
 
   // The route can deep-link a sub-tab (e.g. dump notifications go to
   // #sites/<domain>/dumps). When the second segment names a tab, honour it
-  // and overwrite the stored selection.
+  // and overwrite the stored selection. A third segment names the Debug lens,
+  // so a notification opens on what was clicked rather than on whichever lens
+  // was last looked at.
   $effect(() => {
-    const seg = $routeRest.split('/')[1] ?? '';
+    const parts = $routeRest.split('/');
+    const seg = parts[1] ?? '';
     if (seg === 'nginx') {
       nginxOpen = true;
     } else if (seg === 'logs' || seg === 'tinker' || seg === 'env' || seg === 'dumps' || seg === 'overview') {
       active = seg;
+    } else if (seg.startsWith('plugin:')) {
+      active = seg as TabId;
     }
+    if (seg === 'dumps' && isDebugLens(parts[2])) debugLens.set(parts[2] as DebugLens);
   });
 
   $effect(() => {
     if (active === 'logs' && !canLogs) active = 'overview';
     if (active === 'tinker' && !canTinker) active = 'overview';
     if (active === 'env' && !canEnv) active = 'overview';
-    if (active === 'dumps' && !canDumps) active = 'overview';
+    if (active === 'dumps' && !canDumps && (site.uses_php || $dumpsStatus !== null)) active = 'overview';
   });
 
   $effect(() => {
@@ -102,19 +130,23 @@
 </script>
 
 {#snippet tabs()}
-  <button class={tabBtn('overview', active === 'overview')} onclick={() => selectTab('overview')}>{m.sites_tabs_overview()}</button>
+  <button role="tab" aria-selected={shown === 'overview'} tabindex={shown === 'overview' ? 0 : -1} class={tabBtn('overview', shown === 'overview')} onclick={() => selectTab('overview')}>{m.sites_tabs_overview()}</button>
   {#if canLogs}
-    <button class={tabBtn('logs', active === 'logs')} onclick={() => selectTab('logs')}>{m.services_tabs_logs()}</button>
+    <button role="tab" aria-selected={shown === 'logs'} tabindex={shown === 'logs' ? 0 : -1} class={tabBtn('logs', shown === 'logs')} onclick={() => selectTab('logs')}>{m.services_tabs_logs()}</button>
   {/if}
   {#if canEnv}
-    <button class={tabBtn('env', active === 'env')} onclick={() => selectTab('env')}>{m.sites_tabs_env()}</button>
+    <button role="tab" aria-selected={shown === 'env'} tabindex={shown === 'env' ? 0 : -1} class={tabBtn('env', shown === 'env')} onclick={() => selectTab('env')}>{m.sites_tabs_env()}</button>
   {/if}
   {#if canTinker}
-    <button class={tabBtn('tinker', active === 'tinker')} onclick={() => selectTab('tinker')}>{m.sites_tabs_tinker()}</button>
+    <button role="tab" aria-selected={shown === 'tinker'} tabindex={shown === 'tinker' ? 0 : -1} class={tabBtn('tinker', shown === 'tinker')} onclick={() => selectTab('tinker')}>{m.sites_tabs_tinker()}</button>
   {/if}
   {#if canDumps}
-    <button class={tabBtn('dumps', active === 'dumps')} onclick={() => selectTab('dumps')}>{m.debug_title()}</button>
+    <button role="tab" aria-selected={shown === 'dumps'} tabindex={shown === 'dumps' ? 0 : -1} class={tabBtn('dumps', shown === 'dumps')} onclick={() => selectTab('dumps')}>{m.debug_title()}</button>
   {/if}
+  {#each tabPlugins as p (p.name)}
+    {@const id = `plugin:${p.name}` as TabId}
+    <button role="tab" aria-selected={shown === id} tabindex={shown === id ? 0 : -1} class={tabBtn(id, shown === id)} onclick={() => selectTab(id)}>{p.site_tab?.title}</button>
+  {/each}
 {/snippet}
 
 <DetailPanel>
@@ -140,26 +172,35 @@
           type="button"
           onclick={onResume}
           disabled={resumeBusy}
-          class="mt-1 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-lerd-red hover:bg-lerd-redhov text-white disabled:opacity-50 transition-colors"
+          class="mt-1 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-lerd-red hover:bg-lerd-redhov text-lerd-onred disabled:opacity-50 transition-colors"
         >
           {resumeBusy ? m.sites_pausedDetail_busy() : m.sites_pausedDetail_action()}
         </button>
       </div>
     </div>
-  {:else if active === 'overview'}
+  {:else if shown === 'overview'}
     <SiteOverview {site} {activeWorktreeBranch} />
-  {:else if active === 'logs'}
+  {:else if shown === 'logs'}
     <SiteLogs {site} {activeWorktreeBranch} />
-  {:else if active === 'env'}
+  {:else if shown === 'env'}
     {#key site.domain + '@' + activeWorktreeBranch}
       <SiteEnvTab {site} branch={activeWorktreeBranch} />
     {/key}
-  {:else if active === 'tinker'}
+  {:else if shown === 'tinker'}
     {#key site.domain + '@' + activeWorktreeBranch}
       <SiteTinkerTab {site} branch={activeWorktreeBranch} />
     {/key}
-  {:else if active === 'dumps'}
-    <SiteDebugTab siteName={site.name} framework={site.framework} domain={site.domain} branch={activeWorktreeBranch} />
+  {:else if shown === 'dumps'}
+    <SiteDebugTab siteName={site.name} framework={site.framework} domain={site.domain} branch={activeWorktreeBranch} phpLenses={Boolean(site.uses_php)} origin={site.can_profile ? `${site.tls ? 'https' : 'http'}://${activeWorktreeDomain(site, activeWorktreeBranch)}` : ''} />
+  {:else if activePlugin?.site_tab}
+    <div class="flex-1 min-h-0 flex flex-col">
+      <PluginFrame
+        plugin={activePlugin.name}
+        url={activePlugin.site_tab.url}
+        title={activePlugin.site_tab.title}
+        context={{ site: site.name ?? '', domain: activeWorktreeDomain(site, activeWorktreeBranch), branch: activeWorktreeBranch }}
+      />
+    </div>
   {/if}
 </DetailPanel>
 

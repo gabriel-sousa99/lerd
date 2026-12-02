@@ -19,6 +19,9 @@ import (
 
 var validServiceName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
+// IsValidServiceName reports whether name is one a service can be saved under.
+func IsValidServiceName(name string) bool { return validServiceName.MatchString(name) }
+
 // EnvDetect defines auto-detection rules for `lerd env`.
 type EnvDetect struct {
 	Key         string `yaml:"key,omitempty"`
@@ -89,6 +92,12 @@ type EntitySpec struct {
 	// (AWS_BUCKET for buckets), so the UI can link each row to its site the way
 	// database cards do. Only sites whose .env references this service count.
 	OwnerEnv string `yaml:"owner_env,omitempty" json:"owner_env,omitempty"`
+	// DashboardLink is where one entity lives inside the service's own
+	// dashboard, relative to it, with {{name}} standing for the entity. A card
+	// then opens that entity rather than the dashboard's front page. Left out,
+	// the card offers no such button, which is right for a service whose
+	// dashboard has no address per entity.
+	DashboardLink string `yaml:"dashboard_link,omitempty" json:"dashboard_link,omitempty"`
 }
 
 // EntityColumn describes one field the list command prints after the name.
@@ -204,8 +213,7 @@ type CustomService struct {
 	Ports       []string          `yaml:"ports,omitempty"`
 	Environment map[string]string `yaml:"environment,omitempty"`
 	DataDir     string            `yaml:"data_dir,omitempty"`
-	// DataSeed lists files relative to DataDir that must exist before startup.
-	// An empty data directory is seeded from the image before it is mounted.
+	// DataSeed lists files expected in DataDir after seeding an empty volume.
 	DataSeed      []string   `yaml:"data_seed,omitempty"`
 	DatabaseLabel string     `yaml:"database_label,omitempty"`
 	Exec          string     `yaml:"exec,omitempty"`
@@ -216,6 +224,9 @@ type CustomService struct {
 	ConnectionURL string     `yaml:"connection_url,omitempty"`
 	Description   string     `yaml:"description,omitempty"`
 	DependsOn     []string   `yaml:"depends_on,omitempty"`
+	// Label is the name the service is shown under (MySQL, RustFS), for one its
+	// lowercase name spells wrong. Unset, a consumer capitalizes the name.
+	Label string `yaml:"label,omitempty" json:"label,omitempty"`
 	// Category groups the service under a discovery heading and Icon names an
 	// entry in the UI's icon set, so a new preset needs no UI edit to appear.
 	// Color is the brand tint the dashboard paints the mark with, a plain hex
@@ -228,6 +239,15 @@ type CustomService struct {
 	// mariadb too, and RedisInsight administers valkey while depending on redis
 	// (satisfied by valkey via env_role).
 	AdminFor []string `yaml:"admin_for,omitempty" json:"admin_for,omitempty"`
+	// AdminRank breaks a tie between tools that administer the same service.
+	// Higher wins; undeclared is 0, which leaves every existing preset where it
+	// was. Without it the winner is whichever the UI happens to iterate first,
+	// so a tool covering many engines would displace a specialist by name alone.
+	AdminRank int `yaml:"admin_rank,omitempty" json:"admin_rank,omitempty"`
+	// SuggestFor names the services whose page offers this preset, for one that
+	// works alongside a service rather than administering it: a spam scoring
+	// backend for the mail catcher.
+	SuggestFor []string `yaml:"suggest_for,omitempty" json:"suggest_for,omitempty"`
 	// Files is deprecated as a YAML user field but kept with its yaml tag so
 	// LoadCustomServiceFromFile can detect legacy on-disk entries and migrate
 	// them away. The authoritative source of file mounts is presetFiles in
@@ -253,6 +273,9 @@ type CustomService struct {
 	// Set by InstallPresetByName. Used so the init wizard can store a
 	// preset reference in .lerd.yaml instead of an inlined definition.
 	Preset string `yaml:"preset,omitempty"`
+	// Plugin is the plugin whose preset this service was installed from;
+	// removing that plugin removes the service too.
+	Plugin string `yaml:"plugin,omitempty"`
 	// PresetVersion is the picked version tag for multi-version presets.
 	// Empty for single-version presets.
 	PresetVersion string `yaml:"preset_version,omitempty"`
@@ -313,6 +336,8 @@ type CustomService struct {
 	// (mysqldump, pg_dump, psql…) so host tools and IDEs can run them against
 	// external databases. Empty for services with nothing to expose.
 	ClientShims []ClientShim `yaml:"client_shims,omitempty" json:"client_shims,omitempty"`
+	// External, when set, makes this a client for a server lerd does not run.
+	External *ExternalDB `yaml:"external,omitempty" json:"external,omitempty"`
 	// Introspect, when set, lets the databases UI enumerate the databases inside
 	// this engine and read their sizes. Only database-engine presets declare it.
 	Introspect *Introspect `yaml:"introspect,omitempty" json:"introspect,omitempty"`
@@ -385,14 +410,6 @@ func ServiceFilePath(svcName string, target string) string {
 func builtinFamilies() map[string]string {
 	defaultFamiliesOnce.Do(loadFamilyIndex)
 	return defaultFamiliesMap
-}
-
-// IsKnownFamily reports whether name is a recognised service family. Computed
-// from every preset YAML's family field (default + add-on), so e.g. mongo and
-// mariadb are recognised even though no default preset declares them.
-func IsKnownFamily(name string) bool {
-	defaultFamiliesOnce.Do(loadFamilyIndex)
-	return knownFamiliesSet[name]
 }
 
 var (
@@ -542,6 +559,23 @@ func ResolveDynamicEnv(svc *CustomService) error {
 		case "discover_family":
 			hosts := uniqueFamilyHosts(parts[1])
 			svc.Environment[k] = strings.Join(hosts, ",")
+		case "discover_first":
+			// discover_first:<families>={host} template → the first running
+			// member expanded into the template, key dropped when there is
+			// none. Unlike discover_family the value is a single endpoint, so
+			// an empty list has to leave no variable behind at all: mailpit
+			// reads MP_ENABLE_SPAMASSASSIN as "off" only when it is unset.
+			eq := strings.Index(parts[1], "=")
+			if eq < 0 {
+				return fmt.Errorf("service %s: discover_first needs <families>=<template>, got %q", svc.Name, parts[1])
+			}
+			hosts := uniqueFamilyHosts(parts[1][:eq])
+			if len(hosts) == 0 {
+				delete(svc.Environment, k)
+				continue
+			}
+			value := strings.ReplaceAll(parts[1][eq+1:], "{host}", hosts[0])
+			svc.Environment[k] = strings.ReplaceAll(value, "{name}", strings.TrimPrefix(hosts[0], "lerd-"))
 		case "repeat_family":
 			// repeat_family:<families>=<value> → N copies of <value>, comma-joined,
 			// where N = number of unique hosts across the listed families. Used to
@@ -860,7 +894,7 @@ func LoadCustomServiceFromFile(path string) (*CustomService, error) {
 	if svc.Name == "" {
 		return nil, fmt.Errorf("%s: missing required field \"name\"", path)
 	}
-	if svc.Image == "" {
+	if svc.Image == "" && svc.External == nil {
 		return nil, fmt.Errorf("%s: missing required field \"image\"", path)
 	}
 	// Migrate: legacy YAMLs may have a files: block. Strip it and re-save so

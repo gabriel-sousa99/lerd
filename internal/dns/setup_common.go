@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	"github.com/gabriel-sousa99/lerd/internal/lanip"
 )
 
 // HostOwnsResolver reports whether the OS, not lerd, owns systemd-resolved.
@@ -241,7 +242,7 @@ func configuredUpstreamDNS() []string {
 // Returns nil when ready, error on timeout.
 func WaitReady(timeout time.Duration) error {
 	// Nothing to wait for when lerd does not own resolution: there is no
-	// lerd-dns container in that mode, so waiting would spend the whole timeout
+	// lerd-dns in that mode, so waiting would spend the whole timeout
 	// and warn about its absence on every start.
 	if cfg, err := config.LoadGlobal(); err == nil && !cfg.DNSManaged() {
 		return nil
@@ -256,6 +257,11 @@ func WaitReady(timeout time.Duration) error {
 		time.Sleep(100 * time.Millisecond)
 	}
 	return fmt.Errorf("lerd-dns not ready after %s", timeout)
+}
+
+// SudoWriteFile is sudoWriteFile for privileged writes outside DNS.
+func SudoWriteFile(path string, content []byte, mode os.FileMode) error {
+	return sudoWriteFile(path, content, mode)
 }
 
 // sudoWriteFile writes content to a system path by piping it through
@@ -355,77 +361,11 @@ func ConfiguredTLD() string {
 func WriteDnsmasqConfig(dir string) error {
 	target := "127.0.0.1"
 	if cfg, err := config.LoadGlobal(); err == nil && cfg != nil && cfg.LAN.Exposed {
-		if ip := primaryLANIP(); ip != "" {
+		if ip := lanip.Primary(); ip != "" {
 			target = ip
 		}
 	}
 	return WriteDnsmasqConfigFor(dir, target)
-}
-
-// primaryLANIP returns the local IPv4 address that the kernel would use
-// to reach a public destination.
-func primaryLANIP() string {
-	conn, err := net.Dial("udp4", "1.1.1.1:80")
-	if err == nil {
-		defer conn.Close()
-		return conn.LocalAddr().(*net.UDPAddr).IP.String()
-	}
-	ifaces, ifErr := net.Interfaces()
-	if ifErr != nil {
-		return ""
-	}
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addrs, _ := iface.Addrs()
-		for _, addr := range addrs {
-			if ipnet, ok := addr.(*net.IPNet); ok {
-				if v4 := ipnet.IP.To4(); v4 != nil && !v4.IsLoopback() {
-					return v4.String()
-				}
-			}
-		}
-	}
-	return ""
-}
-
-// primaryLANIPv6 returns the host's primary global-unicast IPv6, or "" if
-// none. Link-local and ULA are skipped: LAN-exposed mode publishes
-// reachable endpoints, and those scopes don't qualify.
-func primaryLANIPv6() string {
-	conn, err := net.Dial("udp6", "[2001:4860:4860::8888]:80")
-	if err == nil {
-		defer conn.Close()
-		ip := conn.LocalAddr().(*net.UDPAddr).IP
-		if ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast() {
-			return ip.String()
-		}
-	}
-	ifaces, ifErr := net.Interfaces()
-	if ifErr != nil {
-		return ""
-	}
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addrs, _ := iface.Addrs()
-		for _, addr := range addrs {
-			ipnet, ok := addr.(*net.IPNet)
-			if !ok {
-				continue
-			}
-			ip := ipnet.IP
-			if ip.To4() != nil {
-				continue
-			}
-			if ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast() {
-				return ip.String()
-			}
-		}
-	}
-	return ""
 }
 
 // deriveV6Target picks the AAAA target for .test mirroring v4's reach:
@@ -439,7 +379,7 @@ func deriveV6Target(v4 string) string {
 	// ::1 here would answer remote AAAA queries with their own loopback, and
 	// flipping between a real v6 and ::1 as v6 connectivity comes and goes
 	// would churn the config. Omit AAAA entirely when there's no global v6.
-	return primaryLANIPv6()
+	return lanip.PrimaryV6()
 }
 
 // WriteDnsmasqConfigFor writes the lerd dnsmasq config with `target` as the
@@ -460,7 +400,7 @@ func WriteDnsmasqConfigDual(dir, v4Target, v6Target string) error {
 		v4Target = "127.0.0.1"
 	}
 
-	upstreams := readUpstreamDNS()
+	upstreams := hostUpstreamDNS()
 	if len(upstreams) == 0 {
 		upstreams = defaultUpstreamFallback()
 	}

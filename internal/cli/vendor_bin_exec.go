@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -8,10 +9,10 @@ import (
 	"strings"
 
 	"github.com/gabriel-sousa99/lerd/internal/agentenv"
-	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/envpass"
+	"github.com/gabriel-sousa99/lerd/internal/execguard"
+	"github.com/gabriel-sousa99/lerd/internal/nativephp"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
-	"golang.org/x/term"
 )
 
 // vendorBinIsPHP reports whether a composer binary should be handed to `php`.
@@ -42,23 +43,17 @@ func vendorBinIsPHP(path string) bool {
 // RunPHPVersionCaptureEnv so the two exec routes cannot drift.
 func containerExecEnvArgs(cwd string) []string {
 	home := os.Getenv("HOME")
-	composerHome := os.Getenv("COMPOSER_HOME")
-	if composerHome == "" {
-		// Respect XDG: prefer ~/.config/composer, fall back to ~/.composer
-		xdgConfig := os.Getenv("XDG_CONFIG_HOME")
-		if xdgConfig == "" {
-			xdgConfig = filepath.Join(home, ".config")
-		}
-		composerHome = filepath.Join(xdgConfig, "composer")
-	}
+	composerHome := composerHomeDir()
 	composerBin := filepath.Join(composerHome, "vendor", "bin")
 	projectVendorBin := filepath.Join(cwd, "vendor", "bin")
 
 	args := []string{
 		"--env", "HOME=" + home,
 		"--env", "COMPOSER_HOME=" + composerHome,
-		"--env", "PATH=" + projectVendorBin + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:" + composerBin,
+		"--env", "PATH=" + withContainerNode(cwd, projectVendorBin+":"+podman.ContainerPath+":"+composerBin),
 	}
+	// Early, so a GIT_SSH_COMMAND the user forwards below still wins.
+	args = append(args, podman.GitSSHCommandEnv(home)...)
 	args = append(args, debugSiteEnvArgs(cwd)...)
 	args = append(args, terminalColorEnvArgs()...)
 	// Forward SPX_* profiler vars from the host so `SPX_ENABLED=1 php ...` (or
@@ -113,6 +108,8 @@ func runVendorBinDirect(cwd, rel string, args []string) error {
 	}
 	recordCwdActivity(cwd)
 
+	// Before any branch: the host and native paths reach the same services.
+	ensureServicesForCwd(cwd)
 	// Under the native runtime there is no container, and the wrapper resolves
 	// php off the host PATH lerd's shim dir already provides.
 	if _, native := nativeRuntimeVersion(cwd); native {
@@ -125,18 +122,18 @@ func runVendorBinDirect(cwd, rel string, args []string) error {
 		return err
 	}
 	podman.EnsurePathMounted(cwd, version)
-	ensureServicesForCwd(cwd)
+	ensureContainerBindings(cwd)
 
-	cmd := podman.Cmd(vendorBinExecArgs(cwd, container, rel, args, term.IsTerminal(int(os.Stdin.Fd())))...)
+	cmd := podman.Cmd(vendorBinExecArgs(cwd, container, rel, args, containerTTY())...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	return runAndPropagate(cmd)
+	return runAndPropagate(cmd, container)
 }
 
 // hostVendorBinPath is the PATH a wrapper gets on the host: the project's own
 // composer binaries first, so a wrapper calling a sibling finds it the way it
 // would in the container, then lerd's shim dir, which is where php comes from.
 func hostVendorBinPath(cwd string) string {
-	return filepath.Join(cwd, "vendor", "bin") + string(os.PathListSeparator) + config.PathWithBinDir()
+	return nativephp.HostPath(cwd)
 }
 
 // RunHostVendorBin runs a composer binary on the host rather than in the
@@ -152,30 +149,17 @@ func RunHostVendorBin(cwd, rel string, args []string) error {
 	c.Dir = cwd
 	c.Env = append(os.Environ(), "PATH="+hostVendorBinPath(cwd))
 	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if err := runHostAndReap(c, nil); err != nil {
+	if err := runHostAndReap(c); err != nil {
 		return err
 	}
 	return nil
 }
 
-// runHostAndReap runs a host binary in its own process group and kills whatever
-// it leaves behind before returning. The reap cannot be deferred: the exit path
-// below calls os.Exit, which skips defers, and the orphan (pest-plugin-browser
-// leaves a Playwright server) holds the inherited stdout so a pipeline hangs.
-// started, when set, is called with the running command, for tests.
-func runHostAndReap(cmd *exec.Cmd, started func(*exec.Cmd)) error {
-	grouped := groupNativeRun(cmd)
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	if started != nil {
-		started(cmd)
-	}
-	err := cmd.Wait()
-	if grouped {
-		reapProcessGroup(cmd)
-	}
-	if err != nil {
+// runHostAndReap runs a host binary and ends what it leaves behind before
+// returning: the exit path's os.Exit skips defers, and a leftover Playwright
+// server holds the inherited stdout so a pipeline hangs.
+func runHostAndReap(cmd *exec.Cmd) error {
+	if err := execguard.Run(context.Background(), cmd, ""); err != nil {
 		if exit, ok := err.(*exec.ExitError); ok {
 			os.Exit(exit.ExitCode())
 		}
@@ -184,10 +168,10 @@ func runHostAndReap(cmd *exec.Cmd, started func(*exec.Cmd)) error {
 	return nil
 }
 
-// runAndPropagate runs cmd and exits with the child's status, so a failing
-// composer binary fails the shell that called lerd.
-func runAndPropagate(cmd *exec.Cmd) error {
-	if err := cmd.Run(); err != nil {
+// runAndPropagate runs cmd, an exec into container, and exits with the child's
+// status, so a failing composer binary fails the shell that called lerd.
+func runAndPropagate(cmd *exec.Cmd, container string) error {
+	if err := execguard.Run(context.Background(), cmd, container); err != nil {
 		if exit, ok := err.(*exec.ExitError); ok {
 			os.Exit(exit.ExitCode())
 		}

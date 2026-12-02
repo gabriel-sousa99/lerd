@@ -12,6 +12,8 @@ import (
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/dns"
+	"github.com/gabriel-sousa99/lerd/internal/lanip"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/services"
 )
@@ -57,17 +59,20 @@ func EnableLANExposure(progress LANProgressFunc) (lanIP string, err error) {
 	if err := regenerateLANContainerQuadlets(progress); err != nil {
 		return "", err
 	}
+	if err := rewriteHostNginxForLAN(); err != nil {
+		return "", fmt.Errorf("rewriting the host's nginx: %w", err)
+	}
 
 	emit("Detecting primary LAN IP")
 	lanIP, err = detectPrimaryLANIP()
 	if err != nil {
-		return "", fmt.Errorf("could not auto-detect a LAN IP for the dnsmasq target: %w", err)
+		return "", fmt.Errorf("could not auto-detect a LAN IP for lerd-dns to answer with: %w", err)
 	}
 
 	if cfg.DNS.Enabled {
-		emit("Updating dnsmasq config (.test → " + lanIP + ")")
+		emit("Updating lerd-dns config (.test → " + lanIP + ")")
 		if err := dns.WriteDnsmasqConfigFor(config.DnsmasqDir(), lanIP); err != nil {
-			return "", fmt.Errorf("rewriting dnsmasq config: %w", err)
+			return "", fmt.Errorf("rewriting the lerd-dns config: %w", err)
 		}
 
 		emit("Restarting lerd-dns")
@@ -85,11 +90,10 @@ func EnableLANExposure(progress LANProgressFunc) (lanIP string, err error) {
 }
 
 // ensureLANForwarder installs the host-side LAN DNS forwarder when the platform
-// needs it. The forwarder is the Linux rootless-pasta workaround: there the
-// lerd-dns container cannot bind the host LAN address, so a forwarder bridges
-// lanIP:5300 → 127.0.0.1:5300. On macOS lerd-dns is a host dnsmasq that already
-// binds all interfaces (including lanIP), so installing a forwarder would
-// double-bind lanIP:5300 and crash lerd-dns; there this is a no-op.
+// needs it. On Linux lerd-dns listens on loopback only, so a forwarder bridges
+// lanIP:5300 → 127.0.0.1:5300. On macOS lerd-dns already binds all interfaces
+// (including lanIP), so installing a forwarder would double-bind lanIP:5300
+// and crash lerd-dns; there this is a no-op.
 func ensureLANForwarder(lanIP string, emit func(string)) error {
 	if lerdDNSBindsLANPort {
 		if emit != nil {
@@ -173,15 +177,18 @@ func DisableLANExposure(progress LANProgressFunc) error {
 	if err := regenerateLANContainerQuadlets(progress); err != nil {
 		return err
 	}
+	if err := rewriteHostNginxForLAN(); err != nil {
+		return fmt.Errorf("rewriting the host's nginx: %w", err)
+	}
 
 	if cfg.DNS.Enabled {
 		if err := ensureLANForwarderRemoved(emit); err != nil {
 			return err
 		}
 
-		emit("Reverting dnsmasq to 127.0.0.1")
+		emit("Reverting lerd-dns to 127.0.0.1")
 		if err := dns.WriteDnsmasqConfigFor(config.DnsmasqDir(), "127.0.0.1"); err != nil {
-			return fmt.Errorf("rewriting dnsmasq config: %w", err)
+			return fmt.Errorf("rewriting the lerd-dns config: %w", err)
 		}
 
 		emit("Restarting lerd-dns")
@@ -275,7 +282,7 @@ var (
 	// platforms LAN exposure must NOT install the forwarder: it would
 	// double-bind lanIP:5300 and crash lerd-dns. Seam so both models are
 	// testable from any build host.
-	lerdDNSBindsLANPort = runtime.GOOS == "darwin"
+	lerdDNSBindsLANPort = platform.Current.UsesMachineVM
 	// installLANForwarderFn installs and starts the host-side LAN DNS
 	// forwarder. Seam so the macOS skip can be asserted without touching real
 	// units.
@@ -400,121 +407,11 @@ func reloadAndRestartUnit(unit string) error {
 	return nil
 }
 
-// detectPrimaryLANIP returns the host's primary LAN IPv4 address.
-// The UDP-dial trick is tried first; if the result comes from a VPN tunnel
-// (utun/tun/tap) we fall back to scanning physical interfaces.
+// detectPrimaryLANIP returns the host's primary LAN IPv4 address, skipping
+// VPN tunnels (see lanip.Primary).
 func detectPrimaryLANIP() (string, error) {
-	conn, err := net.Dial("udp4", "1.1.1.1:80")
-	if err == nil {
-		ip := conn.LocalAddr().(*net.UDPAddr).IP
-		conn.Close()
-		if name, ok := interfaceNameForIP(ip); ok && !isTunnelInterface(name) {
-			return ip.String(), nil
-		}
-		// Fell through: the route goes through a VPN tunnel — keep scanning below.
-	}
-
-	ifaces, ifErr := net.Interfaces()
-	if ifErr != nil {
-		return "", fmt.Errorf("listing interfaces: %w", ifErr)
-	}
-	// First pass: physical interfaces only (en*, eth*, wlan*).
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		if isTunnelInterface(iface.Name) || isContainerInterface(iface.Name) {
-			continue
-		}
-		if ip := firstPrivateV4(iface); ip != "" {
-			return ip, nil
-		}
-	}
-	// Second pass: any non-tunnel interface as a last resort.
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		if isTunnelInterface(iface.Name) {
-			continue
-		}
-		if ip := firstPrivateV4(iface); ip != "" {
-			return ip, nil
-		}
+	if ip := lanip.Primary(); ip != "" {
+		return ip, nil
 	}
 	return "", fmt.Errorf("no usable IPv4 address found")
-}
-
-// interfaceNameForIP returns the interface name that owns ip.
-func interfaceNameForIP(ip net.IP) (string, bool) {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return "", false
-	}
-	for _, iface := range ifaces {
-		addrs, _ := iface.Addrs()
-		for _, addr := range addrs {
-			if ipnet, ok := addr.(*net.IPNet); ok && ipnet.IP.Equal(ip) {
-				return iface.Name, true
-			}
-		}
-	}
-	return "", false
-}
-
-// isTunnelInterface reports whether the interface looks like a VPN tunnel
-// (macOS utun*, Linux tun*/tap*, WireGuard wg*, etc.).
-func isTunnelInterface(name string) bool {
-	for _, prefix := range []string{"utun", "tun", "tap", "wg", "ipsec", "ppp"} {
-		if strings.HasPrefix(name, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-// isContainerInterface reports whether the interface belongs to a container network.
-func isContainerInterface(name string) bool {
-	for _, prefix := range []string{"docker", "podman", "veth", "bridge", "br-", "vf-", "vz-"} {
-		if strings.HasPrefix(name, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-// firstPrivateV4 returns the first RFC-1918 IPv4 address on iface, or "".
-func firstPrivateV4(iface net.Interface) string {
-	addrs, _ := iface.Addrs()
-	for _, addr := range addrs {
-		if ipnet, ok := addr.(*net.IPNet); ok {
-			v4 := ipnet.IP.To4()
-			if v4 != nil && !v4.IsLoopback() && isPrivateV4(v4) {
-				return v4.String()
-			}
-		}
-	}
-	return ""
-}
-
-// isPrivateV4 reports whether ip is in an RFC-1918 private range.
-func isPrivateV4(ip net.IP) bool {
-	private := []struct{ net, mask [4]byte }{
-		{[4]byte{10, 0, 0, 0}, [4]byte{255, 0, 0, 0}},
-		{[4]byte{172, 16, 0, 0}, [4]byte{255, 240, 0, 0}},
-		{[4]byte{192, 168, 0, 0}, [4]byte{255, 255, 0, 0}},
-	}
-	for _, p := range private {
-		match := true
-		for i := range 4 {
-			if ip[i]&p.mask[i] != p.net[i] {
-				match = false
-				break
-			}
-		}
-		if match {
-			return true
-		}
-	}
-	return false
 }

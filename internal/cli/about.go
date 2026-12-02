@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
+	"github.com/gabriel-sousa99/lerd/internal/origin"
 	"github.com/gabriel-sousa99/lerd/internal/version"
 	"github.com/spf13/cobra"
 )
@@ -25,7 +26,7 @@ func runAbout(_ *cobra.Command, _ []string) error {
 		Row("Version", feedback.Val(version.Version)).
 		Row("Commit", version.Commit).
 		Row("Built", version.Date).
-		Row("Fork", feedback.Val("https://github.com/gabriel-sousa99/lerd")).
+		Row("Fork", feedback.Val(origin.RepoURL())).
 		Row("Oracle", "Instant Client 21.18 + oci8").
 		Row("Upstream", "https://github.com/lerd-env/lerd").
 		Print()

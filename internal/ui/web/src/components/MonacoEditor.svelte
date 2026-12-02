@@ -1,6 +1,7 @@
 <script lang="ts">
   import { get } from 'svelte/store';
   import { onMount } from 'svelte';
+  import { editorFontSize } from '$stores/editorFont';
   import { palette, theme } from '$stores/theme';
   import { applyEditorAccent, loadMonaco, lerdThemeName, type MonacoModule } from '$lib/monaco';
   import type * as Monaco from 'monaco-editor';
@@ -21,6 +22,8 @@
     /** Fires once the editor and the monaco module are ready, for callers
         that need to add commands, attach a language client, etc. */
     onReady?: (ctx: { editor: Monaco.editor.IStandaloneCodeEditor; monaco: MonacoModule }) => void;
+    /** Ctrl/Cmd+S inside the editor; without it the browser's own save runs. */
+    onSave?: () => void;
   }
   let {
     value = $bindable(''),
@@ -30,7 +33,8 @@
     class: extraClass = '',
     options = {},
     highlightLines = [],
-    onReady
+    onReady,
+    onSave
   }: Props = $props();
 
   let monacoRef: MonacoModule | undefined;
@@ -71,7 +75,7 @@
         readOnly,
         automaticLayout: true,
         minimap: { enabled: false },
-        fontSize: 12,
+        fontSize: $editorFontSize,
         fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
         lineNumbersMinChars: 3,
         scrollBeyondLastLine: false,
@@ -109,6 +113,8 @@
           host.style.maxHeight = '';
         };
       }
+
+      if (onSave) ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => onSave?.());
 
       ed.onDidChangeModelContent(() => {
         if (internalUpdate) return;
@@ -165,6 +171,10 @@
   $effect(() => {
     const ro = readOnly;
     editor?.updateOptions({ readOnly: ro });
+  });
+
+  $effect(() => {
+    editor?.updateOptions({ fontSize: $editorFontSize });
   });
 
   // Paint highlightLines as SCM-style added-line decorations: a green gutter bar

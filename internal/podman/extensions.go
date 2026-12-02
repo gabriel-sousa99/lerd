@@ -4,8 +4,6 @@ import (
 	"bufio"
 	"fmt"
 	"strings"
-
-	"github.com/gabriel-sousa99/lerd/internal/config"
 )
 
 // bundledSince records the first PHP version whose image actually ships an
@@ -16,21 +14,11 @@ var bundledSince = map[string][2]int{
 	"mongodb": {8, 1},
 }
 
-// prereleaseUnbuildable are the third-party extensions whose sources do not yet
-// compile against a prerelease PHP, so the tolerant build drops them and nothing
-// may advertise a name the image never loads. Shrink this as upstream catches
-// up; the base image build fails on anything advertised and missing, so an entry
-// left here too long costs a name, never a broken image.
-// amqp and memcached are the fork's own additions, so upstream had no reason to
-// list them: on 8.6.0beta2 amqp 2.2.0 wants the removed XtOffsetOf and
-// memcached 3.4.0 trips the pointer-type errors that are now fatal. oci8 stays
-// out of this map because it does build there, against Instant Client 21.18.
-var prereleaseUnbuildable = map[string]bool{
-	"igbinary":  true,
-	"pcov":      true,
-	"xdebug":    true,
-	"amqp":      true,
-	"memcached": true,
+// notYetBuildable are, per PHP version, the PECL extensions that do not compile
+// against it yet, so nothing advertises a name the image never loads. Shrink it
+// as upstream catches up; a stale entry costs a name, never a broken image.
+var notYetBuildable = map[string]map[string]bool{
+	"8.6": {"igbinary": true, "pcov": true, "xdebug": true, "amqp": true, "memcached": true},
 }
 
 // BundledExtensions returns the PHP extensions the default lerd FPM image ships
@@ -45,8 +33,8 @@ func BundledExtensions(phpVersion string) []string {
 		"spl", "tokenizer", "xml", "xmlreader", "xmlwriter", "zlib",
 		// docker-php-ext-install
 		"bcmath", "bz2", "calendar", "curl", "dba", "exif", "ftp", "gd", "gmp",
-		"intl", "ldap", "mbstring", "mysqli", "opcache", "pcntl",
-		"pdo_mysql", "pdo_pgsql", "pdo_sqlite", "soap", "shmop",
+		"intl", "ldap", "mbstring", "mysqli", "odbc", "opcache", "pcntl",
+		"pdo_mysql", "pdo_odbc", "pdo_pgsql", "pdo_sqlite", "soap", "shmop",
 		"sockets", "sqlite3", "sysvmsg", "sysvsem", "sysvshm", "xsl", "zip",
 		// PECL
 		"redis", "imagick", "igbinary", "mongodb", "pcov", "xdebug",
@@ -57,13 +45,12 @@ func BundledExtensions(phpVersion string) []string {
 		"oci8", "amqp", "memcached",
 	}
 
-	prerelease := config.IsPrereleasePHPVersion(phpVersion)
 	bundled := make([]string, 0, len(all))
 	for _, ext := range all {
 		if since, gated := bundledSince[ext]; gated && !phpAtLeast(phpVersion, since[0], since[1]) {
 			continue
 		}
-		if prerelease && prereleaseUnbuildable[ext] {
+		if notYetBuildable[phpVersion][ext] {
 			continue
 		}
 		bundled = append(bundled, ext)

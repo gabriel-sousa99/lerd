@@ -5,9 +5,9 @@ import (
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/siteops"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 	"github.com/spf13/cobra"
 )
 
@@ -24,6 +24,12 @@ func init() {
 	}
 	siteops.RecreateFPMWorkers = func(site *config.Site, workers []string) {
 		startWorkersForSite(site, workers, site.PHPVersion)
+	}
+	siteops.RerunSiteEnv = func(dir string) {
+		if site, err := config.FindSiteByPath(dir); err == nil {
+			announceKeptDBs([]config.Site{*site})
+		}
+		rerunSiteEnv(dir)
 	}
 }
 
@@ -82,8 +88,8 @@ func runRuntime(cmd *cobra.Command, args []string) error {
 		// -> 8.5) and silently run a different PHP than the site reports, with
 		// its ini files still mounted from the old version's path.
 		if reason := config.FrankenPHPUnavailableReason(site.PHPVersion); reason != "" {
-			if config.IsPrereleasePHPVersion(site.PHPVersion) {
-				return fmt.Errorf("%s — this site runs on FPM until it ships", reason)
+			if config.FrankenPHPTooNew(site.PHPVersion) {
+				return fmt.Errorf("%s — this site runs on FPM until it does", reason)
 			}
 			return fmt.Errorf("%s — bump it first with 'lerd isolate %s' (or higher)", reason, config.FrankenPHPMinVersion)
 		}
@@ -170,6 +176,7 @@ func runtimeLabel(site *config.Site) string {
 }
 
 func switchToFPM(site *config.Site) error {
+	wasNative := site.IsNative()
 	// Capture the running workers before teardown: they exec into (and BindsTo)
 	// the FrankenPHP container, so removing it would both stop them and lose
 	// the list we need to re-establish on the shared FPM unit.
@@ -186,20 +193,12 @@ func switchToFPM(site *config.Site) error {
 		return fmt.Errorf("updating site: %w", err)
 	}
 	_ = config.SetProjectRuntime(site.Path, "", false)
+	siteops.SyncEnvAfterRuntimeSwitch(site, wasNative)
 
-	if site.Secured {
-		if err := nginx.GenerateSSLVhost(*site, site.PHPVersion); err != nil {
-			return fmt.Errorf("regenerating SSL vhost: %w", err)
-		}
-		if err := nginx.InstallSSLVhost(site.PrimaryDomain()); err != nil {
-			return fmt.Errorf("installing SSL vhost: %w", err)
-		}
-	} else {
-		if err := nginx.GenerateVhost(*site, site.PHPVersion); err != nil {
-			return fmt.Errorf("regenerating vhost: %w", err)
-		}
+	if err := webserver.ApplySite(*site); err != nil {
+		return fmt.Errorf("regenerating vhost: %w", err)
 	}
-	_ = nginx.Reload()
+	_ = webserver.Reload()
 
 	// Recreate the workers so their units exec into the shared FPM container
 	// instead of the per-site FrankenPHP one that no longer exists.
@@ -227,6 +226,12 @@ func switchToFrankenPHP(site *config.Site, worker bool) error {
 			return err
 		}
 	}
+	probe := *site
+	probe.Runtime = "frankenphp"
+	if err := webserver.RefuseContainerSite(probe); err != nil {
+		return err
+	}
+	wasNative := site.IsNative()
 	// Workers currently exec into the shared FPM container; stop them so they
 	// can be recreated against the per-site FrankenPHP container below.
 	running := collectRunningWorkers(site)
@@ -252,6 +257,9 @@ func switchToFrankenPHP(site *config.Site, worker bool) error {
 		startWorkersForSite(site, running, site.PHPVersion)
 		return err
 	}
+
+	// After the link, so lerd env's own artisan step has the container to run in.
+	siteops.SyncEnvAfterRuntimeSwitch(site, wasNative)
 
 	// Re-point the site's workers at the new per-site FrankenPHP container.
 	startWorkersForSite(site, running, site.PHPVersion)

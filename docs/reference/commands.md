@@ -9,7 +9,7 @@
 | `lerd start --dry-run` | Report the images a start would pull or rebuild, with their sizes, and exit without downloading or starting anything |
 | `lerd --no-pull <command>` | Global flag: skip image pulls and rebuilds unless the image is missing outright, so a metered connection is never spent refreshing something that already works. `LERD_OFFLINE=1` does the same for the dashboard, the watcher and the MCP server. Deferred PHP image rebuilds are picked up by the next `lerd php:rebuild` |
 | `lerd stop` | Stop nginx, PHP-FPM containers, and all running services; leaves the `lerd-dns` forwarder running as install-level plumbing so `.test` keeps resolving |
-| `lerd quit` | Stop all Lerd processes and containers including the UI, watcher, tray, and the `lerd-dns` forwarder; on macOS also stops the Podman Machine VM |
+| `lerd quit` | Stop all Lerd processes and containers including the UI, watcher, tray, the `lerd-ssh-agent` and the `lerd-dns` forwarder; on macOS also stops the Podman Machine VM |
 | `lerd update` | Check for updates and update after confirmation; a package-managed install (apt, dnf, Homebrew) is deferred to that package manager. On a beta it follows the beta line until the stable release of that cycle overtakes it |
 | `lerd update --beta` | Update to the latest pre-release build, from a stable version |
 | `lerd update:beta on\|off` | Offer beta releases to a stable install; with no argument it reports where the install sits |
@@ -17,14 +17,14 @@
 | `lerd whatsnew` | Show what changed between the installed version and the latest release on the line it follows |
 | `lerd uninstall` | Stop all containers and remove Lerd; a package-installed binary is left for apt/dnf/brew to remove |
 | `lerd uninstall --force` | Same, skipping all confirmation prompts |
-| `lerd autostart enable` | Start Lerd automatically on every login |
-| `lerd autostart disable` | Disable autostart on login |
+| `lerd autostart enable` | Start Lerd automatically on every login (`on` works too) |
+| `lerd autostart disable` | Disable autostart on login (`off` works too) |
 | `lerd path:disable` | Take lerd's shims (`php`, `composer`, `node`…) off your shell PATH; `lerd php` etc. keep working, and installs/updates stop re-adding the entry |
 | `lerd path:enable` | Put lerd's shims back on your shell PATH (the default) |
 | `lerd tray` | Launch the system tray applet (detaches from terminal) |
 | `lerd tray icon [default\|high-contrast]` | Choose the running-icon style; high-contrast shows an always-visible green icon for mixed themes like KDE Breeze Twilight; no argument prints the current style |
 | `lerd tray on` / `lerd tray off` | Turn the tray applet on or off. `off` quits the running applet, takes `lerd-tray.service` out of the autostart set, and stops `lerd start` and `lerd install` from launching it again; the preference lives in `config.yaml` under `tray.disabled` and the dashboard's System page carries the same switch |
-| `lerd dns:check` | Walk the DNS chain (container, dnsmasq config, port 5300, dig at 5300, resolver hookup, interface routing, system lookup) and print the layered status with a remediation hint per failure |
+| `lerd dns:check` | Walk the DNS chain (lerd-dns service, lerd-dns config, port 5300, dig at 5300, resolver hookup, interface routing, system lookup) and print the layered status with a remediation hint per failure |
 | `lerd status` | Health summary: DNS, nginx, PHP-FPM containers, watcher, services, cert expiry, LAN exposure and dashboard remote access; shows a notice if an update is available |
 | `lerd which` | Show resolved PHP version, Node version, document root, and nginx config for the current site |
 | `lerd about` | Show version, build info, and project URL |
@@ -33,13 +33,13 @@
 | `lerd man [page]` | Browse the built-in documentation in the terminal; pass a page name to jump directly (e.g. `lerd man sites`) |
 | `lerd tui` | Open a btop-style terminal dashboard with live site / service / worker status, per-site detail pane, inline domain and version editing, shell drop-in, log tailing, filter + sort, and global settings |
 | `lerd check` | Deprecated alias for `lerd site:doctor`, which validates `.lerd.yaml` as one check inside the site's health report |
-| `lerd doctor` | Full environment diagnostic: podman, systemd, DNS, ports, PHP images, config validity; also reports how much podman disk is reclaimable, and finishes by sweeping every linked site through the cheap half of `site:doctor`, one summary line each with `lerd site:doctor <domain>` for the detail (the audits and the timing lookup stay on the per-site command). Add `--fix` to apply the safe automatic repairs (confirming each; `--yes` to skip prompts, `--dry-run` to preview) and to offer the disk reclaim it reported; privileged and external-state findings are left for you to run. `--json` emits the findings, each tagged with a fix tier, for tooling |
-| `lerd site:doctor [domain]` | App-level health checks for a single site (`.lerd.yaml` validity: PHP version, workers, services, container block, commands, database service, env file, services the site declares that this machine has never installed, which `--fix` and the dashboard's *Install the missing services* button install, ones that are installed but stopped, which the *Start the stopped services* button starts, services picked in `.lerd.yaml` that the site's env file does not point at, a key the env file sets more than once, env drift, application key, a configured database that is missing (a SQLite file that is absent or empty, or a MySQL/Postgres schema that does not exist on the service, which `--fix` and the dashboard's *Create the missing database* button create), composer/node dependency install + lock, `composer audit`/`npm audit`, PHP version range, an nginx vhost that no longer matches what lerd would write for the site, routes running well above the site's typical response time, plus the framework's own checks). A broken database suppresses the framework migration check so the remedy isn't repeated. Defaults to the site in the current directory; pass a domain to target another. Add `--json` for machine-readable output, or `--fix` to apply the findings lerd can resolve on its own and re-check |
+| `lerd doctor` | Full environment diagnostic: podman, systemd, DNS, ports, PHP images, config validity; also reports how much podman disk is reclaimable; a site's own findings come from `lerd site:doctor`. Add `--fix` to apply the safe automatic repairs (confirming each; `--yes` to skip prompts, `--dry-run` to preview) and to offer the disk reclaim it reported; privileged and external-state findings are left for you to run. `--json` emits the findings, each tagged with a fix tier, for tooling |
+| `lerd site:doctor [site]` | App-level health checks for a single site (`.lerd.yaml` validity: PHP version, workers, services, container block, commands, database service, env file, services the site declares that this machine has never installed, which `--fix` and the dashboard's *Install the missing services* button install, ones that are installed but stopped, which the *Start the stopped services* button starts, services picked in `.lerd.yaml` that the site's env file does not point at, a key the env file sets more than once, env drift, application key, a configured database that is missing (a SQLite file that is absent or empty, or a MySQL/Postgres schema that does not exist on the service, which `--fix` and the dashboard's *Create the missing database* button create), composer/node dependency install + lock, `composer audit` and the project's own package manager audit (`npm`, `pnpm`, `yarn` or `bun`), PHP version range, an nginx vhost that no longer matches what lerd would write for the site, routes running well above the site's typical response time, plus the framework's own checks). A broken database suppresses the framework migration check so the remedy isn't repeated. Defaults to the site in the current directory; pass a site name or domain to target another. Add `--json` for machine-readable output, or `--fix` to apply the findings lerd can resolve on its own and re-check |
 | `lerd cleanup` | Reclaim podman disk from orphaned lerd images (old PHP build and base images a rebuild left behind), unused images nothing references any more (an old `mysql:8.0` after upgrading, or the stranded `FROM` base of a custom container, keeping each service's current image and its one-back rollback target), and dangling untagged images. Previews the list and confirms before removing. Never touches a tagged image in use, your databases, or volumes |
 | `lerd cleanup --dry-run` | Show what would be reclaimed and the approximate size, remove nothing |
 | `lerd cleanup --safe` | Only reclaim images provably built by lerd, leave unused and dangling images alone |
 | `lerd cleanup --yes` | Remove without the confirmation prompt |
-| `lerd cleanup auto on` | Enable automatic cleanup (the default): the watcher's daily deep sweep plus immediate reaping after a PHP rebuild or service update/remove |
+| `lerd cleanup auto on` | Enable automatic cleanup (the default): the watcher's daily deep sweep plus immediate reaping after a PHP rebuild, service update/remove, or PHP-FPM image removal on the native runtime |
 | `lerd cleanup auto off` | Disable automatic cleanup; `lerd cleanup` still works on demand |
 | `lerd cleanup auto status` | Show whether automatic cleanup is enabled |
 | `lerd bug-report [-o file] [--log-lines n] [--show-real-names]` | Dump doctor output, config files, unit state, recent logs, network state and env vars to a plain-text file you can attach to a GitHub issue. Site names, domains, parked paths, home paths and the username are anonymized by default; `--show-real-names` keeps raw values |
@@ -75,17 +75,20 @@ Setup steps include common tasks (composer install, npm install, lerd env) plus 
 |---|---|
 | `lerd park [dir]` | Register every PHP project inside `dir` as a site, and keep doing so as new ones appear (defaults to cwd) |
 | `lerd unpark [dir]` | Remove a parked directory and unlink all its sites |
-| `lerd link [name]` | Register the current directory as a site. On a fresh project with no `.lerd.yaml`, an interactive terminal routes through the `lerd init` wizard first (PHP version, HTTPS, services) before linking; prompts to import data when `laravel/sail` is detected in `composer.json`. **Non-PHP projects** (Node.js, Python, Go, etc.) must have `Containerfile.lerd` and `.lerd.yaml` with `container: {port: N}` already written before calling this, see [Custom Containers](../usage/custom-containers.md) |
-| `lerd link [name] --domain foo.test` | Register with a custom domain |
+| `lerd link [name]` | Register the current directory as a site at `name.test`, the directory name when `name` is left out. On a fresh project with no `.lerd.yaml`, an interactive terminal routes through the `lerd init` wizard first (PHP version, HTTPS, services) before linking; prompts to import data when `laravel/sail` is detected in `composer.json`. **Non-PHP projects** (Node.js, Python, Go, etc.) must have `Containerfile.lerd` and `.lerd.yaml` with `container: {port: N}` already written before calling this, see [Custom Containers](../usage/custom-containers.md) |
+| `lerd domain add <name>` | Serve the current site on another domain as well, see [Domains](../usage/domains.md) |
 | `lerd unlink [name]` | Stop serving the site; defaults to the site in the current directory, and naming one is the way to unlink a site whose directory has moved or been deleted |
-| `lerd sites` | Table view of all registered sites |
+| `lerd unlink [name] --delete-files [--yes]` | Unlink the site and delete its project directory, after naming what goes with it and confirming |
+| `lerd sites` | Table view of all registered sites, with a Status column saying whether each one is running, stopped or paused |
 | `lerd sites:restore [backup]` | Put the site registry back from one of its automatic backups, showing what it would change and confirming first; `--list` shows what is kept, `--force` skips the prompt |
 | `lerd open [name]` | Open the site in the default browser |
 | `lerd code [name]` | Open the site's directory in your editor: the `editor` command from `~/.config/lerd/config.yaml` if set, otherwise the first known GUI editor found on PATH. Run from inside a git worktree it opens the worktree itself |
 | `lerd share [name]` | Expose the site publicly via ngrok, cloudflared, or Expose (auto-detected); `--serveo`, `--localhost-run` and `--pinggy` pick the SSH tunnels that need no signup |
 | `lerd share --domain <hostname>` | Expose the site on your own Cloudflare-managed hostname via a named tunnel (implies Cloudflare Tunnel); with `--ngrok` it pins the tunnel to a domain reserved on your ngrok account instead |
+| `lerd share --tool <name>` | Use the tool with this name, as `lerd share:tool` lists them, including tunnel services added by plugins |
 | `lerd share --ngrok-args "<flags>"` | Pass flags straight to ngrok for this run, overriding the stored ones |
 | `lerd share:tool [tool]` | Show or set the default tunnel tool for `lerd share` (`auto` restores auto-detection) |
+| `lerd share:option <tool> [key] [value]` | Show or set the settings of a share tool a plugin adds (`none` clears one); a secret is only shown as set |
 | `lerd share:domain [domain]` | Show or set the base domain a Cloudflare share is served under, as `<site>.<domain>` (`none` forgets it) |
 | `lerd share:ngrok-args [flags]` | Show or set the extra flags every ngrok share passes to ngrok, from the CLI and the dashboard alike (`none` forgets them) |
 | `lerd share:token [provider] [token]` | Show whether auth tokens are stored, or set one (`none` forgets it). A bare token means ngrok, which can then run as a container without being installed; `pinggy <token>` gives Pinggy shares a stable subdomain |
@@ -99,6 +102,7 @@ Setup steps include common tasks (composer install, npm install, lerd env) plus 
 | `lerd nginx show [site]` | Print the site's custom nginx override; `--path` prints the file path instead of its content |
 | `lerd nginx edit [site]` | Open the override in `$EDITOR`, then validate it with `nginx -t` and reload on save |
 | `lerd nginx reset [site]` | Delete the override and reload nginx; the backups are kept |
+| `lerd nginx update` | Pull the newest `nginx:alpine` image and restart nginx onto it when it moved; `lerd install` and `lerd update` do the same |
 | `lerd nginx … --location` | Target the override included inside the block that serves the site instead of the one at the end of the server block, which is the only place a `fastcgi_param` or `proxy_set_header` override takes effect. `--branch <name>` targets a worktree's override on all three. See [Nginx overrides](../usage/nginx-overrides.md) |
 | `lerd group add <main> <label>` | Group the current site under `<main>` (name or domain) at `<label>.<main-domain>`; add `--share-db` to share the main's database. See [Site Groups](../usage/site-groups.md) |
 | `lerd group label <label>` | Change the current secondary's subdomain label |
@@ -111,8 +115,12 @@ Setup steps include common tasks (composer install, npm install, lerd env) plus 
 | `lerd workspace assign <site> <workspace\|none>` | Move a site into a workspace, or out of one with `none`; assign a group main, not a secondary |
 | `lerd workspace move <name> <position>` | Reposition a workspace in the display order (`0` is first) |
 | `lerd workspace list` | List the workspaces and their sites |
-| `lerd env` | Configure `.env` for the current project with lerd service connection settings; backs up the original as `.env.before_lerd` on first run (skipped if lerd has already written to the file) |
-| `lerd env:restore` | Restore `.env` from the pre-lerd backup (`.env.before_lerd`) |
+| `lerd multi-user enable\|disable` | Share a Linux machine with other lerd users: while another user's desktop is on screen, lerd releases its ports, and it starts again when yours is back. See [several users on one machine](../usage/lifecycle.md#several-users-on-one-machine-linux) |
+| `lerd streaming enable\|disable` | Turn streaming mode on or off as a feature; enabled, it follows screen shares on Linux Wayland |
+| `lerd streaming on` | Hide private workspaces and their sites while screen sharing |
+| `lerd streaming off` | Show private workspaces and their sites again |
+| `lerd env` | Configure `.env` for the current project with lerd service connection settings; backs up the original as `.env.before_lerd` on first run (skipped if lerd has already written to the file). Also runs the project's `env_provider`, asking before the first run; `--yes` approves it without a prompt |
+| `lerd env:restore` | Put the values from the pre-lerd backup (`.env.before_lerd`) back into `.env`, keeping keys added since |
 | `lerd env:override [KEY=VALUE ...]` | Create/seed a personal, gitignored `.env.lerd_override` whose values win over lerd's defaults on `lerd env`; `LERD_EXTERNAL_SERVICES=` marks services lerd should not start or provision |
 | `lerd env:check` | Compare all `.env` files against `.env.example` and flag missing or extra keys |
 
@@ -152,7 +160,7 @@ See [Remote / LAN Development](/usage/remote-development) for the full walkthrou
 
 ## PHP
 
-Supported PHP versions: **8.5**, **8.4**, **8.3**, **8.2**, **8.1**, the prerelease **8.6**, and the frozen legacy tier **8.0** and **7.4**. The prerelease tier is opt-in the same way (`lerd fetch 8.6`, `lerd isolate 8.6`), builds from the `8.6-rc` upstream tag while 8.6 is in beta, and is FPM only until FrankenPHP publishes an image for it. The legacy tier is opt-in only (you have to `lerd use 7.4` or `lerd isolate 7.4` explicitly), pulls from `php:7.4-fpm-alpine` / `php:8.0-fpm-alpine` upstream tags, and intentionally skips ext-mongodb (unavailable on those PHP versions). Use the legacy tier for hosted legacy apps; default new projects to 8.4 LTS or 8.5.
+Supported PHP versions: **8.6**, **8.5**, **8.4**, **8.3**, **8.2**, **8.1**, and the frozen legacy tier **8.0** and **7.4**. 8.6 is FPM only until FrankenPHP publishes an image for it. The legacy tier is opt-in only (you have to `lerd use 7.4` or `lerd isolate 7.4` explicitly), pulls from `php:7.4-fpm-alpine` / `php:8.0-fpm-alpine` upstream tags, and intentionally skips ext-mongodb (unavailable on those PHP versions). Use the legacy tier for hosted legacy apps; default new projects to 8.4 LTS or 8.5.
 
 | Command | Description |
 |---|---|
@@ -171,6 +179,10 @@ Supported PHP versions: **8.5**, **8.4**, **8.3**, **8.2**, **8.1**, the prerele
 | `lerd php:pkg add <package...>` | Add extra Alpine packages to every FPM image and rebuild the current version; the list is persisted so future rebuilds reapply it |
 | `lerd php:pkg remove <package...>` | Remove extra Alpine packages from every FPM image and rebuild |
 | `lerd php:pkg list` | List your declared Alpine packages, and what each PHP version's image actually installed |
+| `lerd php:odbc add <name> <path-to-driver.so> [--description TEXT]` | Register a vendor ODBC driver under the name a DSN's `Driver={...}` asks for; lerd writes the odbcinst registry every PHP container mounts and reports what the image makes of the driver |
+| `lerd php:odbc remove <name>` | Unregister an ODBC driver |
+| `lerd php:odbc list` | List the registered ODBC drivers and whether each one loads in the current version's image |
+| `lerd php:trust-host-ca <on\|off>` | Opt in to trusting the root CAs this machine added (a company CA) inside every PHP image; off by default, applied on the next `lerd php:rebuild` |
 | `lerd php:ports add <host:container...> [--php VERSION]` | Publish extra host ports on the version's shell (FPM) container so a process in `lerd shell` is reachable at `localhost:PORT`; a bare number publishes straight through, and a busy host port shifts to the next free one |
 | `lerd php:ports remove <host...> [--php VERSION]` | Unpublish host ports from the version's shell container |
 | `lerd php:ports list [--php VERSION]` | List the extra host ports published for a PHP version |
@@ -187,6 +199,11 @@ Supported PHP versions: **8.5**, **8.4**, **8.3**, **8.2**, **8.1**, the prerele
 | `lerd dump status` | Show whether the bridge is enabled and how many events are buffered |
 | `lerd dump tail [--site X] [--branch Y] [--ctx fpm\|cli]` | Stream captured dumps to the terminal until Ctrl-C |
 | `lerd dump clear` | Clear the in-memory dump ring without disabling the bridge |
+| `lerd browser-logs on [site]` / `off [site]` | Turn [browser logs](../features/browser-logs.md) on or off for a site, the one in the current directory when no name is given; needs `lerd dump on` for pages to carry the script |
+| `lerd browser-logs status` | Show whether browser logs are on for the site in this directory |
+| `lerd browser-logs presets` | List the store's frontend event presets for this site, marking the detected and active ones |
+| `lerd browser-logs preset on\|off <preset>` | Switch one event preset on or off for this site |
+| `lerd dump buffer [size]` | Show or set how many events the Debug window keeps (5,000 by default, 3,000 to 20,000); a running dashboard resizes straight away |
 | `lerd profile on` | Turn the SPX profiler on so every PHP-FPM site's requests are profiled into flame graphs |
 | `lerd profile off` | Turn the SPX profiler off |
 | `lerd profile status` | Show whether the profiler is on and the SPX web UI URL |
@@ -209,19 +226,20 @@ Switch the PHP runtime for the current site between shared PHP-FPM and per-site 
 | `lerd runtime frankenphp --worker` | Enable FrankenPHP with worker mode (Laravel Octane or Symfony's FrankenPHP adapter with `--watch`) |
 | `lerd runtime frankenphp --no-worker` | Switch to FrankenPHP and explicitly disable worker mode |
 | `lerd runtime fpm` | Back to shared PHP-FPM; clears the runtime field from `.lerd.yaml` |
-| `lerd octane:reload [on\|off]` | Toggle Octane auto-reload on file changes (`octane:start --watch`) for the current FrankenPHP worker-mode site; with no argument prints the current state. Needs the `chokidar` npm package |
+| `lerd octane:reload [on\|off]` | Toggle Octane auto-reload on file changes (`octane:frankenphp --watch`) for the current FrankenPHP worker-mode site; with no argument prints the current state. Needs the `chokidar` npm package |
 
 ## Node
 
 | Command | Description |
 |---|---|
-| `lerd node:install <version>` | Install a Node.js version globally via fnm |
-| `lerd node:uninstall <version>` | Uninstall a Node.js version via fnm |
+| `lerd node:install <version>` | Install a Node.js version globally |
+| `lerd node:update [major]` | Install the newest patch of one major, or of every installed major that has one |
+| `lerd node:uninstall <version>` | Uninstall a Node.js version |
 | `lerd node:use <version>` | Set the default Node.js version |
-| `lerd isolate:node <version>` | Pin Node version for cwd: writes `.node-version`, runs `fnm install` |
-| `lerd node [args...]` | Run `node` using the project's pinned version via fnm |
-| `lerd npm [args...]` | Run `npm` using the project's pinned Node version via fnm |
-| `lerd npx [args...]` | Run `npx` using the project's pinned Node version via fnm |
+| `lerd isolate:node <version>` | Pin Node version for cwd: writes `.node-version` and updates `node_version` in an existing `.lerd.yaml`, installs the version. The site page and MCP do the same |
+| `lerd node [args...]` | Run `node` using the project's pinned version |
+| `lerd npm [args...]` | Run `npm` using the project's pinned Node version |
+| `lerd npx [args...]` | Run `npx` using the project's pinned Node version |
 | `lerd js:runtime [bun\|node\|auto]` | Pin the current site's JS runtime in `.lerd.yaml` (the CLI equivalent of the dashboard's bun/Node toggle); with no argument prints the current runtime |
 
 ## Services
@@ -233,17 +251,19 @@ Switch the PHP runtime for the current site between shared PHP-FPM and per-site 
 | `lerd service restart <name>` | Restart a service container; refreshes the quadlet first so config edits take effect |
 | `lerd service status <name>` | Show systemd unit status |
 | `lerd service list` | All services with status, version, and an Update column showing pending updates |
-| `lerd service update <name> [tag]` | Pull a newer image and restart; with no tag applies the safe in-strategy update, with a tag targets an explicit upgrade |
+| `lerd service update <name> [tag]` | Pull a newer image, restart, and return once the service accepts connections; with no tag applies the safe in-strategy update, with a tag targets an explicit upgrade |
+| `lerd service update --all` | Apply the safe update to every installed service that has one, one at a time, reporting each failure without stopping the rest |
 | `lerd service migrate <name> <target-tag>` | SQL dump + restore for cross-version mysql / postgres moves; old data dir and dump preserved under `~/.local/share/lerd/backups` |
-| `lerd service rollback <name>` | Swap back to the previously-running image; toggles, so a second rollback redoes the update |
+| `lerd service rollback <name>` | Swap back to the previously-running image and wait until it accepts connections; toggles, so a second rollback redoes the update |
 | `lerd service expose <name> <host:container>` | Publish an extra port on any bundled preset service (persisted, auto-restarts if running) |
 | `lerd service expose <name> <host:container> --remove` | Remove a previously exposed port |
 | `lerd service port <name> <port>` | Move a service's primary published host port without touching its container-internal port; persisted and auto-restarts if running |
 | `lerd service port <name> <port> --container <cport>` | Move a specific mapping of a multi-port service (e.g. Mailpit's `8025` web UI behind the `1025` SMTP primary), named by its container-internal port |
 | `lerd service port <name> --reset` | Reset a service to its preset default published port (same as `port <name> 0`); combine with `--container` to reset one mapping |
-| `lerd service pin <name>` | Pin a service so it is never auto-stopped when no sites use it |
+| `lerd service pin <name>` | Pin a service so it is never auto-stopped, whether no site uses it or every site using it is idle |
 | `lerd service unpin <name>` | Unpin a service so it can be auto-stopped when unused |
 | `lerd service add [file.yaml]` | Register a new custom service (from a YAML file or flags) |
+| `lerd service external <name> [--engine] [--host] [--port] [--user] [--tools] [--password-stdin] [--update]` | Add a MySQL, MariaDB or PostgreSQL server lerd does not run as a service, using the client tools on your machine, found on your `PATH` or in the `--tools` folder. `--update` changes its password or tools folder |
 | `lerd service preset [name]` | List presets, or install one (use `--version` for multi-version presets); a store-only preset is fetched on demand |
 | `lerd service search [query]` | Browse the external service-preset store; filter by name, description, or family |
 | `lerd service remove <name> [--purge] [--no-snapshot]` | Stop and remove a service (custom or default). With `--purge`, snapshot every database on it, then rename the data dir aside (recoverable as `<name>.pre-remove-<ts>`). `--no-snapshot` skips the snapshot |
@@ -255,7 +275,7 @@ Switch the PHP runtime for the current site between shared PHP-FPM and per-site 
 
 | Command | Description |
 |---|---|
-| `lerd db:create [name]` | Create a database and a `<name>_testing` database |
+| `lerd db:create [name]` | Create a database, and a `<name>_testing` database unless the project's tests run on another one |
 | `lerd db:import [-d name] <file.sql>` | Import a SQL dump (defaults to site DB from `.env`) |
 | `lerd db:export [-d name] [-o file.sql]` | Export a database to a SQL dump (defaults to site DB from `.env`) |
 | `lerd db:shell` | Open an interactive MySQL or PostgreSQL shell |
@@ -266,18 +286,16 @@ Switch the PHP runtime for the current site between shared PHP-FPM and per-site 
 | `lerd db:snapshot:keep <name> [--off]` | Keep an automatic snapshot for good, exempt from retention |
 | `lerd db:snapshot:auto status\|on\|off\|site` | Configure scheduled database snapshots, globally or per site |
 | `lerd db:move [--from svc] [--to svc] [--all\|--site name]` | Move sites' databases between two installed services in the same family and repoint their `.env`; wizard when run without flags |
+| `lerd db:use <service>` | Point this project at a database service you added, such as an external server, and rewrite its env |
 
 ## Import
 
 | Command | Description |
 |---|---|
-| `lerd import sail` | Import database and S3/MinIO files from a Laravel Sail project into lerd |
-| `lerd sail import` | Alias, natural order when already in a Sail project (`lerd sail <anything-else>` proxies to `vendor/bin/sail`) |
-| `lerd import sail --skip-s3` | Import database only, skip S3/MinIO file mirroring |
-| `lerd import sail --no-stop` | Leave Sail running after import completes |
-| `lerd import sail --sail-db-name <name>` | Override the Sail-side database name (auto-detected by default) |
+| `lerd s3:import --endpoint [https://]host:port --access-key k --secret-key s [--bucket b] --to bucket` | Copy a bucket from any S3 server into a bucket on lerd's S3 service, creating it when missing |
+| `lerd sail <args>` | Run the project's `vendor/bin/sail` on the host |
 
-See [Importing from Laravel Sail](/usage/import-sail) for full documentation.
+Importing a Laravel Sail project's database and MinIO files is the sail plugin's `lerd sail:import`; see [Importing from Laravel Sail](/usage/import-sail).
 
 ## Framework workers
 
@@ -293,7 +311,7 @@ Each worker also gets commands under its own name, generated from the current pr
 |---|---|
 | `lerd queue:start` | Start a queue worker for the current project |
 | `lerd queue:stop` | Stop the queue worker for the current project |
-| `lerd horizon:start` | Start Laravel Horizon for the current project as a persistent background service |
+| `lerd horizon:start` | Start Laravel Horizon for the current project as a persistent background service. Horizon reads only Redis, so it runs on sites with `QUEUE_CONNECTION=redis`; on any other connection the regular queue worker runs instead |
 | `lerd horizon:stop` | Stop Horizon |
 | `lerd horizon:reload [on\|off]` | Toggle Horizon auto-reload on file changes for the current site; with no argument prints the current state. Needs the `chokidar` npm package |
 | `lerd reverb:start` | Start the Reverb WebSocket server for the current project as a persistent background service |
@@ -313,6 +331,7 @@ Activity-driven worker suspension: lerd gracefully stops each site's suspendable
 | `lerd idle off` | Disable idle-suspend and resume every suspended worker |
 | `lerd idle status` | Show each site's idle-suspend policy and last-active time |
 | `lerd idle timeout <duration>` | Set the idle timeout (e.g. `30m`, `2h`) |
+| `lerd idle services <on\|off>` | Also stop services once every site using them is idle, and wake them on the next request |
 | `lerd idle pin <site>` | Pin a site so idle-suspend never sleeps it |
 | `lerd idle unpin <site>` | Unpin a site so idle-suspend can sleep it again |
 
@@ -331,13 +350,14 @@ Activity-driven worker suspension: lerd gracefully stops each site's suspendable
 |---|---|
 | `lerd stripe:listen` | Start a Stripe webhook listener for the current project as a background service |
 | `lerd stripe:listen stop` | Stop the Stripe webhook listener |
-| `lerd stripe:config` | Show or set the webhook path and secret env key in `.lerd.yaml` without starting the listener |
+| `lerd stripe:config` | Show or set the webhook path, secret env key and CLI project in `.lerd.yaml` without starting the listener |
+| `lerd stripe:login` | Log in to Stripe with lerd's Stripe CLI; inside a site the login is saved under the site's name and the site uses it |
 
 ## Authentication
 
 | Command | Description |
 |---|---|
-| `lerd auth ssh [key...]` | Load SSH keys into a shared `lerd-ssh-agent` sidecar so `lerd composer` can reach private git repositories, including passphrase-protected keys. Defaults to `~/.ssh/id_*`. The agent socket lives on a named volume shared into the FPM containers, so it works on macOS where the host agent can't cross the podman-machine boundary. Unlocked keys stay in the agent's memory and clear when it stops |
+| `lerd auth ssh [key...]` | Load SSH keys into a shared `lerd-ssh-agent` sidecar so `lerd composer` can reach private git repositories, including passphrase-protected keys. Defaults to `~/.ssh/id_*`. The agent socket lives on a named volume shared into the FPM containers, so it works on macOS where the host agent can't cross the podman-machine boundary. Unlocked keys stay in the agent's memory and clear when it stops. The agent survives `lerd stop` and stops on `lerd quit`. Host keys are checked against your own `~/.ssh/known_hosts`, so add a git host there (for example by connecting to it once with `ssh` on the host) before `lerd composer` can reach it |
 | `lerd auth ssh --list` | List the keys currently loaded into the agent |
 | `lerd auth ssh --remove` | Remove all keys and stop the agent |
 
@@ -348,7 +368,7 @@ Activity-driven worker suspension: lerd gracefully stops each site's suspendable
 | `lerd console [args...]` | Run the framework's console command (e.g., `php artisan` for Laravel, `php bin/console` for Symfony) inside the project's PHP-FPM container |
 | `lerd artisan [args...]` | Alias for `lerd console`, equivalent to `php artisan` since the `php` shim also runs inside the FPM container |
 | `lerd a [args...]` | Short alias for `lerd console` / `lerd artisan` |
-| `lerd test [args...]` | Shortcut for `lerd artisan test` |
+| `lerd test [args...]` | Run the project's tests with the runner its framework or test package declares (`php artisan test`, Pest, PHPUnit) |
 | `lerd <vendor-bin> [args...]` | Run any composer-installed binary from the project's `vendor/bin` directory (e.g. `lerd pest`, `lerd pint`, `lerd phpstan`). Real lerd commands always win over vendor binaries with the same name. |
 | `lerd cpx <package> [args...]` | Run a command from any Composer package without adding it to the project, [cpx](https://cpx.dev) being to Composer what npx is to npm. Uses the globally required binary (`lerd composer global require cpx/cpx`) and runs it on the PHP version the project is registered on |
 | `lerd shell [version]` | Open an interactive shell inside the project's PHP-FPM container, or inside a given version's shared container from anywhere |
@@ -357,17 +377,34 @@ Activity-driven worker suspension: lerd gracefully stops each site's suspendable
 
 | Command | Description |
 |---|---|
-| `lerd mcp:enable-global` | Register lerd MCP at user scope across every supported assistant (Claude Code, Cursor, Junie, Codex, Gemini, Copilot, Antigravity, Windsurf), available in every session regardless of directory |
-| `lerd mcp:disable-global` | Unregister the user-scope lerd MCP server and remove the user-scope skill files (inverse of `mcp:enable-global`) |
+| `lerd mcp:enable-global` | Register lerd MCP at user scope across every supported assistant (Claude Code, Cursor, Junie, Codex, Gemini, Copilot, Antigravity, Windsurf), available in every session regardless of directory, and install the `lerd-php` language server plugin in Claude Code |
+| `lerd mcp:disable-global` | Unregister the user-scope lerd MCP server, remove the user-scope skill files and the `lerd-php` plugin (inverse of `mcp:enable-global`) |
 | `lerd mcp:inject` | Inject the lerd MCP config and AI skill files into the current project |
 | `lerd mcp:inject --path <dir>` | Inject into a specific project directory |
 | `lerd mcp:eject` | Remove the lerd MCP config and AI skill files from the current project (inverse of `mcp:inject`); use `--path <dir>` to target another directory |
+| `lerd lsp` | Run the PHP language server on stdio in the current folder, for editors and AI agents (see [PHP code intelligence](../features/mcp.md#php-code-intelligence)) |
+
+## Plugins
+
+See [Community plugins](../features/plugins.md).
+
+| Command | Description |
+|---|---|
+| `lerd plugin new <name>` | Create a plugin from the boilerplate in `~/.local/share/lerd/plugins/<name>`, ready to edit |
+| `lerd plugin search [term]` | List the approved plugins in the catalog at plugins.lerd.sh |
+| `lerd plugin install <name>` | Install an approved plugin at the exact commit it was approved at |
+| `lerd plugin update [name...]` | Move catalog plugins to their newly approved commit, all of them when none is named |
+| `lerd plugin install <path\|git-url>` | Install a plugin from a directory or a git repository, outside the catalog |
+| `lerd plugin remove <name>` | Remove a plugin; the data it stored is kept |
+| `lerd plugin list` | List installed plugins and any that failed to load |
+| `lerd plugin page <name> on\|off` | Switch a plugin's page script on or off for the site in the current directory |
+| `lerd <plugin>:<command>` | Run a command an installed plugin declares |
 
 ## Dashboard
 
 | Command | Description |
 |---|---|
-| `lerd dashboard` | Open the Lerd dashboard (`http://127.0.0.1:7073`) in the default browser |
+| `lerd dashboard` | Open the Lerd dashboard, in the Lerd desktop app when it is installed, otherwise as a Chromium app window on Linux when one is available, or in the default browser |
 
 ## Shell completion
 

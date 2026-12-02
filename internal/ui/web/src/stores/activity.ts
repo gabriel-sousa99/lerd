@@ -15,6 +15,8 @@ export type ActivityKind =
   | 'service_removed'
   | 'service_active'
   | 'service_inactive'
+  | 'service_slept'
+  | 'service_woke'
   | 'service_update'
   | 'service_version'
   | 'worker_failed'
@@ -79,7 +81,8 @@ export function diffSitesEvents(prev: Map<string, Site> | null, current: Site[])
   for (const [domain, s] of cur) {
     const old = prev.get(domain);
     if (!old) {
-      out.push({ kind: 'site_linked', subject: domain });
+      // A private site coming back when streaming mode turns off was never unlinked.
+      if (!s.hidden_while_streaming) out.push({ kind: 'site_linked', subject: domain });
       continue;
     }
     if (Boolean(old.paused) !== Boolean(s.paused)) {
@@ -99,10 +102,17 @@ export function diffSitesEvents(prev: Map<string, Site> | null, current: Site[])
       out.push({ kind: 'worker_woke', subject: domain });
     }
   }
-  for (const [domain] of prev) {
-    if (!cur.has(domain)) out.push({ kind: 'site_removed', subject: domain });
+  // Streaming mode drops private sites from the list, and naming them in the
+  // timeline would put them straight back on the shared screen.
+  for (const [domain, s] of prev) {
+    if (!cur.has(domain) && !s.hidden_while_streaming) out.push({ kind: 'site_removed', subject: domain });
   }
   return out;
+}
+
+function serviceChangeKind(isUp: boolean, old: Service, s: Service): ActivityKind {
+  if (isUp) return old.idle_suspended ? 'service_woke' : 'service_active';
+  return s.idle_suspended ? 'service_slept' : 'service_inactive';
 }
 
 export function diffServicesEvents(
@@ -123,11 +133,12 @@ export function diffServicesEvents(
       }
       continue;
     }
-    if (old.status !== s.status) {
-      out.push({
-        kind: s.status === 'active' ? 'service_active' : 'service_inactive',
-        subject: name
-      });
+    // Only a real up/down change counts: active -> deactivating -> inactive is
+    // one stop, not two. One idle-suspend stopped or started reads as sleep.
+    const wasUp = old.status === 'active';
+    const isUp = s.status === 'active';
+    if (wasUp !== isUp) {
+      out.push({ kind: serviceChangeKind(isUp, old, s), subject: name });
     }
     if (!old.update_available && s.update_available) {
       out.push({

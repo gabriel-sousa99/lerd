@@ -4,12 +4,17 @@ import type { Proxy } from "./proxies";
 
 export type ModalKind =
   | "domain"
+  | "browserLogs"
   | "group"
   | "link"
   | "preset"
+  | "externalDb"
   | "remoteControl"
   | "lanProgress"
   | "worktreeAdd"
+  | "branchSwitch"
+  | "gitPull"
+  | "gitDiff"
   | "worktreeRemove"
   | "proxyAdd"
   | "proxyEdit"
@@ -34,6 +39,9 @@ export type ModalKind =
   | "tuningReset"
   | "workspaceDelete"
   | "siteUnlink"
+  | "siteServiceRemove"
+  | "siteServiceAdd"
+  | "siteServiceLink"
   | "serviceInstall"
   | "changelog"
   | "error"
@@ -169,6 +177,21 @@ export interface SiteUnlinkTarget {
   domain: string;
 }
 
+export interface SiteServiceRemoveTarget {
+  domain: string;
+  name: string;
+}
+
+// A suggestion the site can answer with one of several presets or versions.
+export interface SiteServiceAddTarget {
+  domain: string;
+  name: string;
+}
+
+export interface SiteServiceLinkTarget {
+  domain: string;
+}
+
 export interface ServiceInstallTarget {
   name: string;
 }
@@ -204,11 +227,16 @@ export interface ErrorTarget {
 export interface ModalState {
   kind: ModalKind;
   site?: Site;
+  browserLogsSite?: string;
   lanAction?: LANAction;
   onSuccess?: () => void;
   branch?: string;
   proxy?: Proxy;
   prefill?: ProxyAddPrefill;
+  // The checkout to pull: '' for the site's main one, else a worktree's branch.
+  pull?: { domain: string; branch: string; label: string; path: string };
+  // path is the checkout's folder as git-status reported it.
+  gitDiff?: { domain: string; path: string; branch: string };
   envSave?: EnvSaveTarget;
   envRestore?: EnvRestoreTarget;
   envPropose?: EnvProposeTarget;
@@ -229,6 +257,9 @@ export interface ModalState {
   tuningReset?: TuningResetTarget;
   workspaceDelete?: WorkspaceDeleteTarget;
   siteUnlink?: SiteUnlinkTarget;
+  siteServiceRemove?: SiteServiceRemoveTarget;
+  siteServiceAdd?: SiteServiceAddTarget;
+  siteServiceLink?: SiteServiceLinkTarget;
   serviceInstall?: ServiceInstallTarget;
   error?: ErrorTarget;
 }
@@ -249,6 +280,18 @@ export function openSiteUnlinkModal(target: SiteUnlinkTarget) {
   modal.set({ kind: "siteUnlink", siteUnlink: target });
 }
 
+export function openSiteServiceRemoveModal(target: SiteServiceRemoveTarget) {
+  modal.set({ kind: "siteServiceRemove", siteServiceRemove: target });
+}
+
+export function openSiteServiceLinkModal(target: SiteServiceLinkTarget) {
+  modal.set({ kind: "siteServiceLink", siteServiceLink: target });
+}
+
+export function openSiteServiceAddModal(target: SiteServiceAddTarget) {
+  modal.set({ kind: "siteServiceAdd", siteServiceAdd: target });
+}
+
 export function openChangelogModal() {
   modal.set({ kind: "changelog" });
 }
@@ -261,12 +304,20 @@ export function openDomainModal(site: Site) {
   modal.set({ kind: "domain", site });
 }
 
+export function openBrowserLogsModal(site: string) {
+  modal.set({ kind: "browserLogs", browserLogsSite: site });
+}
+
 export function openGroupModal(site: Site) {
   modal.set({ kind: "group", site });
 }
 
 export function openLinkModal() {
   modal.set({ kind: "link" });
+}
+
+export function openExternalDbModal() {
+  modal.set({ kind: "externalDb" });
 }
 
 export function openPresetModal() {
@@ -283,6 +334,18 @@ export function openLANProgressModal(lanAction: LANAction) {
 
 export function openWorktreeAddModal(site: Site) {
   modal.set({ kind: "worktreeAdd", site });
+}
+
+export function openBranchSwitchModal(site: Site) {
+  modal.set({ kind: "branchSwitch", site });
+}
+
+export function openPullModal(domain: string, branch: string, label: string, path: string, onDone: () => void) {
+  modal.set({ kind: "gitPull", pull: { domain, branch, label, path }, onSuccess: onDone });
+}
+
+export function openGitDiffModal(domain: string, path: string, branch: string) {
+  modal.set({ kind: "gitDiff", gitDiff: { domain, path, branch } });
 }
 
 export function openWorktreeRemoveModal(site: Site, branch: string) {

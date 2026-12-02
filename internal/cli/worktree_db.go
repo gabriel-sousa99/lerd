@@ -1,6 +1,9 @@
 package cli
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,6 +11,10 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/envfile"
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
+	"github.com/gabriel-sousa99/lerd/internal/plugins"
+	"github.com/gabriel-sousa99/lerd/internal/podman"
+	"github.com/gabriel-sousa99/lerd/internal/serviceops"
+	"github.com/gabriel-sousa99/lerd/internal/sitedoctor"
 )
 
 // DropOrphanedWorktreeDBs scans the registry for orphaned worktree state
@@ -24,7 +31,11 @@ func DropOrphanedWorktreeDBs(site *config.Site) {
 		if live[e.Branch] {
 			continue
 		}
-		_, _ = DropDatabase(e.Service, e.DBName)
+		// A database whose drop failed is still out there, so its record stays
+		// for the next cleanup to retry.
+		if dropWorktreeDB(e) != nil {
+			continue
+		}
 		_, _, _ = config.RemoveWorktreeDB(e.Site, e.Branch)
 	}
 }
@@ -77,17 +88,33 @@ func SetWorktreeDBIsolated(site *config.Site, branch string, isolated bool, sour
 
 	binding := config.DBEnvBindingFor(site.Path)
 	readParent := envfile.Reader(filepath.Join(site.Path, binding.File), binding.Format)
-	parentDB := readParent(binding.NameKey)
-	parentHost := readParent(binding.HostKey)
-	service := config.DBServiceFor(site.Path, parentHost)
+	parentDB := binding.Database(readParent)
+	service := config.WorktreeDBService(site.Path)
 	if parentDB == "" || service == "" {
-		return fmt.Errorf("parent site does not use a lerd-managed mysql/postgres (%s=%q, %s=%q)", binding.HostKey, parentHost, binding.NameKey, parentDB)
+		return fmt.Errorf("the database in %s is not on a lerd service, so this worktree cannot get its own", binding.File)
 	}
 	dbName := WorktreeDBName(parentDB, branch)
 	wtEnv := filepath.Join(wt.Path, binding.File)
+	readWorktree := worktreeEnvReader(binding, site.Path, wt.Path)
 
 	if isolated {
-		if _, err := CreateDatabase(service, dbName); err != nil {
+		if err := worktreeOnParentServer(binding, site, wt.Path); err != nil {
+			return err
+		}
+		p := plugins.ProviderOf(plugins.JobWorktreeDatabase)
+		if kept, ok, _ := config.FindWorktreeDB(site.Name, branch); ok && (kept.Provider != "" || p != nil) {
+			return reconnectKeptDB(p, site, wt.Path, kept)
+		}
+		if p != nil {
+			return isolateWithPlugin(p, site, wt.Path, branch, source, service, parentDB, dbName)
+		}
+		if err := serviceops.EnsureFamilyPreset(service); err != nil {
+			return err
+		}
+		if !serviceops.DatabaseActionDeclared(service, "create") || !serviceops.DatabaseActionDeclared(service, "drop") {
+			return fmt.Errorf("%s declares no way to create and drop databases, so this worktree cannot get its own", service)
+		}
+		if _, err := createDatabaseFn(service, dbName); err != nil {
 			return fmt.Errorf("creating database %q in %s: %w", dbName, service, err)
 		}
 		if cloneSrc := resolveCloneSource(site, branch, source, parentDB); cloneSrc != "" {
@@ -104,24 +131,190 @@ func SetWorktreeDBIsolated(site *config.Site, branch string, isolated bool, sour
 		}); err != nil {
 			return fmt.Errorf("recording worktree db: %w", err)
 		}
-		if err := config.SetWorktreeDBIsolated(wt.Path, true); err != nil {
-			return fmt.Errorf("updating .lerd.yaml: %w", err)
+		if err := setWorktreeDBIsolatedFlag(site.Path, wt.Path, true); err != nil {
+			return err
 		}
-		if err := applyDBEnvUpdate(wtEnv, binding.Format, map[string]string{binding.NameKey: dbName}); err != nil {
+		if err := applyDBEnvUpdate(wtEnv, binding.Format, binding.NameUpdate(readWorktree, dbName)); err != nil {
 			return fmt.Errorf("rewriting worktree env: %w", err)
 		}
-		return nil
+		return restartWorktreeWorkersFn(site, wt.Path)
 	}
 
-	if entry, removed, err := config.RemoveWorktreeDB(site.Name, branch); err == nil && removed {
-		_, _ = DropDatabase(entry.Service, entry.DBName)
+	restore := binding.NameUpdate(readWorktree, parentDB)
+	if entry, ok, err := config.FindWorktreeDB(site.Name, branch); err == nil && ok {
+		if err := dropWorktreeDB(entry); err != nil {
+			return fmt.Errorf("dropping database %q: %w", entry.DBName, err)
+		}
+		if _, _, err := config.RemoveWorktreeDB(site.Name, branch); err != nil {
+			return fmt.Errorf("removing registry entry: %w", err)
+		}
+		if entry.Provider != "" && binding.URLKey == "" {
+			restore[binding.HostKey] = readParent(binding.HostKey)
+		}
 	}
-	if err := config.SetWorktreeDBIsolated(wt.Path, false); err != nil {
-		return fmt.Errorf("updating .lerd.yaml: %w", err)
+	if err := setWorktreeDBIsolatedFlag(site.Path, wt.Path, false); err != nil {
+		return err
 	}
 	if _, err := os.Stat(wtEnv); err == nil {
-		if err := applyDBEnvUpdate(wtEnv, binding.Format, map[string]string{binding.NameKey: parentDB}); err != nil {
+		if err := applyDBEnvUpdate(wtEnv, binding.Format, restore); err != nil {
 			return fmt.Errorf("restoring worktree env: %w", err)
+		}
+	}
+	return restartWorktreeWorkersFn(site, wt.Path)
+}
+
+// providedDB is what a plugin in charge of worktree databases answers create
+// with: the database it made and, when it serves it elsewhere, the host.
+type providedDB struct {
+	Host     string `json:"host"`
+	Database string `json:"database"`
+}
+
+// isolateWithPlugin hands the worktree's database to the plugin in charge of
+// it. A failure leaves the worktree sharing the parent's database rather than
+// falling back to a full copy, the cost the plugin is there to avoid.
+func isolateWithPlugin(p *plugins.Plugin, site *config.Site, wtPath, branch, source, service, parentDB, dbName string) error {
+	if source == "" {
+		source = "empty"
+	}
+	out, err := p.Provide(plugins.JobWorktreeDatabase, "create", map[string]string{
+		"site": site.Name, "site_path": site.Path, "branch": branch, "worktree_path": wtPath,
+		"service": service, "parent_database": parentDB, "database": dbName, "source": source,
+	})
+	if err != nil {
+		return err
+	}
+	var got providedDB
+	dec := json.NewDecoder(bytes.NewReader(out))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&got); err != nil {
+		return fmt.Errorf("plugin %s answered create with %w", p.Name, err)
+	}
+	if got.Database == "" {
+		return fmt.Errorf("plugin %s answered create without a database", p.Name)
+	}
+	entry := config.WorktreeDBEntry{Site: site.Name, Branch: branch, Service: service, DBName: got.Database, Host: got.Host, Provider: p.Name}
+	if err := worktreeHostFits(site, entry); err != nil {
+		dropErr := dropWorktreeDB(entry)
+		if dropErr == nil {
+			return err
+		}
+		// Left behind, it needs its record for db:share to find and drop it.
+		entry.Leftover = true
+		return errors.Join(err, dropErr, config.AddWorktreeDB(entry))
+	}
+	if err := config.AddWorktreeDB(entry); err != nil {
+		_ = dropWorktreeDB(entry)
+		return fmt.Errorf("recording worktree db: %w", err)
+	}
+	return connectWorktreeDB(site, wtPath, entry)
+}
+
+// reconnectKeptDB points the worktree back at the database kept for it. Only
+// whoever made that database can serve it, so one made by a plugin that is no
+// longer in charge is refused rather than replaced with a new, empty one.
+func reconnectKeptDB(inCharge *plugins.Plugin, site *config.Site, wtPath string, kept config.WorktreeDBEntry) error {
+	if kept.Provider != "" && (inCharge == nil || inCharge.Name != kept.Provider) {
+		return fmt.Errorf("database %q was made by plugin %s, which is not in charge of worktree databases now; reinstall it to reach that database", kept.DBName, kept.Provider)
+	}
+	return connectWorktreeDB(site, wtPath, kept)
+}
+
+// connectWorktreeDB points the worktree at a kept or plugin-made database.
+func connectWorktreeDB(site *config.Site, wtPath string, entry config.WorktreeDBEntry) error {
+	if err := worktreeHostFits(site, entry); err != nil {
+		return err
+	}
+	if err := worktreeOnParentServer(config.DBEnvBindingFor(site.Path), site, wtPath); err != nil {
+		return err
+	}
+	if err := setWorktreeDBIsolatedFlag(site.Path, wtPath, true); err != nil {
+		return err
+	}
+	binding := config.DBEnvBindingFor(site.Path)
+	updates := binding.NameUpdate(worktreeEnvReader(binding, site.Path, wtPath), entry.DBName)
+	if entry.Host != "" {
+		updates[binding.HostKey] = entry.Host
+	}
+	if err := applyDBEnvUpdate(filepath.Join(wtPath, binding.File), binding.Format, updates); err != nil {
+		return fmt.Errorf("rewriting worktree env: %w", err)
+	}
+	return restartWorktreeWorkersFn(site, wtPath)
+}
+
+// worktreeHostFits refuses a database served from another host on a framework
+// that keeps its server in one connection value, which lerd only renames in.
+func worktreeHostFits(site *config.Site, entry config.WorktreeDBEntry) error {
+	if binding := config.DBEnvBindingFor(site.Path); entry.Host != "" && binding.URLKey != "" {
+		return fmt.Errorf("%s keeps its server in %s, which cannot take the host a plugin serves %s from", site.Name, binding.URLKey, entry.DBName)
+	}
+	return nil
+}
+
+// worktreeOnParentServer refuses a worktree whose own connection names another
+// server: its database is made on the parent's, where it could not reach it.
+func worktreeOnParentServer(binding config.DBEnvBinding, site *config.Site, wtPath string) error {
+	if binding.URLKey == "" {
+		return nil
+	}
+	mine := envfile.Reader(filepath.Join(wtPath, binding.File), binding.Format)(binding.URLKey)
+	parent := envfile.Reader(filepath.Join(site.Path, binding.File), binding.Format)(binding.URLKey)
+	if mine == "" || config.SameDBURLHost(mine, parent) {
+		return nil
+	}
+	return fmt.Errorf("this worktree's %s points at another server than %s, so it cannot reach a copy made there", binding.URLKey, site.Name)
+}
+
+// worktreeEnvReader reads the worktree's own value, so its connection options
+// survive a rename, and the parent's when it has none yet.
+func worktreeEnvReader(binding config.DBEnvBinding, sitePath, wtPath string) func(string) string {
+	parent := envfile.Reader(filepath.Join(sitePath, binding.File), binding.Format)
+	mine := envfile.Reader(filepath.Join(wtPath, binding.File), binding.Format)
+	return func(key string) string {
+		if v := mine(key); v != "" {
+			return v
+		}
+		return parent(key)
+	}
+}
+
+// dropWorktreeDB drops a worktree's isolated database through whoever made it.
+func dropWorktreeDB(e config.WorktreeDBEntry) error {
+	if e.Provider == "" {
+		if err := serviceops.EnsureFamilyPreset(e.Service); err != nil {
+			return err
+		}
+		if !serviceops.DatabaseActionDeclared(e.Service, "drop") {
+			return fmt.Errorf("%s declares no way to drop a database, so %q is still there; drop it with DROP DATABASE in 'lerd db:shell'", e.Service, e.DBName)
+		}
+		_, err := DropDatabase(e.Service, e.DBName)
+		return err
+	}
+	p, err := plugins.Find(e.Provider)
+	if err != nil {
+		return fmt.Errorf("database %q was made by plugin %s, which is no longer installed: %w", e.DBName, e.Provider, err)
+	}
+	_, err = p.Provide(plugins.JobWorktreeDatabase, "drop", map[string]string{
+		"site": e.Site, "branch": e.Branch, "service": e.Service, "database": e.DBName,
+	})
+	return err
+}
+
+// createDatabaseFn creates a database in a lerd service; a seam for tests.
+var createDatabaseFn = CreateDatabase
+
+// restartWorktreeWorkersFn restarts a worktree's running workers; a seam for tests.
+var restartWorktreeWorkersFn = restartRunningWorktreeWorkers
+
+// restartRunningWorktreeWorkers restarts the workers running for the worktree
+// at wtPath, so a process holding a database connection reconnects to the
+// database its env now names.
+func restartRunningWorktreeWorkers(site *config.Site, wtPath string) error {
+	base := config.WorktreeUnitSlug(filepath.Base(wtPath))
+	for _, w := range collectRunningWorktreeWorkers(site, wtPath) {
+		unit := "lerd-" + w + "-" + site.Name + "-" + base
+		if err := podman.RestartUnit(unit); err != nil {
+			return fmt.Errorf("restarting %s: %w", unit, err)
 		}
 	}
 	return nil
@@ -172,6 +365,18 @@ func resolveCloneSource(site *config.Site, branch, source, parentDB string) stri
 	}
 }
 
+// setWorktreeDBIsolatedFlag records the choice in the worktree's untracked
+// override file, excluded from git first so it never shows up as a change.
+func setWorktreeDBIsolatedFlag(sitePath, worktreePath string, isolated bool) error {
+	if err := ensureLocalOverrideExcluded(sitePath); err != nil {
+		return fmt.Errorf("excluding %s from git: %w", config.LocalOverrideFile, err)
+	}
+	if err := config.SetWorktreeDBIsolated(worktreePath, isolated); err != nil {
+		return fmt.Errorf("updating %s: %w", config.LocalOverrideFile, err)
+	}
+	return nil
+}
+
 // FindParentSiteForWorktree looks up the registered site whose worktrees
 // contain dir. Returns (site, branch, true) on a match, otherwise (_, _, false).
 func FindParentSiteForWorktree(dir string) (*config.Site, string, bool) {
@@ -193,10 +398,48 @@ func FindParentSiteForWorktree(dir string) (*config.Site, string, bool) {
 			continue
 		}
 		for _, wt := range worktrees {
-			if wt.Path == abs {
+			if config.SamePath(wt.Path, abs) {
 				return s, wt.Branch, true
 			}
 		}
 	}
 	return nil, "", false
+}
+
+// SeedWorktreeSQLite copies the parent's SQLite database into a new worktree.
+// The file is gitignored, so the checkout arrives without it while its env still
+// names it, and the site fails its first request. A copy rather than a shared
+// file keeps the branch's migrations off main's data. The write-ahead log goes
+// with it so recent writes still in it are not lost. Returns true when it copied.
+func SeedWorktreeSQLite(site *config.Site, worktreePath string) (bool, error) {
+	fw, _ := config.GetFrameworkForDir(site.Framework, site.Path)
+	rel, ok := sitedoctor.ProjectSQLiteFile(site.Path, fw)
+	if !ok {
+		return false, nil
+	}
+	dst := filepath.Join(worktreePath, rel)
+	if _, err := os.Lstat(dst); err == nil {
+		return false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return false, err
+	}
+	for _, suffix := range []string{"", "-wal"} {
+		src := filepath.Join(site.Path, rel) + suffix
+		if _, err := os.Stat(src); err != nil {
+			continue
+		}
+		if err := gitpkg.CopyTree(src, dst+suffix); err != nil {
+			return false, fmt.Errorf("copying %s into the worktree: %w", rel+suffix, err)
+		}
+	}
+	return true, nil
+}
+
+// WorktreeUsesSQLite reports whether the site's worktrees get their database as
+// a copied file, which the mysql/postgres isolation choices cannot act on.
+func WorktreeUsesSQLite(site *config.Site) bool {
+	fw, _ := config.GetFrameworkForDir(site.Framework, site.Path)
+	_, ok := sitedoctor.ProjectSQLiteFile(site.Path, fw)
+	return ok
 }

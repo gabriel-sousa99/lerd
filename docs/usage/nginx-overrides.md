@@ -1,4 +1,9 @@
-# Nginx Overrides
+---
+title: "Nginx overrides per site"
+description: "Add per-site nginx directives in Lerd that survive every config regeneration, from a snippet file or the dashboard, with examples for common overrides."
+---
+
+# Nginx overrides per site
 
 Lerd generates one nginx config per site under `~/.local/share/lerd/nginx/conf.d/{domain}.conf`. These files are fully managed: `lerd link`, `lerd secure`, `lerd site rebuild`, and every `lerd install` (including the one that runs at the end of `lerd update`) regenerate them from the built-in templates. Any edits made directly to those files are overwritten.
 
@@ -30,6 +35,8 @@ include /etc/nginx/custom.d/{your-domain}.location.conf*;
 
 The trailing `*` makes each include a glob, so nginx treats a missing override file as empty (no 500). The directory is bind-mounted read-only into the `lerd-nginx` container and is never touched by lerd after creation.
 
+The main `nginx.conf` is mounted on its own rather than with a directory, and a single-file mount stays on the file the container started with, so lerd rewrites that file in place. A container that has already lost it, which a 1.40 beta could cause by replacing the file, fails every reload with `open() "/etc/nginx/nginx.conf" failed`. The next reload restarts `lerd-nginx` instead, and the change only counts as applied once the restarted nginx accepts its configuration. If it does not come back, the command fails with nginx's own error; fix what it names, then restart it yourself with `podman restart lerd-nginx`.
+
 ## Request timeouts
 
 By default nginx waits 60 seconds for a request to complete before returning `504 Gateway Timeout`. Apps with deliberately long-running requests (heavy reports, slow third-party calls, hardware that answers on its own schedule) need that raised, and this does not need a `custom.d` snippet.
@@ -50,6 +57,16 @@ request_timeout: 300
 lerd renders this into `fastcgi_read_timeout` and `fastcgi_send_timeout` for PHP-FPM sites, and into `proxy_read_timeout` and `proxy_send_timeout` for proxy, FrankenPHP, and custom-container sites, so the same setting works whatever runtime the site uses. Run `lerd link` (or `lerd install`) afterwards to regenerate the vhost and reload nginx.
 
 A long nginx timeout only helps if PHP is allowed to run that long too. For requests that are CPU-bound rather than waiting on I/O, also raise `max_execution_time` in the per-version php.ini via `lerd php:ini <version>`.
+
+## A single front controller
+
+lerd's generic vhost runs whichever `.php` file a URL names. Some apps route everything through `index.php` instead, including URLs that still end in `.php`: GLPI 11 serves `/front/central.php` from its router, and there is no such file under `public/`, so the generic rules answer 404. Set `front_controller` in the project's `.lerd.yaml`:
+
+```yaml
+front_controller: true
+```
+
+and the vhost hands only `index.php` to PHP, splits `PATH_INFO` off for URLs like `/index.php/api/status`, and rewrites every other `.php` request onto `index.php` with the original URL still in `REQUEST_URI`. Static files are served as before. It travels with the repo, so everyone who clones the project gets the same routing without writing nginx config, and a framework definition can set the same key for every site of that framework. Run `lerd link` afterwards to regenerate the vhost.
 
 ## Example: raise the upload limit for one site
 

@@ -17,6 +17,7 @@ func truecolorHost(t *testing.T) {
 }
 
 func TestConsoleCmdArgs(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir()) // no cached Node build from this machine
 	truecolorHost(t)
 	got := consoleCmdArgs("/proj", "lerd-php84-fpm", "artisan", true, []string{"migrate"})
 	want := "exec -i -t --env=COLORTERM=truecolor --env=TERM=xterm-256color " +
@@ -38,14 +39,11 @@ func TestConsoleCmdArgs(t *testing.T) {
 
 func TestPhpShellExecArgs(t *testing.T) {
 	truecolorHost(t)
-	got := strings.Join(phpShellExecArgs("lerd-php84-fpm", "/proj"), " ")
+	got := strings.Join(phpShellExecArgs("lerd-php84-fpm", "/proj", "s1"), " ")
 	if !strings.HasPrefix(got, "exec -it ") {
 		t.Errorf("phpShellExecArgs() = %q, want an interactive exec", got)
 	}
 	if !strings.Contains(got, "--env=COLORTERM=truecolor") {
 		t.Errorf("phpShellExecArgs() = %q, missing the terminal colour environment", got)
-	}
-	if !strings.Contains(got, "/root/.bun/bin") {
-		t.Errorf("phpShellExecArgs() = %q, missing the bun PATH export", got)
 	}
 }

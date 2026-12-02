@@ -2,10 +2,12 @@ package cli
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
@@ -174,7 +176,7 @@ func writeProjectArtefacts(abs string, verbose, createMissing bool) error {
 				log("  updated " + filepath.Base(resolveClientConfigPath(full)))
 			}
 		}
-		for _, cx := range c.Contexts {
+		for _, cx := range clientContexts(c) {
 			if cx.Project == "" {
 				continue
 			}
@@ -184,6 +186,11 @@ func writeProjectArtefacts(abs string, verbose, createMissing bool) error {
 					return fmt.Errorf("writing %s: %w", cx.Project, err)
 				}
 				log("  wrote   " + cx.Project)
+			}
+		}
+		for _, cx := range staleSkillContexts(c) {
+			if changed, _ := removeClientContext(filepath.Join(abs, cx.Project), cx); changed {
+				log("  removed " + cx.Project)
 			}
 		}
 	}
@@ -273,6 +280,7 @@ func RunMCPEnableGlobal() error {
 	if err := WriteGlobalAISkills(home, true); err != nil {
 		return err
 	}
+	enableWindowsAIClients(true)
 
 	feedback.Done("done — restart your AI assistant for changes to take effect")
 	feedback.Note("lerd uses the directory you open Claude in as the site context")
@@ -286,7 +294,7 @@ func NewMCPDisableGlobalCmd() *cobra.Command {
 		Use:   "mcp:disable-global",
 		Short: "Unregister the user-scope lerd MCP server for all AI assistants",
 		Long: `Removes the user-scope lerd MCP registration and context docs written
-by mcp:enable-global: the Claude Code user-scope entry, each client's global MCP
+by mcp:enable-global: the Claude Code user-scope entry and lerd-php plugin, each client's global MCP
 config, and the user-scope skill/guidelines files. Other MCP servers and your own
 instructions content are left untouched.`,
 		RunE: func(_ *cobra.Command, _ []string) error {
@@ -307,6 +315,8 @@ func RunMCPDisableGlobal() error {
 	if err := RemoveGlobalAISkills(home, true); err != nil {
 		return err
 	}
+	removeWindowsAIClients(true)
+	saveGlobalMCPDeclined(true)
 
 	feedback.Done("done — restart your AI assistant for changes to take effect")
 	return nil
@@ -317,35 +327,101 @@ func RunMCPDisableGlobal() error {
 // idempotent `claude mcp add` CLI. Global entries omit LERD_SITE_PATH so the
 // server uses the directory the assistant is opened in.
 func writeGlobalMCPConfigs(home string, verbose bool) error {
+	return writeHomeMCPConfigs(localAIHome(home), verbose)
+}
+
+// aiHome is where user-scope registration goes: this machine's home, or on WSL
+// the Windows profile, whose clients reach lerd through lerd.exe.
+type aiHome struct {
+	dir       string                               // the clients' home folder
+	command   string                               // what a registered entry runs
+	claude    func(args ...string) ([]byte, error) // Claude Code's `mcp` CLI
+	claudeDir string                               // CLAUDE_CONFIG_DIR, "" for ~/.claude
+	windows   bool                                 // a Windows profile: installed clients only
+}
+
+func localAIHome(home string) aiHome {
+	return aiHome{
+		dir:       home,
+		command:   "lerd",
+		claude:    func(args ...string) ([]byte, error) { return claudeMCP(args...) },
+		claudeDir: os.Getenv("CLAUDE_CONFIG_DIR"),
+	}
+}
+
+// has reports whether lerd registers with c here. A Windows profile only gets
+// the clients installed in it, so lerd does not litter it with config folders.
+func (h aiHome) has(c aiClient) bool {
+	if !h.windows {
+		return true
+	}
+	if c.WindowsDir == "" {
+		return false
+	}
+	// contextPath, so a Claude profile under CLAUDE_CONFIG_DIR counts as installed.
+	_, err := os.Stat(h.contextPath(c.WindowsDir))
+	return err == nil
+}
+
+func (h aiHome) mcpPath(c aiClient) string {
+	rel := c.GlobalMCP
+	if h.windows && c.WindowsMCP != "" {
+		rel = c.WindowsMCP
+	}
+	if rel == "" {
+		return ""
+	}
+	return filepath.Join(h.dir, rel)
+}
+
+// contextPath resolves a client's user-scope doc, which Claude Code reads from
+// CLAUDE_CONFIG_DIR when a profile sets it.
+func (h aiHome) contextPath(rel string) string {
+	claudeRel, err := filepath.Rel(".claude", rel)
+	if h.claudeDir == "" || err != nil || strings.HasPrefix(claudeRel, "..") {
+		return filepath.Join(h.dir, rel)
+	}
+	return filepath.Join(h.claudeDir, claudeRel)
+}
+
+func writeHomeMCPConfigs(h aiHome, verbose bool) error {
 	log := func(msg string) {
 		if verbose {
 			feedback.Note(msg)
 		}
 	}
 	for _, c := range aiClients {
+		if !h.has(c) {
+			continue
+		}
 		if c.GlobalViaCLI {
 			// Try remove first for idempotent re-registration, then add.
-			_, _ = claudeMCP("remove", "--scope", "user", "lerd")
-			out, err := claudeMCP("add", "--scope", "user", "lerd", "--", "lerd", "mcp")
-			if err != nil {
+			_, _ = h.claude("remove", "--scope", "user", "lerd")
+			out, err := h.claude("add", "--scope", "user", "lerd", "--", h.command, "mcp")
+			switch {
+			case errors.Is(err, errNoClaude):
+			case err != nil:
 				feedback.Warn("could not register with Claude Code (%v): %s", err, strings.TrimSpace(string(out)))
-				feedback.Note("run manually: claude mcp add --scope user lerd -- lerd mcp")
-			} else {
+				feedback.Note("run manually: claude mcp add --scope user lerd -- " + h.command + " mcp")
+			default:
 				log("registered in Claude Code (user scope)")
+				// lerd lsp runs on this machine only, so a Windows profile gets no plugin.
+				if !h.windows {
+					installClaudeLSPPlugin(log)
+				}
 			}
 			continue
 		}
-		if c.GlobalMCP == "" {
+		path := h.mcpPath(c)
+		if path == "" {
 			continue
 		}
-		globalPath := filepath.Join(home, c.GlobalMCP)
-		if err := writeClientMCP(globalPath, c); err != nil {
+		if err := writeClientMCPCommand(path, c, h.command); err != nil {
 			return err
 		}
-		written, _ := filepath.Rel(home, resolveClientConfigPath(globalPath))
-		log("updated ~/" + written)
+		log("updated " + resolveClientConfigPath(path))
 	}
-	if sweepLegacySharedAIMCP(home) {
+	if !h.windows && sweepLegacySharedAIMCP(h.dir) {
 		log("cleaned ~/" + legacySharedAIMCP + " (no longer written)")
 	}
 	return nil
@@ -367,13 +443,26 @@ func RefreshGlobalAISkills(home string, verbose bool) error {
 	return writeGlobalContexts(home, verbose, false)
 }
 
+// globalContextPath resolves a client's user-scope doc under home, except that
+// Claude Code reads its config from CLAUDE_CONFIG_DIR when a profile sets it.
+func globalContextPath(home, rel string) string {
+	return localAIHome(home).contextPath(rel)
+}
+
 func writeGlobalContexts(home string, verbose, createMissing bool) error {
+	return writeHomeContexts(localAIHome(home), verbose, createMissing)
+}
+
+func writeHomeContexts(h aiHome, verbose, createMissing bool) error {
 	for _, c := range aiClients {
-		for _, cx := range c.Contexts {
+		if !h.has(c) {
+			continue
+		}
+		for _, cx := range clientContexts(c) {
 			if cx.Global == "" {
 				continue
 			}
-			full := filepath.Join(home, cx.Global)
+			full := h.contextPath(cx.Global)
 			if !createMissing && !contextAlreadyPresent(full, cx) {
 				continue
 			}
@@ -381,7 +470,13 @@ func writeGlobalContexts(home string, verbose, createMissing bool) error {
 				return fmt.Errorf("writing %s: %w", cx.Global, err)
 			}
 			if verbose {
-				feedback.Note("wrote ~/" + cx.Global)
+				feedback.Note("wrote " + full)
+			}
+		}
+		for _, cx := range staleSkillContexts(c) {
+			full := h.contextPath(cx.Global)
+			if changed, _ := removeClientContext(full, cx); changed && verbose {
+				feedback.Note("removed " + full)
 			}
 		}
 	}
@@ -400,7 +495,47 @@ var (
 	claudeMCP = func(args ...string) ([]byte, error) {
 		return exec.Command("claude", append([]string{"mcp"}, args...)...).CombinedOutput()
 	}
+	claudePlugin = func(args ...string) ([]byte, error) {
+		return exec.Command("claude", append([]string{"plugin"}, args...)...).CombinedOutput()
+	}
 )
+
+// Claude Code takes a language server only from a plugin, so lerd's PHP one ships
+// as lerd-php in its own small marketplace repo, which is all the CLI downloads.
+const (
+	lerdClaudeMarketplaceRepo = "lerd-env/claude-plugins"
+	lerdClaudeMarketplace     = "lerd"
+	lerdClaudeLSPPlugin       = "lerd-php@" + lerdClaudeMarketplace
+)
+
+// installClaudeLSPPlugin ignores the marketplace add, which fails when a previous
+// enable already added it; the install alone decides whether a warning is due.
+func installClaudeLSPPlugin(log func(string)) {
+	_, _ = claudePlugin("marketplace", "add", lerdClaudeMarketplaceRepo)
+	if out, err := claudePlugin("install", "--scope", "user", lerdClaudeLSPPlugin); err != nil {
+		feedback.Warn("could not install the lerd-php plugin in Claude Code (%v): %s", err, strings.TrimSpace(string(out)))
+		feedback.Note("run manually: claude plugin marketplace add " + lerdClaudeMarketplaceRepo + " && claude plugin install " + lerdClaudeLSPPlugin)
+		return
+	}
+	log("installed the lerd-php language server plugin in Claude Code")
+}
+
+// removeClaudeLSPPlugin stays quiet when there is nothing to remove: the CLI says
+// "not found" for a plugin or marketplace already gone, and for a missing claude.
+func removeClaudeLSPPlugin(log func(string)) {
+	out, err := claudePlugin("uninstall", "--scope", "user", lerdClaudeLSPPlugin)
+	switch {
+	case err == nil:
+		log("  removed the lerd-php plugin from Claude Code")
+	case !strings.Contains(string(out)+err.Error(), "not found"):
+		feedback.Warn("could not remove the lerd-php plugin from Claude Code (%v): %s", err, strings.TrimSpace(string(out)))
+		feedback.Note("run manually: claude plugin uninstall --scope user " + lerdClaudeLSPPlugin)
+	}
+	out, err = claudePlugin("marketplace", "remove", lerdClaudeMarketplace)
+	if err != nil && !strings.Contains(string(out)+err.Error(), "not found") {
+		feedback.Warn("could not remove the lerd marketplace from Claude Code (%v): %s", err, strings.TrimSpace(string(out)))
+	}
+}
 
 // IsMCPGloballyRegistered reports whether lerd is registered with Claude Code.
 // Uses `claude mcp get lerd` which returns exit 0 when the server is known and
@@ -510,6 +645,12 @@ func stripSentinelSection(path string) (bool, error) {
 // Write/RunMCPEnableGlobal path across the whole client registry: context docs,
 // global MCP config entries, and the Claude Code user-scope registration.
 func RemoveGlobalAISkills(home string, verbose bool) error {
+	return removeHomeAI(localAIHome(home), verbose)
+}
+
+// removeHomeAI takes lerd back out of every client in h, installed or not, since
+// one removed after lerd registered with it can still hold the entry.
+func removeHomeAI(h aiHome, verbose bool) error {
 	log := func(msg string) {
 		if verbose {
 			fmt.Println(msg)
@@ -518,23 +659,25 @@ func RemoveGlobalAISkills(home string, verbose bool) error {
 
 	for _, c := range aiClients {
 		if c.GlobalViaCLI {
-			if _, err := claudeMCP("remove", "--scope", "user", "lerd"); err == nil {
+			if _, err := h.claude("remove", "--scope", "user", "lerd"); err == nil {
 				log("  removed Claude Code user-scope MCP registration")
 			}
+			if !h.windows {
+				removeClaudeLSPPlugin(log)
+			}
 		}
-		if c.GlobalMCP != "" {
-			full := filepath.Join(home, c.GlobalMCP)
+		if full := h.mcpPath(c); full != "" {
 			if changed, err := removeClientMCP(full, c); err != nil {
 				fmt.Printf("  warn: %s: %v\n", full, err)
 			} else if changed {
 				log("  cleaned " + resolveClientConfigPath(full))
 			}
 		}
-		for _, cx := range c.Contexts {
+		for _, cx := range removableContexts(c) {
 			if cx.Global == "" {
 				continue
 			}
-			full := filepath.Join(home, cx.Global)
+			full := h.contextPath(cx.Global)
 			if changed, err := removeClientContext(full, cx); err != nil {
 				return err
 			} else if changed {
@@ -542,7 +685,7 @@ func RemoveGlobalAISkills(home string, verbose bool) error {
 			}
 		}
 	}
-	if sweepLegacySharedAIMCP(home) {
+	if !h.windows && sweepLegacySharedAIMCP(h.dir) {
 		log("  cleaned ~/" + legacySharedAIMCP)
 	}
 	return nil
@@ -567,7 +710,7 @@ func RemoveProjectAISkills(abs string, verbose bool) error {
 				log("  cleaned " + resolveClientConfigPath(full))
 			}
 		}
-		for _, cx := range c.Contexts {
+		for _, cx := range removableContexts(c) {
 			if cx.Project == "" {
 				continue
 			}
@@ -593,13 +736,13 @@ func RemoveProjectAISkills(abs string, verbose bool) error {
 //go:embed aidocs/lerd-reference.md
 var lerdReference string
 
-const skillDescription = "Manage the lerd local PHP development environment via MCP tools: run framework console commands (artisan, bin/console, etc.), manage services, start/stop queue workers, run composer, manage Node.js versions, and inspect site status. Also the way to diagnose and optimize a slow site: find N+1 and slow queries, read per-site response-time and slow-route timings, profile requests, and run site health checks, from real captured traffic rather than reading code."
+const skillDescription = "Manage the lerd local PHP development environment via MCP tools: run a project's tests (Pest, PHPUnit), run framework console commands (artisan, bin/console, etc.), manage services, start/stop queue workers, run composer, create and remove git worktrees, manage Node.js versions, and inspect site status. Also the way to diagnose and optimize a slow site: find N+1 and slow queries, read per-site response-time and slow-route timings, profile requests, and run site health checks, from real captured traffic rather than reading code. And the way to see why a page breaks in the browser: read the JavaScript errors and console warnings its pages report (browser logs)."
 
-const cursorDescription = "Lerd local PHP development environment — use the lerd MCP tools to manage sites, services, workers, and PHP/Node runtimes, and to diagnose slow sites (N+1 and slow queries, request timing, slow routes, profiling) from real traffic."
+const cursorDescription = "Lerd local PHP development environment — use the lerd MCP tools to manage sites, services, workers, and PHP/Node runtimes, and to diagnose slow sites (N+1 and slow queries, request timing, slow routes, profiling) from real traffic, and to read the JavaScript errors and console warnings a site's pages report."
 
 // renderClaudeSkill wraps the reference with Claude Code skill frontmatter.
 func renderClaudeSkill() string {
-	return "---\nname: lerd\ndescription: " + skillDescription + "\n---\n" + lerdReference
+	return "---\nname: lerd\ndescription: " + strconv.Quote(skillDescription) + "\n---\n" + lerdReference
 }
 
 // renderCursorRules wraps the reference with Cursor .mdc frontmatter.

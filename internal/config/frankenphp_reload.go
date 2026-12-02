@@ -3,10 +3,9 @@ package config
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
-	"strings"
 
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/power"
 	"github.com/gabriel-sousa99/lerd/internal/wsl"
 )
@@ -18,10 +17,10 @@ import (
 // home for the predicate; cli.watcherNeedsPolling delegates here so the Horizon
 // and Octane reload paths agree.
 func WatcherNeedsPolling(sitePath string) bool {
-	if runtime.GOOS == "darwin" {
+	if platform.Current.UsesMachineVM {
 		return true
 	}
-	return wsl.IsWSL() && strings.HasPrefix(sitePath, "/mnt/")
+	return wsl.OnWindowsDrive(sitePath)
 }
 
 // HostCanPollWatchers reports whether any site on this host could need a
@@ -30,7 +29,7 @@ func WatcherNeedsPolling(sitePath string) bool {
 // work that exists only to maintain the poll cadence can stand down entirely
 // rather than waking to find nothing to do.
 func HostCanPollWatchers() bool {
-	return runtime.GOOS == "darwin" || wsl.IsWSL()
+	return platform.Current.UsesMachineVM || platform.Current.WindowsSide
 }
 
 // watcherPollIntervalMS is how often a polling reload watcher re-stats each
@@ -117,7 +116,7 @@ func (fw *Framework) ResolveFrankenPHPWorkerEntrypoint(sitePath string, worker b
 
 // FrankenPHPQuadletSpec resolves the entrypoint and env a site's FrankenPHP
 // container should run with, applying the reload-aware worker entrypoint
-// (octane:start --watch) when the project opted in. Both the apply path
+// (octane:frankenphp --watch) when the project opted in. Both the apply path
 // (siteops.FinishFrankenPHPLink) and the global install refresh resolve through
 // here, so a site's quadlet can't diverge between the two writers.
 func (s *Site) FrankenPHPQuadletSpec() (entrypoint []string, env map[string]string) {

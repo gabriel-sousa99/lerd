@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -10,6 +11,7 @@ import (
 	nodeDet "github.com/gabriel-sousa99/lerd/internal/node"
 	phpPkg "github.com/gabriel-sousa99/lerd/internal/php"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
+	"github.com/gabriel-sousa99/lerd/internal/store"
 )
 
 // The kinds of project the init questions come in. A directory is one of them
@@ -59,6 +61,8 @@ type ProjectQuestions struct {
 	Database        string         `json:"database,omitempty"`
 	ServiceOptions  []string       `json:"service_options,omitempty"`
 	Services        []string       `json:"services,omitempty"`
+	// ServiceSuggestions says why each suggested service is offered.
+	ServiceSuggestions []config.ServiceSuggestion `json:"service_suggestions,omitempty"`
 
 	FrankenPHPOffered bool   `json:"frankenphp_offered"`
 	FrankenPHPReason  string `json:"frankenphp_reason,omitempty"`
@@ -68,10 +72,11 @@ type ProjectQuestions struct {
 	WorkerOptions []string `json:"worker_options,omitempty"`
 	Workers       []string `json:"workers,omitempty"`
 
-	ProxyCommand     string `json:"proxy_command,omitempty"`
-	ProxyCommandHint string `json:"proxy_command_hint,omitempty"`
-	ProxyPort        int    `json:"proxy_port,omitempty"`
-	ProxyVitePitfall bool   `json:"proxy_vite_pitfall,omitempty"`
+	ProxyCommand      string `json:"proxy_command,omitempty"`
+	ProxyCommandHint  string `json:"proxy_command_hint,omitempty"`
+	ProxyPort         int    `json:"proxy_port,omitempty"`
+	ProxyVitePitfall  bool   `json:"proxy_vite_pitfall,omitempty"`
+	ProxyRailsPitfall bool   `json:"proxy_rails_pitfall,omitempty"`
 
 	ContainerPort int    `json:"container_port,omitempty"`
 	Containerfile string `json:"containerfile,omitempty"`
@@ -117,9 +122,13 @@ func projectKindFor(cwd string, defaults *config.ProjectConfig) (kind string, ch
 		return ProjectKindContainer, false, nil, ""
 	}
 
-	_, hasFramework := resolveFramework(cwd)
+	framework, hasFramework := resolveFramework(cwd)
 	hasComposer := fileExists(filepath.Join(cwd, "composer.json"))
-	if hasFramework || hasComposer {
+	devServer := frameworkDevServer(framework, cwd)
+	if devServer != nil && !podman.HasContainerfile(cwd) {
+		return ProjectKindProxy, false, nil, ""
+	}
+	if (hasFramework && devServer == nil) || hasComposer {
 		return ProjectKindPHP, false, nil, ""
 	}
 	if podman.HasContainerfile(cwd) {
@@ -193,6 +202,65 @@ func fillServiceQuestions(q *ProjectQuestions, cwd string, defaults *config.Proj
 	}
 	q.ServiceOptions = nonDatabaseServiceNames(dbNameSet)
 	q.Database, q.Services = wizardServiceDefaults(cwd, defaults, dbNameSet)
+	q.ServiceOptions, q.Services, q.ServiceSuggestions = addSuggestedServices(q.ServiceOptions, q.Services, fw, dbNameSet, len(defaults.Services) > 0, presetAvailable, serviceInstalled)
+}
+
+// addSuggestedServices offers the presets the framework and its packages
+// suggest. Each package puts one of its alternatives forward, the first
+// installed here or else its first, ticked on a project that has not saved its
+// services yet, since requiring the package is evidence the project uses it.
+// offered is one suggestion per service offered, so the wizards can say why.
+func addSuggestedServices(options, selected []string, fw *config.Framework, dbNameSet map[string]bool, saved bool, available, installed func(string) bool) ([]string, []string, []config.ServiceSuggestion) {
+	if fw == nil {
+		return options, selected, nil
+	}
+	var offered []config.ServiceSuggestion
+	picked := config.PickPackageSuggestions(fw.PackageServices, func(name string) bool { return slices.Contains(selected, name) }, installed)
+	// The pick skips a service the project's env already selected, but the
+	// package is still why that service is there, so it keeps the reason.
+	reasons := append([]config.ServiceSuggestion(nil), picked...)
+	for _, sg := range fw.PackageServices {
+		if slices.Contains(selected, sg.Name) {
+			reasons = append(reasons, sg)
+		}
+	}
+	for _, sg := range append(append([]config.ServiceSuggestion(nil), fw.SuggestServices...), reasons...) {
+		name := sg.Name
+		if name == "" || dbNameSet[name] || !available(name) {
+			continue
+		}
+		if !slices.Contains(options, name) {
+			options = append(options, name)
+		}
+		// A package names a concrete reason, so it explains the service over the framework.
+		if i := slices.IndexFunc(offered, func(o config.ServiceSuggestion) bool { return o.Name == name }); i < 0 {
+			offered = append(offered, sg)
+		} else if offered[i].Package == "" && sg.Package != "" {
+			offered[i] = sg
+		}
+	}
+	for _, sg := range picked {
+		if !saved && slices.Contains(options, sg.Name) && !slices.Contains(selected, sg.Name) {
+			selected = append(selected, sg.Name)
+		}
+	}
+	return options, selected, offered
+}
+
+// serviceInstalled reports whether this machine already runs the service.
+func serviceInstalled(name string) bool {
+	return podman.QuadletInstalled("lerd-" + name)
+}
+
+// presetAvailable reports whether name is a preset lerd can install, fetching
+// it from the store when this machine has not cached it, so that picking it
+// records a preset that link installs rather than a name that resolves to nothing.
+func presetAvailable(name string) bool {
+	if config.PresetExists(name) {
+		return true
+	}
+	_, err := store.NewServiceClient().FetchServicePreset(name)
+	return err == nil
 }
 
 // fillPHPQuestions fills in what a PHP project is asked: the version to serve
@@ -206,7 +274,7 @@ func fillPHPQuestions(q *ProjectQuestions, cwd string, defaults *config.ProjectC
 	}
 
 	q.PHPVersion = wizardPHPDefault(cwd, defaults, gcfg, framework)
-	q.PHPInstalled, _ = phpPkg.ListInstalled()
+	q.PHPInstalled, _ = phpPkg.InstalledForRuntime()
 
 	if lerdManagesNode() {
 		resolved, source := nodeDet.UnpinnedVersion(cwd)
@@ -241,11 +309,7 @@ func fillProxyQuestions(q *ProjectQuestions, cwd string, defaults *config.Projec
 		command = defaults.Proxy.Command
 	}
 	if command == "" {
-		if len(devScripts) > 0 {
-			command = devScripts[0]
-		} else {
-			command = defaultDevCommand(cwd)
-		}
+		command = devServerDefaultCommand(detectedDevServer(cwd), cwd, devScripts)
 	}
 	q.ProxyCommand = command
 	if len(devScripts) > 0 {
@@ -264,11 +328,12 @@ func fillProxyQuestions(q *ProjectQuestions, cwd string, defaults *config.Projec
 			if s, err := config.FindSiteByPath(cwd); err == nil {
 				siteName = s.Name
 			}
-			port = allocateHostPort(defaultDevServerPort, siteName)
+			port = allocateHostPort(devServerStartPort(detectedDevServer(cwd)), siteName)
 		}
 	}
 	q.ProxyPort = port
 	q.ProxyVitePitfall = manifest.runsVite(command)
+	q.ProxyRailsPitfall = isRailsApp(cwd)
 }
 
 // fillContainerQuestions fills in what a custom-container project is asked: the
@@ -408,7 +473,7 @@ func frameworkWorkerOptions(cwd, framework string, removedCustom map[string]bool
 		}
 		sort.Strings(options)
 	}
-	if StripeSecretSet(cwd) {
+	if StripeConfigured(cwd) {
 		options = append(options, "stripe")
 	}
 	return options
@@ -449,12 +514,22 @@ func SaveProjectAnswers(cwd string, answers ProjectAnswers) error {
 	if err != nil {
 		return err
 	}
-	return config.SaveProjectConfig(cwd, cfg)
+	if err := config.SaveProjectConfig(cwd, cfg); err != nil {
+		return err
+	}
+	// Picking a service asks for it: link skips one marked removed, which would
+	// wire .env to a container that never comes up.
+	for _, name := range cfg.ServiceNames() {
+		if err := config.SetServiceRemoved(name, false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // projectConfigFromAnswers turns answers into the .lerd.yaml a link applies,
 // carrying over the parts of an existing config the questions never ask about
-// (the public dir, the app URL, extra domains, custom workers).
+// (the public dir, the app URL, extra domains, custom workers, the app name).
 func projectConfigFromAnswers(cwd string, defaults *config.ProjectConfig, a ProjectAnswers, httpsAvailable bool) (*config.ProjectConfig, error) {
 	// An empty answer means two different things. The dashboard only renders
 	// the Node question for a PHP project on a machine where lerd manages Node,
@@ -474,6 +549,7 @@ func projectConfigFromAnswers(cwd string, defaults *config.ProjectConfig, a Proj
 		Domains:       defaults.Domains,
 		NodeVersion:   nodeVersion,
 		CustomWorkers: defaults.CustomWorkers,
+		AppName:       defaults.AppName,
 	}
 	if a.Database == "oracle" {
 		cfg.Oracle = defaults.Oracle
@@ -485,7 +561,7 @@ func projectConfigFromAnswers(cwd string, defaults *config.ProjectConfig, a Proj
 			return nil, fmt.Errorf("a dev server needs the port it listens on")
 		}
 		cfg.Services = buildProjectServices(persistedServices(a.Database, a.Services), defaults)
-		cfg.Proxy = &config.ProxyConfig{Command: a.ProxyCommand, Port: a.ProxyPort}
+		cfg.Proxy = proxyConfigFor(detectedDevServer(cwd), a.ProxyCommand, a.ProxyPort)
 		if defaults.Proxy != nil {
 			cfg.Proxy.SSL = defaults.Proxy.SSL
 			cfg.Proxy.PortEnvKey = defaults.Proxy.PortEnvKey

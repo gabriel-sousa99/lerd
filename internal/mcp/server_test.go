@@ -282,8 +282,19 @@ func TestToolList_underSizeCeiling(t *testing.T) {
 	// the rise to what the three actions actually cost, then 24350 → 24500 for
 	// the schedule's `selection`: without it an assistant cannot tell an opt-in
 	// policy that covers nothing from an opt-out one that covers every site, and
-	// would read an empty covered list as a broken schedule.
-	const ceiling = 24500
+	// would read an empty covered list as a broken schedule. 24500 → 24550 for
+	// diag's browser_events and browser_toggle, so an assistant can read the
+	// JavaScript errors a page threw and tell whether capture is on at all, then
+	// 24550 → 24650 for browser_presets and its preset argument, which let it
+	// see which frontend library a site uses and add that library's events, then
+	// 24650 → 24850 for browser_events' types argument, which names every type so
+	// an assistant can ask for only what broke instead of every page view, then
+	// 24850 → 25400 for the request tool, which reads one request's lenses by
+	// its id, so an assistant can follow a slow or failing request the user
+	// points at instead of sifting every captured event, then 25400 → 25500 for
+	// dumps_buffer and its size, so an assistant whose request left the buffer
+	// can make room for the next one.
+	const ceiling = 26250 // 25500 → 25950 for the plugin tool and its guide, → 26250 for the test tool
 	got, err := json.Marshal(toolList())
 	if err != nil {
 		t.Fatalf("marshal tool list: %v", err)
@@ -585,5 +596,118 @@ func TestHostCommandEnv_PutsShimDirOnPath(t *testing.T) {
 	}
 	if !strings.HasSuffix(got, "/usr/bin:/bin") {
 		t.Errorf("PATH = %q, want the inherited entries kept", got)
+	}
+}
+
+// Clients load tool schemas lazily, so without instructions an assistant sees
+// only the name "worktree" and runs plain git instead.
+func TestInitialize_instructionsPointAtWorktreeTool(t *testing.T) {
+	result, rpcErr := dispatch(&rpcRequest{Method: "initialize"})
+	if rpcErr != nil {
+		t.Fatal(rpcErr.Message)
+	}
+	instructions, _ := result.(map[string]any)["instructions"].(string)
+	if !strings.Contains(instructions, "`worktree`") || !strings.Contains(instructions, "git worktree add") {
+		t.Errorf("instructions do not steer worktree creation to the tool: %q", instructions)
+	}
+}
+
+// Sharing main's database breaks a branch whose schema differs, in either
+// direction, so the always-loaded instructions say how to pick one.
+func TestInitialize_instructionsPickTheWorktreeDatabase(t *testing.T) {
+	for _, want := range []string{"migrations", "clone-main", "empty", "share"} {
+		if !strings.Contains(serverInstructions, want) {
+			t.Errorf("instructions do not mention %q", want)
+		}
+	}
+}
+
+// A plain git switch or pull leaves the database on the old branch's schema,
+// so the instructions walk the switch through the db and exec tools.
+func TestInitialize_instructionsCoverABranchSwitch(t *testing.T) {
+	for _, want := range []string{"git switch", "`db` `snapshot`", "git_branch", "`restore`", "`db_isolate` with `source` main", "`exec`", "migrations or a restore"} {
+		if !strings.Contains(serverInstructions, want) {
+			t.Errorf("instructions do not mention %q", want)
+		}
+	}
+	// The target branch's packages go in before its migrations need them.
+	if c, m := strings.Index(serverInstructions, "composer when composer.lock changed"), strings.Index(serverInstructions, "then its new migrations"); c < 0 || m < c {
+		t.Error("instructions do not run composer before the new branch's migrations")
+	}
+}
+
+// The skill loads only when its description matches the task, which a browser
+// test does not, so the always-loaded instructions carry the request check.
+func TestInitialize_instructionsCheckABrowserTest(t *testing.T) {
+	for _, want := range []string{"browser", "X-Lerd-Rid", "`request` `lenses`", "`browser_toggle`", "`diag` `browser_events`"} {
+		if !strings.Contains(serverInstructions, want) {
+			t.Errorf("instructions do not mention %q", want)
+		}
+	}
+}
+
+// Grep cannot follow facades or Eloquent statics, and the skill that says so
+// loads only on a lerd task, so the always-loaded instructions carry the LSP.
+func TestInitialize_instructionsPreferTheLanguageServer(t *testing.T) {
+	for _, want := range []string{"`lerd lsp`", "before grep", "`lerd-php`", "deferred", "macros", "`@method`"} {
+		if !strings.Contains(serverInstructions, want) {
+			t.Errorf("instructions do not mention %q", want)
+		}
+	}
+}
+
+// The db tools run in lerd's container, so a site on an outside server would
+// export, or import over, a same-named database there.
+func TestReadDBEnv_RefusesADatabaseLerdDoesNotServe(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	dir := t.TempDir()
+	env := "DB_CONNECTION=mysql\nDB_HOST=host.containers.internal\nDB_DATABASE=shop\n"
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(env), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readDBEnv(dir); err == nil || !strings.Contains(err.Error(), "does not run") {
+		t.Errorf("readDBEnv: %v", err)
+	}
+	if _, err := readDBEnvLenient(dir); err == nil || !strings.Contains(err.Error(), "does not run") {
+		t.Errorf("readDBEnvLenient: %v", err)
+	}
+}
+
+func TestReadDBEnv_KeepsWorkingOnLerdsOwnDatabase(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	dir := t.TempDir()
+	env := "DB_CONNECTION=mysql\nDB_HOST=lerd-mysql\nDB_DATABASE=shop\n"
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(env), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readDBEnv(dir); err != nil || got.database != "shop" {
+		t.Errorf("got %+v, %v", got, err)
+	}
+}
+
+func TestReadDBEnv_UsesTheExternalServiceTheSiteChose(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	svc := &config.CustomService{Name: "dbngin", Image: "img", Family: "mariadb", External: &config.ExternalDB{Host: "host.containers.internal", Port: 3306, User: "me"}}
+	if err := config.SaveCustomService(svc); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	env := "DB_CONNECTION=mysql\nDB_HOST=host.containers.internal\nDB_PORT=3306\nDB_DATABASE=shop\n"
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(env), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".lerd.yaml"), []byte("services:\n  - dbngin\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readDBEnv(dir)
+	if err != nil || mcpDBService(got) != "dbngin" {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	lenient, err := readDBEnvLenient(dir)
+	if err != nil || mcpDBService(lenient) != "dbngin" {
+		t.Fatalf("lenient: %+v, %v", lenient, err)
 	}
 }

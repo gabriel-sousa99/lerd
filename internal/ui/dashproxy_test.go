@@ -1,10 +1,15 @@
 package ui
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -82,6 +87,27 @@ func TestRewriteCookiePath(t *testing.T) {
 	}
 }
 
+// An admin UI marks its session cookie Secure so it survives the cross-origin
+// framing an older lerd does. Proxied same-origin over plain http, a browser
+// stores none of that, so the session the proxy exists to keep is dropped on
+// arrival and every AJAX call comes back "connection to server has been lost".
+func TestUnsecureCookie(t *testing.T) {
+	cases := map[string]string{
+		"pga4_session=abc; Secure; HttpOnly; Path=/_svc/pgadmin/; SameSite=None": "pga4_session=abc; HttpOnly; Path=/_svc/pgadmin/; SameSite=Lax",
+		"sid=abc; secure":          "sid=abc",
+		"sid=abc; HttpOnly":        "sid=abc; HttpOnly",
+		"sid=abc; SameSite=Strict": "sid=abc; SameSite=Strict",
+		// A __Secure- name is only valid with the attribute, so it is left as the
+		// upstream wrote it rather than rewritten into a cookie no browser takes.
+		"__Secure-sid=abc; Secure; SameSite=None": "__Secure-sid=abc; Secure; SameSite=None",
+	}
+	for in, want := range cases {
+		if got := unsecureCookie(in); got != want {
+			t.Errorf("unsecureCookie(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestRewriteLocation(t *testing.T) {
 	cases := map[string]string{
 		"/":                            "/_svc/rabbitmq/",
@@ -92,6 +118,17 @@ func TestRewriteLocation(t *testing.T) {
 		// can't bounce the iframe off-site (foreign absolute URL or scheme-relative).
 		"https://elsewhere.test/x": "/_svc/rabbitmq/",
 		"//evil.com/path":          "/_svc/rabbitmq/",
+		// Browsers read every backslash as a slash, so these leave the mount too.
+		`\\evil.com/path`:        "/_svc/rabbitmq/",
+		`/\evil.com/path`:        "/_svc/rabbitmq/",
+		`https:\\evil.example/x`: "/_svc/rabbitmq/",
+		`https:/\evil.example/x`: "/_svc/rabbitmq/",
+		// Only the part before the query names a host, so a backslash in a
+		// query value is left as the service wrote it.
+		`/search?filter=\d`: `/_svc/rabbitmq/search?filter=\d`,
+		// A scheme with no host still sends the browser to one.
+		"https:/evil.example/x": "/_svc/rabbitmq/",
+		"https:evil.example/x":  "/_svc/rabbitmq/",
 		// A redirect to the upstream's bare origin must land at the mount root,
 		// not become an empty Location (no-op reload).
 		"http://localhost:15672":          "/_svc/rabbitmq/",
@@ -100,6 +137,28 @@ func TestRewriteLocation(t *testing.T) {
 	for in, want := range cases {
 		if got := rewriteLocation(in, "localhost:15672", "/_svc/rabbitmq"); got != want {
 			t.Errorf("rewriteLocation(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Over https the attribute is what the browser wants, so the response keeps it;
+// over http the same cookie would be thrown away on arrival.
+func TestDashProxyKeepsSecureOverHTTPS(t *testing.T) {
+	target, _ := url.Parse("http://localhost:5050")
+	p := newDashProxy("pgadmin", target, dashProxyTweaks{})
+	for _, tc := range []struct{ proto, want string }{
+		{"https", "pga4_session=abc; Path=/_svc/pgadmin/; Secure; SameSite=None"},
+		{"http", "pga4_session=abc; Path=/_svc/pgadmin/; SameSite=Lax"},
+	} {
+		req := &http.Request{Header: http.Header{}}
+		req.Header.Set("X-Forwarded-Proto", tc.proto)
+		resp := &http.Response{Header: http.Header{}, Request: req}
+		resp.Header.Set("Set-Cookie", "pga4_session=abc; Path=/; Secure; SameSite=None")
+		if err := p.ModifyResponse(resp); err != nil {
+			t.Fatalf("ModifyResponse: %v", err)
+		}
+		if got := resp.Header.Get("Set-Cookie"); got != tc.want {
+			t.Errorf("over %s Set-Cookie = %q, want %q", tc.proto, got, tc.want)
 		}
 	}
 }
@@ -271,5 +330,364 @@ func TestHandleDashProxy_UnknownService404(t *testing.T) {
 	handleDashProxy(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("status = %d, want 404 for an unknown/ineligible service", rec.Code)
+	}
+}
+
+// TestDashProxyDirector_StripsPrefixForUpstreamsThatCannotBeTold covers the
+// upstream that has no setting for its mount path (Solr, the Mercure hub UI).
+// The prefix is removed instead of forwarded, and the target's own base path
+// carries what is left, so a relative-asset UI resolves under the mount.
+func TestDashProxyDirector_StripsPrefixForUpstreamsThatCannotBeTold(t *testing.T) {
+	target, _ := url.Parse("http://localhost:8983/solr/")
+	p := newDashProxy("solr", target, dashProxyTweaks{stripPrefix: true})
+	for _, tc := range []struct{ in, want string }{
+		{"/_svc/solr/", "/solr/"},
+		{"/_svc/solr/css/angular/common.css", "/solr/css/angular/common.css"},
+		{"/_svc/solr/admin/cores", "/solr/admin/cores"},
+		{"/_svc/solr", "/solr/"},
+	} {
+		req := httptest.NewRequest("GET", "http://lerd.localhost"+tc.in, nil)
+		p.Director(req)
+		if req.URL.Path != tc.want {
+			t.Errorf("%s -> %q, want %q", tc.in, req.URL.Path, tc.want)
+		}
+	}
+}
+
+func TestDashProxyDirector_KeepsQueryWhenStripping(t *testing.T) {
+	target, _ := url.Parse("http://localhost:8983/solr/")
+	p := newDashProxy("solr", target, dashProxyTweaks{stripPrefix: true})
+	req := httptest.NewRequest("GET", "http://lerd.localhost/_svc/solr/admin/cores?action=STATUS", nil)
+	p.Director(req)
+	if req.URL.RawQuery != "action=STATUS" {
+		t.Errorf("RawQuery = %q, want action=STATUS", req.URL.RawQuery)
+	}
+}
+
+// A redirect from a stripping upstream names its own base path, which the
+// browser would resolve outside the mount.
+func TestRewriteLocation_StripsUpstreamBasePath(t *testing.T) {
+	got := rewriteLocationFrom("/solr/admin/", "localhost:8983", "/_svc/solr", "/solr/")
+	if got != "/_svc/solr/admin/" {
+		t.Errorf("Location = %q, want /_svc/solr/admin/", got)
+	}
+}
+
+// A preset that only asks for the stripping mode must still be proxied, or the
+// dashboard opens at a path its upstream does not serve.
+func TestDashProxyEligible_StripOnlyPreset(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", dir)
+	presets := filepath.Join(dir, "lerd", "service-presets")
+	if err := os.MkdirAll(presets, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	yaml := "name: solr\nimage: x\ndashboard: http://localhost:8983/solr/\ndashboard_proxy_strip: true\n"
+	if err := os.WriteFile(filepath.Join(presets, "solr.yaml"), []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svc := &config.CustomService{Name: "solr", Dashboard: "http://localhost:8983/solr/", Preset: "solr"}
+	if !dashProxyEligible(svc) {
+		t.Error("dashboard_proxy_strip must be enough to route through the proxy")
+	}
+	if !config.DashboardProxyStrips(svc) {
+		t.Error("the stripping mode must be read back from the preset")
+	}
+}
+
+// A page that cannot be told where it is mounted still asks for its assets at
+// the origin root, which on the shared lerd-ui origin is lerd's own.
+func TestRebaseDashboardHTML(t *testing.T) {
+	const page = `<html><head><link rel=stylesheet href="/dist/app.css"><script src="/dist/app.js"></script>` +
+		`<link rel=icon href="//cdn.example/x.svg"><a href="reports/1">rel</a></head>` +
+		`<body><div id="app" data-webroot="/"></div></body></html>`
+	resp := &http.Response{
+		Header: http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
+		Body:   io.NopCloser(strings.NewReader(page)),
+	}
+	if err := rebaseDashboardHTML(resp, "/_svc/mailpit", []string{"data-webroot"}); err != nil {
+		t.Fatalf("rebase: %v", err)
+	}
+	out, _ := io.ReadAll(resp.Body)
+	got := string(out)
+	for _, want := range []string{
+		`href="/_svc/mailpit/dist/app.css"`,
+		`src="/_svc/mailpit/dist/app.js"`,
+		`data-webroot="/_svc/mailpit/"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %s in %s", want, got)
+		}
+	}
+	// Another origin's URL and a relative link are not ours to move.
+	if !strings.Contains(got, `href="//cdn.example/x.svg"`) {
+		t.Errorf("protocol-relative URL rebased: %s", got)
+	}
+	if !strings.Contains(got, `href="reports/1"`) {
+		t.Errorf("relative link rebased: %s", got)
+	}
+	if resp.Header.Get("Content-Length") != strconv.Itoa(len(got)) {
+		t.Errorf("Content-Length %q, body %d", resp.Header.Get("Content-Length"), len(got))
+	}
+}
+
+func TestRebaseDashboardHTMLSkipsNonHTML(t *testing.T) {
+	resp := &http.Response{
+		Header: http.Header{"Content-Type": []string{"application/json"}},
+		Body:   io.NopCloser(strings.NewReader(`{"href":"/api/v1"}`)),
+	}
+	if err := rebaseDashboardHTML(resp, "/_svc/mailpit", nil); err != nil {
+		t.Fatalf("rebase: %v", err)
+	}
+	out, _ := io.ReadAll(resp.Body)
+	if string(out) != `{"href":"/api/v1"}` {
+		t.Errorf("JSON body rewritten: %s", out)
+	}
+}
+
+// Mailpit is part of the default stack, so it has no service file; the proxy has
+// to recognise it from the preset alone or the overlay embeds nothing.
+func TestDefaultServiceIsProxyEligible(t *testing.T) {
+	svc := config.DefaultPresetService("mailpit")
+	if svc == nil {
+		t.Fatal("no synthesised service for mailpit")
+	}
+	if !dashProxyEligible(svc) {
+		t.Error("mailpit not eligible for the same-origin proxy")
+	}
+	tw := dashProxyTweaksFor(svc)
+	if !tw.stripPrefix {
+		t.Error("mailpit should be served by stripping the mount prefix")
+	}
+	if len(tw.rebaseAttrs) == 0 {
+		t.Error("mailpit should rebase the base path it hands its own router")
+	}
+	if config.DefaultPresetService("mysql") != nil && config.DashboardProxied(config.DefaultPresetService("mysql")) {
+		t.Error("a service with no dashboard should not be proxied")
+	}
+}
+
+// An app that builds its API URLs from the origin it is served at reaches lerd's
+// own root under the mount, which rebasing cannot fix: the URL does not exist
+// until a script computes it.
+func TestDashboardRerouteScript(t *testing.T) {
+	svc := config.DefaultPresetService("meilisearch")
+	if svc == nil {
+		t.Fatal("no synthesised service for meilisearch")
+	}
+	tw := dashProxyTweaksFor(svc)
+	if !tw.stripPrefix {
+		t.Error("meilisearch should be served by stripping the mount prefix")
+	}
+	if !strings.Contains(tw.bootstrap, "/_svc/meilisearch") {
+		t.Errorf("reroute script missing the mount: %q", tw.bootstrap)
+	}
+	for _, want := range []string{"window.fetch", "XMLHttpRequest.prototype.open"} {
+		if !strings.Contains(tw.bootstrap, want) {
+			t.Errorf("reroute script does not wrap %s", want)
+		}
+	}
+}
+
+// A dashboard served where its own build expects is matched by path rather than
+// registered on the mux, so a service installed while lerd-ui runs is served
+// without a restart.
+func TestDashMountFor(t *testing.T) {
+	svc, mount := dashMountFor("/rustfs/console/browser/")
+	if svc == nil || svc.Name != "rustfs" {
+		t.Fatalf("dashMountFor = %v, want rustfs", svc)
+	}
+	if mount != "/rustfs/console/" {
+		t.Errorf("mount = %q, want /rustfs/console/", mount)
+	}
+	if got, _ := dashMountFor("/api/services"); got != nil {
+		t.Errorf("lerd's own path claimed by %s", got.Name)
+	}
+	if got, _ := dashMountFor("/rustfs/console"); got == nil {
+		t.Error("the mount root without its slash should still be served")
+	}
+}
+
+// The mount answers at the upstream's own path, so cookies and redirects are
+// scoped there and the browser's Host is forwarded for the signature to hold.
+func TestDashMountTweaks(t *testing.T) {
+	svc := config.DefaultPresetService("rustfs")
+	tw := dashProxyTweaksFor(svc)
+	if !tw.keepHost {
+		t.Error("rustfs signs its requests; the Host must be forwarded as it arrived")
+	}
+	if !strings.Contains(tw.bootstrap, "#accessKey") {
+		t.Error("the login form is not filled in")
+	}
+	if !strings.Contains(tw.bootstrap, "/rustfs/console/") {
+		t.Error("the reroute does not leave the console's own path alone")
+	}
+}
+
+func TestWithDashboardMountsPassesOtherPaths(t *testing.T) {
+	served := false
+	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { served = true })
+	rec := httptest.NewRecorder()
+	withDashboardMounts(next).ServeHTTP(rec, httptest.NewRequest("GET", "/api/services", nil))
+	if !served {
+		t.Error("a path no dashboard claims should reach the rest of lerd-ui")
+	}
+}
+
+// pgAdmin hands its own inline scripts a nonce and refuses every other one, so
+// what lerd injects has to carry the same one to run at all.
+func TestWithScriptNonceCarriesThePagesOwn(t *testing.T) {
+	csp := "default-src 'self'; script-src 'self' 'nonce-Ab3-_x=' 'unsafe-eval'"
+	got := withScriptNonce("<script>a()</script><script>b()</script>", csp)
+	if want := `<script nonce="Ab3-_x=">a()</script><script nonce="Ab3-_x=">b()</script>`; got != want {
+		t.Errorf("withScriptNonce = %q, want %q", got, want)
+	}
+	// A page with no policy of its own is left exactly as it is.
+	if got := withScriptNonce("<script>a()</script>", ""); got != "<script>a()</script>" {
+		t.Errorf("withScriptNonce with no policy = %q", got)
+	}
+}
+
+// A preset can change under a lerd-ui that is already running, the store
+// shipping without a release, so the proxy a service is served through has to be
+// rebuilt when what it injects changes rather than served from the first one.
+func TestDashProxyCacheFollowsTheTweaks(t *testing.T) {
+	target, err := url.Parse("http://localhost:9999/")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	plain := dashProxyTweaks{}
+	withScript := dashProxyTweaks{bootstrap: "<script>lerd()</script>"}
+	if dashProxyFor("svc", target, plain) == dashProxyFor("svc", target, withScript) {
+		t.Error("a preset that started asking for a script is still served the proxy that had none")
+	}
+	// The same tweaks are still the same proxy, or every request builds one.
+	if dashProxyFor("svc", target, plain) != dashProxyFor("svc", target, plain) {
+		t.Error("unchanged tweaks rebuilt the proxy instead of reusing it")
+	}
+	// Two services that ask for nothing are still two proxies, one per upstream.
+	if dashProxyFor("svc", target, plain) == dashProxyFor("other", target, plain) {
+		t.Error("two services share one proxy")
+	}
+}
+
+// A dashboard learns its language from Accept-Language, which is the browser's,
+// so a language picked in lerd itself travels in a cookie and the proxy states
+// it upstream instead.
+func TestDashProxyDirector_SpeaksTheLanguageChosenInLerd(t *testing.T) {
+	target, _ := url.Parse("http://localhost:8082")
+	p := newDashProxy("adminer", target, dashProxyTweaks{})
+
+	req := httptest.NewRequest("GET", "http://lerd.localhost/_svc/adminer/", nil)
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.AddCookie(&http.Cookie{Name: dashLocaleCookie, Value: "ro"})
+	p.Director(req)
+	if got := req.Header.Get("Accept-Language"); got != "ro,en;q=0.5" {
+		t.Errorf("Accept-Language = %q, want the lerd choice first", got)
+	}
+
+	// Without a choice the browser's own preference goes through untouched.
+	req = httptest.NewRequest("GET", "http://lerd.localhost/_svc/adminer/", nil)
+	req.Header.Set("Accept-Language", "de-DE,de;q=0.9")
+	p.Director(req)
+	if got := req.Header.Get("Accept-Language"); got != "de-DE,de;q=0.9" {
+		t.Errorf("Accept-Language = %q, want the browser's unchanged", got)
+	}
+
+	// The cookie is client input, so anything that is not a language tag is
+	// ignored rather than written into a header.
+	req = httptest.NewRequest("GET", "http://lerd.localhost/_svc/adminer/", nil)
+	req.Header.Set("Accept-Language", "fr")
+	req.AddCookie(&http.Cookie{Name: dashLocaleCookie, Value: "ro,x;q=9"})
+	p.Director(req)
+	if got := req.Header.Get("Accept-Language"); got != "fr" {
+		t.Errorf("Accept-Language = %q, want a malformed cookie ignored", got)
+	}
+}
+
+// A dashboard that remembers its own language in a cookie (phpMyAdmin's
+// pma_lang) would keep it over Accept-Language, so while lerd names a language
+// the preset's cookie is held back and every other cookie goes through.
+func TestDashProxyDirector_HoldsBackTheDashboardsOwnLanguageCookie(t *testing.T) {
+	target, _ := url.Parse("http://localhost:8080")
+	p := newDashProxy("phpmyadmin", target, dashProxyTweaks{localeCookies: []string{"pma_lang", "pma_lang_https"}})
+
+	req := httptest.NewRequest("GET", "http://lerd.localhost/_svc/phpmyadmin/", nil)
+	req.AddCookie(&http.Cookie{Name: dashLocaleCookie, Value: "de"})
+	req.AddCookie(&http.Cookie{Name: "pma_lang", Value: "en"})
+	req.AddCookie(&http.Cookie{Name: "phpMyAdmin", Value: "sess"})
+	p.Director(req)
+	if _, err := req.Cookie("pma_lang"); err == nil {
+		t.Error("pma_lang forwarded, phpMyAdmin would stay on its old language")
+	}
+	if c, err := req.Cookie("phpMyAdmin"); err != nil || c.Value != "sess" {
+		t.Errorf("session cookie lost: %v", err)
+	}
+
+	// With no language chosen in lerd, the dashboard keeps its own.
+	req = httptest.NewRequest("GET", "http://lerd.localhost/_svc/phpmyadmin/", nil)
+	req.AddCookie(&http.Cookie{Name: "pma_lang", Value: "en"})
+	p.Director(req)
+	if _, err := req.Cookie("pma_lang"); err != nil {
+		t.Error("pma_lang dropped although lerd named no language")
+	}
+}
+
+// Mailpit refuses an API call or websocket whose Origin host differs from the
+// Host it receives, so the dashboard's own origin has to reach it unchanged.
+func TestMailpitProxyPassesSameOriginCheck(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, err := url.Parse(r.Header.Get("Origin"))
+		if err != nil || u.Host != r.Host {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+
+	svc := config.DefaultPresetService("mailpit")
+	p := newDashProxy("mailpit", target, dashProxyTweaksFor(svc))
+	req := httptest.NewRequest("DELETE", "https://lerd.localhost/_svc/mailpit/api/v1/messages", nil)
+	req.Header.Set("Origin", "https://lerd.localhost")
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("mailpit saw a cross-origin request, status %d", rec.Code)
+	}
+}
+
+// A page whose policy carries no nonce, mosparo's script-src 'self' being one,
+// would block the injected scripts outright, so their hashes are allowed instead.
+func TestWithScriptHashesAllowsTheInjectedScripts(t *testing.T) {
+	scripts := "<script>a()</script><script>b()</script>"
+	hash := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+	}
+	got := withScriptHashes("default-src 'none'; script-src 'self'; style-src 'self'", scripts)
+	if want := "default-src 'none'; script-src 'self' " + hash("a()") + " " + hash("b()") + "; style-src 'self'"; got != want {
+		t.Errorf("script-src: got %q, want %q", got, want)
+	}
+	// With no script-src the default-src governs scripts, so it is carried over.
+	got = withScriptHashes("default-src 'self'; img-src *", scripts)
+	if want := "default-src 'self'; img-src *; script-src 'self' " + hash("a()") + " " + hash("b()"); got != want {
+		t.Errorf("default-src: got %q, want %q", got, want)
+	}
+	// A hash would switch 'unsafe-inline' off for the page's own scripts, a nonce
+	// is stamped on the tags instead, and no policy needs nothing.
+	// A nonce on style-src lets no script run, so it is no reason to skip.
+	got = withScriptHashes("script-src 'self' 'sha256-own'; style-src 'self' 'nonce-st'", scripts)
+	if want := "script-src 'self' 'sha256-own' " + hash("a()") + " " + hash("b()") + "; style-src 'self' 'nonce-st'"; got != want {
+		t.Errorf("style nonce: got %q, want %q", got, want)
+	}
+	if got := withScriptNonce("<script>a()</script>", "script-src 'self'; style-src 'nonce-st'"); got != "<script>a()</script>" {
+		t.Errorf("a style nonce was stamped on a script: %q", got)
+	}
+	for _, csp := range []string{"script-src 'self' 'unsafe-inline'", "script-src 'nonce-x'", "img-src *", ""} {
+		if got := withScriptHashes(csp, scripts); got != csp {
+			t.Errorf("withScriptHashes(%q) = %q, want it unchanged", csp, got)
+		}
 	}
 }

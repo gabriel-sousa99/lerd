@@ -98,15 +98,7 @@ func LANShareStart(siteName string) (int, error) {
 	}
 	lanShareMu.Unlock()
 
-	cfg, _ := config.LoadGlobal()
-	httpPort := cfg.Nginx.HTTPPort
-	if httpPort == 0 {
-		httpPort = 80
-	}
-	httpsPort := cfg.Nginx.HTTPSPort
-	if httpsPort == 0 {
-		httpsPort = 443
-	}
+	httpPort, httpsPort := config.NginxPorts()
 
 	srv, err := startLANShareProxy(site.PrimaryDomain(), port, httpPort, httpsPort, site.Secured, reachLAN)
 	if err != nil {
@@ -221,17 +213,7 @@ func RestoreLANShareProxies() {
 	if err != nil {
 		return
 	}
-	cfg, _ := config.LoadGlobal()
-	httpPort := 80
-	httpsPort := 443
-	if cfg != nil {
-		if cfg.Nginx.HTTPPort != 0 {
-			httpPort = cfg.Nginx.HTTPPort
-		}
-		if cfg.Nginx.HTTPSPort != 0 {
-			httpsPort = cfg.Nginx.HTTPSPort
-		}
-	}
+	httpPort, httpsPort := config.NginxPorts()
 	for _, s := range reg.Sites {
 		if !shouldRunLANShareProxy(s) {
 			continue
@@ -416,15 +398,7 @@ func LANShareStartWorktree(siteName, branch string) (int, error) {
 	}
 	lanShareMu.Unlock()
 
-	cfg, _ := config.LoadGlobal()
-	httpPort := cfg.Nginx.HTTPPort
-	if httpPort == 0 {
-		httpPort = 80
-	}
-	httpsPort := cfg.Nginx.HTTPSPort
-	if httpsPort == 0 {
-		httpsPort = 443
-	}
+	httpPort, httpsPort := config.NginxPorts()
 
 	srv, err := startLANShareProxy(worktreeDomain, port, httpPort, httpsPort, site.Secured, reachLAN)
 	if err != nil {
@@ -569,6 +543,16 @@ func startLANShareProxy(domain string, port, httpPort, httpsPort int, secured bo
 			loc = strings.ReplaceAll(loc, "http://"+domain, scheme+"://"+lanHost)
 			loc = strings.ReplaceAll(loc, "https://"+lanHost, scheme+"://"+lanHost)
 			resp.Header.Set("Location", loc)
+		}
+		// Frameworks send asset preloads as Link headers, several URLs per
+		// value, and a dev server URL carries the .test origin.
+		for i, v := range resp.Header.Values("Link") {
+			rewritten, advertised := rewriteLANShareBody([]byte(v), domain, lanHost, reach)
+			handler.allowVitePorts(advertised)
+			resp.Header["Link"][i] = string(rewritten)
+		}
+		if scheme == "http" {
+			dropSecureCookieFlag(resp.Header)
 		}
 
 		ct := resp.Header.Get("Content-Type")
@@ -1021,16 +1005,22 @@ func PrintLANShareQR(rawURL string) {
 // through the share proxy's Vite prefix so LAN devices can reach them.
 func rewriteLANShareBody(body []byte, domain, lanHost string, reach shareReach) ([]byte, []int) {
 	scheme := reach.scheme()
-	body = bytes.ReplaceAll(body, []byte("https://"+domain), []byte(scheme+"://"+lanHost))
-	body = bytes.ReplaceAll(body, []byte("http://"+domain), []byte(scheme+"://"+lanHost))
+	// json_encode escapes slashes, so Ziggy routes and Inertia payloads carry
+	// every URL as https:\/\/host and each pass runs on that form too.
+	replace := func(from, to string) {
+		body = bytes.ReplaceAll(body, []byte(from), []byte(to))
+		body = bytes.ReplaceAll(body, []byte(escapeSlashes(from)), []byte(escapeSlashes(to)))
+	}
+	replace("https://"+domain, scheme+"://"+lanHost)
+	replace("http://"+domain, scheme+"://"+lanHost)
 	if reach == reachLAN {
-		body = bytes.ReplaceAll(body, []byte("https://"+lanHost), []byte("http://"+lanHost))
+		replace("https://"+lanHost, "http://"+lanHost)
 	}
 	if lanIP, _, err := net.SplitHostPort(lanHost); err == nil && lanIP != "" {
 		// Terminator class covers HTML/JS quotes, JSON terminators, plus
-		// `)` for CSS url(...) and `;` for CSS rules.
-		re := regexp.MustCompile(`https?://` + regexp.QuoteMeta(lanIP) + `(?::\d+)?([/"'<>?#;)\s])`)
-		body = re.ReplaceAll(body, []byte(scheme+"://"+lanHost+"$1"))
+		// `)` for CSS url(...), `;` for CSS rules and `\` for an escaped path.
+		re := regexp.MustCompile(`https?:(//|\\/\\/)` + regexp.QuoteMeta(lanIP) + `(?::\d+)?([/"'<>?#;)\s\\])`)
+		body = re.ReplaceAll(body, []byte(scheme+":${1}"+lanHost+"${2}"))
 	}
 	// Only a LAN audience can be pointed back at this machine's loopback ports;
 	// a public share must not advertise a route to them.
@@ -1039,6 +1029,29 @@ func rewriteLANShareBody(body []byte, domain, lanHost string, reach shareReach) 
 	}
 	return body, nil
 }
+
+// dropSecureCookieFlag strips secure from every cookie a secured site sets, since
+// a browser on a plain-HTTP share never stores one and each form post then fails
+// its CSRF check. SameSite=None is only accepted with secure, so it becomes Lax.
+func dropSecureCookieFlag(h http.Header) {
+	cookies := h.Values("Set-Cookie")
+	for i, c := range cookies {
+		attrs := strings.Split(c, ";")
+		kept := attrs[:1]
+		for _, a := range attrs[1:] {
+			switch strings.ToLower(strings.TrimSpace(a)) {
+			case "secure":
+				continue
+			case "samesite=none":
+				a = " SameSite=Lax"
+			}
+			kept = append(kept, a)
+		}
+		cookies[i] = strings.Join(kept, ";")
+	}
+}
+
+func escapeSlashes(s string) string { return strings.ReplaceAll(s, "/", `\/`) }
 
 // loopbackViteURLRe matches http(s)://<loopback>:<port> URLs that leaked into
 // a response body. The first capture is the port, the second is the URL
@@ -1117,6 +1130,14 @@ func rewriteLoopbackViteURLs(body []byte, lanHost string) ([]byte, []int) {
 	return body, ports
 }
 
+// serviceDomainURLRe matches a URL on a service's own domain in both forms,
+// with the terminators of the loopback patterns, so rewriting it to the
+// loopback port the service is published on hands it to rewriteLoopbackURLs.
+func serviceDomainURLRe(domain string) *regexp.Regexp {
+	d := regexp.QuoteMeta(domain)
+	return regexp.MustCompile(`https?:(?:(//)` + d + `([/"'<>?#;)\s])|(\\/\\/)` + d + `(\\/|["'<>&]))`)
+}
+
 func LANShareURL(lanPort int) string {
 	if lanPort == 0 {
 		return ""
@@ -1126,4 +1147,27 @@ func LANShareURL(lanPort int) string {
 		return ""
 	}
 	return fmt.Sprintf("http://%s:%d", ip, lanPort)
+}
+
+// rewriteLoopbackURLs points the loopback URLs whose port the share forwards
+// at origin's vitePrefix, in the plain form and in the JSON-escaped `http:\/\/`
+// one that Inertia.js data-page payloads carry.
+func rewriteLoopbackURLs(body []byte, origin string, forwards func(port string) bool) []byte {
+	for _, f := range []struct {
+		re     *regexp.Regexp
+		escape func(string) string
+	}{
+		{loopbackViteURLRe, func(s string) string { return s }},
+		{loopbackViteURLEscRe, escapeSlashes},
+	} {
+		body = f.re.ReplaceAllFunc(body, func(match []byte) []byte {
+			sub := f.re.FindSubmatch(match)
+			port, term := string(sub[1]), sub[2]
+			if !forwards(port) {
+				return match
+			}
+			return append([]byte(f.escape(origin+vitePrefix)+port), term...)
+		})
+	}
+	return body
 }

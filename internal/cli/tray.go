@@ -5,6 +5,7 @@ import (
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/services"
 	lerdSystemd "github.com/gabriel-sousa99/lerd/internal/systemd"
 	"github.com/gabriel-sousa99/lerd/internal/tray"
@@ -22,7 +23,7 @@ func NewTrayCmd() *cobra.Command {
 			return tray.Run(mono)
 		},
 	}
-	cmd.Flags().BoolVar(&mono, "mono", false, "Use a monochrome template icon (OS recolors it); default is the colour icon that flips white/red with lerd state")
+	cmd.Flags().BoolVar(&mono, "mono", false, "Draw a plain white single-colour icon in place of the default (kept for existing launch agents)")
 	cmd.AddCommand(newTrayIconCmd(), newTrayOnCmd(), newTrayOffCmd())
 	return cmd
 }
@@ -75,8 +76,8 @@ func ApplyTray(enabled bool) (bool, error) {
 		return changed, nil
 	}
 	// Re-enabling only makes sense where the unit would have been enabled in the
-	// first place: autostart on, and an appindicator library actually present.
-	if lerdSystemd.IsAutostartEnabled() && len(tray.MissingLibs(tray.HelperPath())) == 0 {
+	// first place: autostart on, and a helper that can actually run.
+	if lerdSystemd.IsAutostartEnabled() && tray.Unavailable(tray.HelperPath()) == "" {
 		_ = services.Mgr.Enable("lerd-tray")
 	}
 	return changed, launchTray()
@@ -98,10 +99,26 @@ func setTrayPreference(enabled bool) (bool, error) {
 	return true, nil
 }
 
+// healArmedTrayUnit disarms a tray unit left enabled while the preference is
+// off, reporting whether it had to. The desktop session starts an armed unit at
+// login without consulting the preference, so the two coming apart, which a
+// restored config or an older build can do, brings the tray back on every boot
+// with nothing in the settings to explain it.
+func healArmedTrayUnit() bool {
+	if trayEnabled() || !services.Mgr.IsEnabled("lerd-tray") {
+		return false
+	}
+	disableTrayUnit()
+	return true
+}
+
 // trayEnabled reports the configured preference for the start and install
 // paths. A config that will not load keeps the tray, so a broken file never
 // silently removes a surface the user expects.
 func trayEnabled() bool {
+	if !platform.Current.TrayHost {
+		return false
+	}
 	cfg, err := config.LoadGlobal()
 	return err != nil || cfg.IsTrayEnabled()
 }
@@ -113,18 +130,19 @@ func trayStateWord(enabled bool) string {
 	return "off"
 }
 
-// newTrayIconCmd chooses between the theme-adaptive running icon and the
-// always-visible high-contrast one, for panels where light/dark detection
+// newTrayIconCmd chooses between the default icons and the always-visible
+// high-contrast ones, for panels where light/dark detection
 // guesses wrong (mixed themes like KDE Breeze Twilight).
 func newTrayIconCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "icon [default|high-contrast]",
-		Short: "Choose the tray running-icon style",
-		Long: `Choose how the running tray icon is drawn.
+		Short: "Choose the tray icon style",
+		Long: `Choose how the tray icon is drawn.
 
-default        theme-adaptive, white on dark panels and dark on light ones
-high-contrast  a single green icon that stays visible on any panel, including
-               mixed themes like KDE Breeze Twilight where detection guesses wrong
+default        the platform's own look, slashed while stopped: a template icon the macOS
+               menu bar recolours, light on dark panels and dark on light ones elsewhere
+high-contrast  green while running and red while stopped, visible on any panel,
+               including mixed themes like KDE Breeze Twilight where detection guesses wrong
 
 Run with no argument to print the current style.`,
 		ValidArgs: []string{"default", "high-contrast"},

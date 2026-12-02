@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 )
 
@@ -191,5 +192,80 @@ func TestNewDumpCmd_HasExpectedSubcommands(t *testing.T) {
 	}
 	if len(missing) > 0 {
 		t.Errorf("missing subcommand(s) %s", strings.Join(missing, ", "))
+	}
+}
+
+// Setting the buffer stores it in range and tells a running lerd-ui, which
+// resizes in place.
+func TestRunDumpBuffer_StoresTheSizeAndPingsUI(t *testing.T) {
+	withTempXDG(t)
+	withShortDataDir(t)
+	seen := fakeUISocket(t)
+	if err := runDumpBuffer([]string{"50000"}); err != nil {
+		t.Fatalf("runDumpBuffer: %v", err)
+	}
+	if cfg, _ := config.LoadGlobal(); cfg.DumpsBuffer() != config.MaxDumpsBuffer {
+		t.Errorf("stored = %d, want the ceiling", cfg.DumpsBuffer())
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if p := seen.Load(); p != nil && *p == "/api/dumps/notify-changed" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("did not ping lerd-ui")
+}
+
+func TestRunDumpBuffer_RefusesWhatIsNotANumber(t *testing.T) {
+	withTempXDG(t)
+	if err := runDumpBuffer([]string{"lots"}); err == nil {
+		t.Fatal("want an error for a size that is not a number")
+	}
+}
+
+// macOS reaches lerd-ui over TCP loopback, where the CSRF gate rejects a POST
+// without the header, so `lerd dump clear` answered 403 there.
+func TestRunDumpClear_SendsCSRFHeaderOverTCP(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	prevDial := uiClientDial
+	uiClientDial = func() (string, string) { return "tcp", ln.Addr().String() }
+	t.Cleanup(func() { uiClientDial = prevDial })
+	var header atomic.Pointer[string]
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := r.Header.Get("X-Lerd-CSRF")
+		header.Store(&h)
+		if h == "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	if err := runDumpClear(); err != nil {
+		t.Fatalf("runDumpClear: %v", err)
+	}
+	if got := header.Load(); got == nil || *got == "" {
+		t.Fatal("POST /api/dumps/clear went out without X-Lerd-CSRF")
+	}
+}
+
+func TestDumpListener_FollowsThePlatform(t *testing.T) {
+	withTempXDG(t)
+	saved := platform.Current
+	t.Cleanup(func() { platform.Current = saved })
+
+	platform.Current.UsesMachineVM = true
+	if got := dumpListener(); got != "tcp:127.0.0.1:"+config.DumpsTCPPort {
+		t.Errorf("macOS listener = %q", got)
+	}
+	platform.Current.UsesMachineVM = false
+	if got := dumpListener(); got != "unix:"+config.DumpsSocketPath() {
+		t.Errorf("linux listener = %q", got)
 	}
 }

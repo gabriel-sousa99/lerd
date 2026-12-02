@@ -56,7 +56,7 @@
       options={options}
       onchange={(v) => (selected = v)}
     />
-    <p class="text-[11px] text-gray-400 dark:text-gray-500">
+    <p class="text-[11px] text-gray-500 dark:text-gray-400">
       {m.worktreeDb_cloningHint()}
     </p>
   </div>
@@ -69,7 +69,7 @@
     <button
       type="button"
       onclick={confirm}
-      class="text-xs px-3 py-1.5 rounded-sm bg-lerd-red hover:bg-lerd-redhov text-white transition-colors"
+      class="text-xs px-3 py-1.5 rounded-sm bg-lerd-red hover:bg-lerd-redhov text-lerd-onred transition-colors"
     >{m.worktreeDb_isolateAction()}</button>
   {/snippet}
 </Modal>

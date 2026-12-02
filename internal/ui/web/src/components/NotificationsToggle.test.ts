@@ -12,6 +12,10 @@ const allKinds: Record<NotifyKind, boolean> = {
   update_available: true,
   nplusone: true,
   dump: false,
+  message: true,
+  plugin_failed: true,
+  plugin_message: true,
+  job_failed: true,
   slow_route: false
 };
 

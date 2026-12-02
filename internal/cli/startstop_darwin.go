@@ -394,7 +394,9 @@ func startPodmanMachineIfNeeded() error {
 					}
 					reason := strings.Join(parts, " and ")
 					feedback.Line(fmt.Sprintf("Stopping Podman Machine to %s…", reason))
-					_ = runMachineStreaming(machineStopTimeout, "machine", "stop", m.name)
+					if err := stopMachineAndWait(m.name, 2*time.Minute); err != nil {
+						feedback.Warn("%v", err)
+					}
 				}
 				if needsRootful {
 					feedback.Line("Enabling rootful mode for Podman Machine (required for ports 80/443)…")
@@ -408,7 +410,7 @@ func startPodmanMachineIfNeeded() error {
 				if needsMemory {
 					if hostGiB > 0 && hostGiB <= 8 {
 						feedback.Line(fmt.Sprintf("Host has %d GB RAM; setting Podman Machine to %d MB (tight but workable)…", hostGiB, targetMemoryMiB))
-						feedback.Note("If sites slow down under load, run: podman machine set --memory 4096")
+						feedback.Note("If the VM runs out of memory, run: lerd machine memory 4")
 					} else {
 						feedback.Line(fmt.Sprintf("Setting Podman Machine memory to %d MB…", targetMemoryMiB))
 					}
@@ -460,11 +462,7 @@ func startPodmanMachineIfNeeded() error {
 // fails we stop with an actionable message instead of letting every later
 // podman command cascade into confusing "exit status 125" errors.
 func startPodmanMachineWithRetry() error {
-	run := func() error {
-		return runMachineStreaming(machineStartTimeout, "machine", "start")
-	}
-
-	err := run()
+	err := startMachine()
 	if err == nil {
 		return nil
 	}
@@ -483,7 +481,7 @@ func startPodmanMachineWithRetry() error {
 	// fully exit and release the SSH port it grabbed. Retrying instantly can
 	// race that release; a short pause lets podman reassign the port cleanly.
 	time.Sleep(3 * time.Second)
-	err = run()
+	err = startMachine()
 	if err == nil {
 		return nil
 	}
@@ -502,3 +500,6 @@ func startPodmanMachineWithRetry() error {
 func machineAlreadyUsable() bool {
 	return podman.Cmd("ps", "-q").Run() == nil
 }
+
+// traySessionAvailable is always true on macOS, where a login is the session.
+func traySessionAvailable() bool { return true }

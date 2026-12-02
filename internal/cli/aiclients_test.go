@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/gabriel-sousa99/lerd/internal/hostbin"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	toml "github.com/pelletier/go-toml/v2"
 )
 
@@ -22,8 +23,28 @@ import (
 func TestMain(m *testing.M) {
 	claudeAvailable = func() bool { return false }
 	claudeMCP = func(args ...string) ([]byte, error) { return nil, nil }
+	claudePlugin = func(args ...string) ([]byte, error) { return nil, nil }
 	hostbin.ExtraDirs = func() []string { return nil }
-	os.Exit(m.Run())
+	// A test must never ask the machine's own watcher to start its services.
+	askWatcherToEnsure = func(string, func()) (bool, error) { return false, nil }
+	// A developer running Claude Code under another profile would otherwise
+	// have the global skill tests write into that real profile.
+	os.Unsetenv("CLAUDE_CONFIG_DIR")
+	// Nor install Node through the machine's own version manager.
+	managesNodeFn = func() bool { return false }
+	platform.Current.TrayHost = true
+	// Inside WSL the enable-global path would otherwise write the real Windows profile.
+	platform.Current.WindowsSide = false
+	// Securing a site generates a CA when none is there, and on macOS the
+	// default CAROOT ignores the XDG vars the tests redirect.
+	caroot, err := os.MkdirTemp("", "lerd-test-caroot-*")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("CAROOT", caroot)
+	code := m.Run()
+	os.RemoveAll(caroot)
+	os.Exit(code)
 }
 
 // TestCopilotUsesServersKey verifies the VS Code config quirk: the top-level key

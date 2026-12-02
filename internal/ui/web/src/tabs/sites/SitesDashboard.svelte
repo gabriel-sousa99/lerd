@@ -1,12 +1,14 @@
 <script lang="ts">
   import StatusDot from '$components/StatusDot.svelte';
   import Icon from '$components/Icon.svelte';
-  import EmptyState from '$components/EmptyState.svelte';
+  import SitesEmptyState from '$components/SitesEmptyState.svelte';
   import LoadingRow from '$components/LoadingRow.svelte';
   import DashboardHeader from '$components/DashboardHeader.svelte';
   import DashboardSection from '$components/DashboardSection.svelte';
   import FrameworkMark from '$components/FrameworkMark.svelte';
   import SiteTile from './SiteTile.svelte';
+  import StreamingToggle from '$components/StreamingToggle.svelte';
+  import WorkspaceHideToggle from '$components/WorkspaceHideToggle.svelte';
   import { sites, sitesLoaded, siteWorkerFailing, type Site } from '$stores/sites';
   import { accessMode } from '$stores/accessMode';
   import { status } from '$stores/status';
@@ -48,7 +50,7 @@
   // Active sites grouped by workspace, in the order the config lists them. An
   // empty workspace is hidden here — the sidebar is where those are managed —
   // and the framework stays visible as each tile's badge.
-  function byWorkspace(): Array<{ label: string; sites: Site[] }> {
+  function byWorkspace(): Array<{ label: string; framework?: string; sites: Site[] }> {
     const byName = new Map<string, Site[]>(workspaceNames.map((n) => [n, []]));
     for (const s of active) {
       if (s.workspace && byName.has(s.workspace)) byName.get(s.workspace)!.push(s);
@@ -65,19 +67,22 @@
   );
 </script>
 
-<div class="flex-1 overflow-y-auto">
-  <DashboardHeader title={m.sites_dash_overview()} stats={$sitesLoaded && total > 0 ? summary : undefined} />
+<div class="flex-1 flex flex-col min-h-0">
+  <DashboardHeader title={m.nav_sites()} stats={$sitesLoaded && total > 0 ? summary : undefined} />
 
-  <div class="p-4 space-y-6">
+  <div class="flex-1 min-h-0 overflow-y-auto p-4 space-y-6">
     {#if !$sitesLoaded}
       <LoadingRow />
     {:else if total === 0}
-      <EmptyState title={m.sites_empty()} hint={parkHint} />
+      <SitesEmptyState />
     {:else}
       {#each groups as group (group.label)}
         <DashboardSection label={group.label}>
           {#snippet icon()}
             <FrameworkMark name={group.framework} />
+          {/snippet}
+          {#snippet trailing()}
+            {#if hasWorkspaces}<WorkspaceHideToggle workspace={group.label} />{/if}
           {/snippet}
           {#each group.sites as site (site.domain)}
             <SiteTile {site} />
@@ -115,6 +120,7 @@
 </div>
 
 {#snippet summary()}
+  <StreamingToggle />
   <span class="inline-flex items-center gap-1.5">
     <StatusDot color={running > 0 ? 'green' : 'gray'} />
     {m.dashboard_sites_summary({ running, total })}
@@ -133,6 +139,3 @@
   {/if}
 {/snippet}
 
-{#snippet parkHint()}
-  {@html m.sites_emptyHint({ cmd: '<code class="bg-gray-100 dark:bg-white/5 px-1 rounded-sm">lerd park</code>' })}
-{/snippet}

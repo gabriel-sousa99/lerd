@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1016,3 +1017,41 @@ func humanDur(d time.Duration) string {
 	}
 	return fmt.Sprintf("%.1fs", d.Seconds())
 }
+
+// Ask prints a styled free-text question and returns the trimmed line typed in
+// reply, or "" when it is skipped, stdin hits EOF or nobody is at a terminal.
+func Ask(question string) string {
+	mu.Lock()
+	fmt.Fprintf(target(), "\n%s%s %s ", pad, paint(promptStyle, "?"), question)
+	mu.Unlock()
+
+	if !StdinInteractive() {
+		mu.Lock()
+		fmt.Fprintf(target(), "%s\n", paint(dimStyle, "skipped (not a terminal)"))
+		mu.Unlock()
+		return ""
+	}
+	// One byte at a time, so nothing past the newline is buffered away from
+	// the next prompt.
+	var line []byte
+	b := make([]byte, 1)
+	for {
+		n, err := confirmReader.Read(b)
+		if n == 1 {
+			if b[0] == '\n' {
+				break
+			}
+			line = append(line, b[0])
+		}
+		if err != nil {
+			break
+		}
+	}
+	text := strings.ReplaceAll(string(line), "\t", " ")
+	return strings.TrimSpace(terminalKeys.ReplaceAllString(text, ""))
+}
+
+// terminalKeys matches what a cooked terminal passes through for keys that are
+// not text: arrow and function key escape sequences, and stray control bytes.
+// Tabs are turned into spaces first so they still separate words.
+var terminalKeys = regexp.MustCompile(`\x1b(\[[0-9;?]*[ -/]*[@-~]|O.|.)?|[\x00-\x1f\x7f]`)

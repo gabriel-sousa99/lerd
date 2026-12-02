@@ -8,10 +8,10 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/certs"
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/imagepull"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
 	nodeDet "github.com/gabriel-sousa99/lerd/internal/node"
 	phpDet "github.com/gabriel-sousa99/lerd/internal/php"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 // VersionResult holds the detected and suggested versions for a site.
@@ -131,12 +131,12 @@ func CleanupRelink(path, newName string) bool {
 		return false
 	}
 	for _, existing := range reg.Sites {
-		if existing.Path != path {
+		if !config.SamePath(existing.Path, path) {
 			continue
 		}
 		secured = secured || existing.Secured
 		if existing.Name != newName {
-			_ = nginx.RemoveVhost(existing.PrimaryDomain())
+			_ = webserver.RemoveSite(existing.PrimaryDomain())
 			_ = config.RemoveSite(existing.Name)
 		}
 	}
@@ -175,7 +175,7 @@ func FinishSiteOnly(site config.Site, phpVersion string) error {
 			return fmt.Errorf("securing site: %w", err)
 		}
 	} else {
-		if err := nginx.GenerateVhost(site, phpVersion); err != nil {
+		if err := webserver.ApplySite(site); err != nil {
 			return fmt.Errorf("generating vhost: %w", err)
 		}
 	}
@@ -198,7 +198,7 @@ func PublishLinks(phpVersions []string, names ...string) error {
 	}
 	_ = podman.WriteContainerHosts()
 
-	if err := nginx.ReloadWithRetry(10 * time.Second); err != nil {
+	if err := webserver.ReloadWithRetry(10 * time.Second); err != nil {
 		return fmt.Errorf("nginx reload: %w", err)
 	}
 
@@ -274,14 +274,14 @@ func FinishFrankenPHPLink(site config.Site) error {
 			return fmt.Errorf("securing site: %w", err)
 		}
 	} else {
-		if err := nginx.GenerateFrankenPHPVhost(site); err != nil {
+		if err := webserver.ApplySite(site); err != nil {
 			return fmt.Errorf("generating FrankenPHP vhost: %w", err)
 		}
 	}
 
 	_ = podman.WriteContainerHosts()
 
-	if err := nginx.ReloadWithRetry(10 * time.Second); err != nil {
+	if err := webserver.ReloadWithRetry(10 * time.Second); err != nil {
 		return fmt.Errorf("nginx reload: %w", err)
 	}
 
@@ -312,6 +312,7 @@ var (
 // changed below the FrankenPHP minimum, mirrored here so the UI and MCP never
 // silently upgrade PHP behind the user's back. The passed site is mutated to FPM.
 func DemoteFrankenPHPToFPM(site *config.Site) error {
+	wasNative := site.IsNative()
 	var workers []string
 	if StopRuntimeWorkers != nil {
 		workers = StopRuntimeWorkers(site)
@@ -325,16 +326,17 @@ func DemoteFrankenPHPToFPM(site *config.Site) error {
 		return fmt.Errorf("updating site registry: %w", err)
 	}
 	_ = config.SetProjectRuntime(site.Path, "", false)
+	SyncEnvAfterRuntimeSwitch(site, wasNative)
 
 	if site.Secured {
 		if err := certs.SecureSite(*site); err != nil {
 			return fmt.Errorf("regenerating SSL vhost: %w", err)
 		}
-	} else if err := nginx.GenerateVhost(*site, site.PHPVersion); err != nil {
+	} else if err := webserver.ApplySite(*site); err != nil {
 		return fmt.Errorf("regenerating vhost: %w", err)
 	}
 
-	if err := nginx.ReloadWithRetry(10 * time.Second); err != nil {
+	if err := webserver.ReloadWithRetry(10 * time.Second); err != nil {
 		return fmt.Errorf("nginx reload: %w", err)
 	}
 
@@ -376,12 +378,12 @@ func FinishCustomFPMLink(site config.Site, containerCfg *config.ContainerConfig)
 		if err := certs.SecureSite(site); err != nil {
 			return fmt.Errorf("securing site: %w", err)
 		}
-	} else if err := nginx.GenerateVhost(site, site.PHPVersion); err != nil {
+	} else if err := webserver.ApplySite(site); err != nil {
 		return fmt.Errorf("generating vhost: %w", err)
 	}
 
 	_ = podman.WriteContainerHosts()
-	if err := nginx.ReloadWithRetry(10 * time.Second); err != nil {
+	if err := webserver.ReloadWithRetry(10 * time.Second); err != nil {
 		return fmt.Errorf("nginx reload: %w", err)
 	}
 	if podman.AfterUnitChange != nil {
@@ -403,12 +405,12 @@ func FinishHostProxyLink(site config.Site) error {
 			return fmt.Errorf("securing site: %w", err)
 		}
 	} else {
-		if err := nginx.GenerateHostProxyVhost(site); err != nil {
+		if err := webserver.ApplySite(site); err != nil {
 			return fmt.Errorf("generating host-proxy vhost: %w", err)
 		}
 	}
 
-	if err := nginx.ReloadWithRetry(10 * time.Second); err != nil {
+	if err := webserver.ReloadWithRetry(10 * time.Second); err != nil {
 		return fmt.Errorf("nginx reload: %w", err)
 	}
 
@@ -419,17 +421,25 @@ func FinishHostProxyLink(site config.Site) error {
 	return nil
 }
 
+// runCustomContainer starts the site's container, restarting a running one when
+// its image was just rebuilt: a start would leave it on the old image.
+func runCustomContainer(siteName string, rebuilt bool) error {
+	unit := podman.CustomContainerName(siteName)
+	if rebuilt {
+		if status, err := podman.UnitStatus(unit); err == nil && status == "active" {
+			return podman.RestartUnit(unit)
+		}
+	}
+	return podman.StartUnit(unit)
+}
+
 // FinishCustomLink performs the post-registration steps for a custom container
 // site: build the image, write a dedicated quadlet, generate a proxy vhost,
 // update container hosts, and reload nginx.
 func FinishCustomLink(site config.Site, containerCfg *config.ContainerConfig) error {
-	if podman.CustomImageUpToDate(site.Name, site.Path, containerCfg) {
-		fmt.Println("Container image up to date, skipping build.")
-	} else {
-		if err := podman.BuildCustomImage(site.Name, site.Path, containerCfg); err != nil {
-			return fmt.Errorf("building custom image: %w", err)
-		}
-		podman.StoreContainerfileHash(site.Name, site.Path, containerCfg)
+	rebuilt, err := podman.EnsureCustomImage(site.Name, site.Path, containerCfg)
+	if err != nil {
+		return fmt.Errorf("building custom image: %w", err)
 	}
 
 	// Pre-create the shared hosts file before writing the unit so that the
@@ -444,7 +454,7 @@ func FinishCustomLink(site config.Site, containerCfg *config.ContainerConfig) er
 	_ = podman.DaemonReloadFn()
 
 	// Start the custom container so the site is immediately reachable.
-	if err := podman.StartUnit(podman.CustomContainerName(site.Name)); err != nil {
+	if err := runCustomContainer(site.Name, rebuilt); err != nil {
 		fmt.Printf("[WARN] starting custom container: %v\n", err)
 	}
 
@@ -453,14 +463,14 @@ func FinishCustomLink(site config.Site, containerCfg *config.ContainerConfig) er
 			return fmt.Errorf("securing site: %w", err)
 		}
 	} else {
-		if err := nginx.GenerateCustomVhost(site); err != nil {
+		if err := webserver.ApplySite(site); err != nil {
 			return fmt.Errorf("generating custom vhost: %w", err)
 		}
 	}
 
 	_ = podman.WriteContainerHosts()
 
-	if err := nginx.ReloadWithRetry(10 * time.Second); err != nil {
+	if err := webserver.ReloadWithRetry(10 * time.Second); err != nil {
 		return fmt.Errorf("nginx reload: %w", err)
 	}
 

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -78,6 +79,9 @@ type Site struct {
 	// container, and nginx reverse-proxies the domain to a process running on
 	// the host (the dev server) listening on this port.
 	HostPort int `yaml:"host_port,omitempty"`
+	// HostPortMovedFrom is the declared port HostPort stands in for while another
+	// process holds it. Kept here because .lerd.yaml is committed.
+	HostPortMovedFrom int `yaml:"host_port_moved_from,omitempty"`
 	// HostSSL, when true, means the host process serves TLS on its port; nginx
 	// proxies via HTTPS with ssl_verify off.
 	HostSSL bool `yaml:"host_ssl,omitempty"`
@@ -94,6 +98,29 @@ type Site struct {
 	// .lerd.yaml declared, so a preference stays personal instead of becoming a
 	// diff every teammate carries.
 	PinnedCommands map[string]bool `yaml:"pinned_commands,omitempty"`
+	// DismissedServices are service suggestions this user turned down for the
+	// site, kept here rather than in .lerd.yaml since the choice is personal.
+	DismissedServices []string `yaml:"dismissed_services,omitempty"`
+	// DeclinedServices were taken off the site from its Overview. Their env keys
+	// stay behind at the project's example values, so `lerd env` would detect
+	// and rewire them without this record; adding one back clears it.
+	DeclinedServices []string `yaml:"declined_services,omitempty"`
+	// WiredServices are the services the last `lerd env` wired into the site's
+	// env. A loopback runtime rewrites the host to 127.0.0.1, so the env alone
+	// no longer says which service the site is on.
+	WiredServices []string `yaml:"wired_services,omitempty"`
+	// PagePlugins are the installed plugins whose page script the user switched
+	// on for this site's pages. Off unless listed here.
+	PagePlugins []string `yaml:"page_plugins,omitempty"`
+	// OverviewCards are the installed plugins whose card the user switched on
+	// for this site's Overview. Off unless listed here.
+	OverviewCards []string `yaml:"overview_cards,omitempty"`
+	// HiddenTabs are the installed plugins whose site tab the user switched
+	// off for this site. On unless listed here.
+	HiddenTabs []string `yaml:"hidden_tabs,omitempty"`
+	// BrowserLogs holds the site's browser logs settings when the project
+	// has no .lerd.yaml to carry them.
+	BrowserLogs *BrowserLogs `yaml:"browser_logs,omitempty"`
 	// Group is the group key shared by a main site and its secondaries. It is
 	// set to the main site's name. Empty when the site is not grouped.
 	Group string `yaml:"group,omitempty"`
@@ -117,10 +144,16 @@ type Site struct {
 	// the worker unit is handed it, so both sides agree without the project
 	// having to name a port anywhere.
 	WorkerPorts map[string]int `yaml:"worker_ports,omitempty"`
+	// FrankenPHPHostPort is the loopback port a FrankenPHP site's container is
+	// published on, so an nginx on the host can reach it without its name.
+	FrankenPHPHostPort int `yaml:"frankenphp_host_port,omitempty"`
 	// WorktreeDevPorts pins each worktree's dev server to its own host
 	// port, keyed by the worktree's directory base like the idle map. A
 	// worktree runs its own dev server, so it cannot share the parent's pin.
 	WorktreeDevPorts map[string]int `yaml:"worktree_dev_server_ports,omitempty"`
+	// WorktreeHostPorts records a host-proxy worktree's dev server port, keyed
+	// by the worktree's directory base, for a worktree with no .env to hold it.
+	WorktreeHostPorts map[string]int `yaml:"worktree_host_proxy_ports,omitempty"`
 
 	// WorktreeIdleSuspended records, per git worktree (keyed by the worktree's
 	// unit-slug base), the workers the idle engine stopped while that worktree was
@@ -180,6 +213,12 @@ func (s *Site) IsCustomFPM() bool {
 // reverse-proxies the domain to a host process instead of a container.
 func (s *Site) IsHostProxy() bool {
 	return s.HostPort > 0
+}
+
+// ServesWorkerSubdomains reports whether the site's own vhost is the FPM one,
+// the only shape that serves workers on their own subdomain.
+func (s *Site) ServesWorkerSubdomains() bool {
+	return !s.IsHostProxy() && !s.IsCustomContainer() && !s.IsFrankenPHP()
 }
 
 // IsProxyOnly returns true when the site is a host-proxy site lerd runs nothing
@@ -255,16 +294,26 @@ type siteYAML struct {
 	WorktreePublicPorts   map[string]int      `yaml:"worktree_public_ports,omitempty"`
 	DevServerPort         int                 `yaml:"dev_server_port,omitempty"`
 	WorkerPorts           map[string]int      `yaml:"worker_ports,omitempty"`
+	FrankenPHPHostPort    int                 `yaml:"frankenphp_host_port,omitempty"`
 	WorktreeDevPorts      map[string]int      `yaml:"worktree_dev_server_ports,omitempty"`
+	WorktreeHostPorts     map[string]int      `yaml:"worktree_host_proxy_ports,omitempty"`
 	ContainerPort         int                 `yaml:"container_port,omitempty"`
 	ContainerSSL          bool                `yaml:"container_ssl,omitempty"`
 	Runtime               string              `yaml:"runtime,omitempty"`
 	RuntimeWorker         bool                `yaml:"runtime_worker,omitempty"`
 	HostPort              int                 `yaml:"host_port,omitempty"`
+	HostPortMovedFrom     int                 `yaml:"host_port_moved_from,omitempty"`
 	HostSSL               bool                `yaml:"host_ssl,omitempty"`
 	HostCommand           string              `yaml:"host_command,omitempty"`
 	ApprovedCommands      []string            `yaml:"approved_commands,omitempty"`
 	PinnedCommands        map[string]bool     `yaml:"pinned_commands,omitempty"`
+	DismissedServices     []string            `yaml:"dismissed_services,omitempty"`
+	DeclinedServices      []string            `yaml:"declined_services,omitempty"`
+	WiredServices         []string            `yaml:"wired_services,omitempty"`
+	PagePlugins           []string            `yaml:"page_plugins,omitempty"`
+	OverviewCards         []string            `yaml:"overview_cards,omitempty"`
+	HiddenTabs            []string            `yaml:"hidden_tabs,omitempty"`
+	BrowserLogs           *BrowserLogs        `yaml:"browser_logs,omitempty"`
 	Group                 string              `yaml:"group,omitempty"`
 	GroupSubdomain        string              `yaml:"group_subdomain,omitempty"`
 	GroupSharedDB         bool                `yaml:"group_shared_db,omitempty"`
@@ -294,16 +343,26 @@ func (s Site) toYAML() siteYAML {
 		WorktreePublicPorts:   s.WorktreePublicPorts,
 		DevServerPort:         s.DevServerPort,
 		WorkerPorts:           s.WorkerPorts,
+		FrankenPHPHostPort:    s.FrankenPHPHostPort,
 		WorktreeDevPorts:      s.WorktreeDevPorts,
+		WorktreeHostPorts:     s.WorktreeHostPorts,
 		ContainerPort:         s.ContainerPort,
 		ContainerSSL:          s.ContainerSSL,
 		Runtime:               s.Runtime,
 		RuntimeWorker:         s.RuntimeWorker,
 		HostPort:              s.HostPort,
+		HostPortMovedFrom:     s.HostPortMovedFrom,
 		HostSSL:               s.HostSSL,
 		HostCommand:           s.HostCommand,
 		ApprovedCommands:      s.ApprovedCommands,
 		PinnedCommands:        s.PinnedCommands,
+		DismissedServices:     s.DismissedServices,
+		DeclinedServices:      s.DeclinedServices,
+		WiredServices:         s.WiredServices,
+		PagePlugins:           s.PagePlugins,
+		OverviewCards:         s.OverviewCards,
+		HiddenTabs:            s.HiddenTabs,
+		BrowserLogs:           s.BrowserLogs,
 		Group:                 s.Group,
 		GroupSubdomain:        s.GroupSubdomain,
 		GroupSharedDB:         s.GroupSharedDB,
@@ -338,16 +397,26 @@ func (sy siteYAML) toSite() Site {
 		WorktreePublicPorts:   sy.WorktreePublicPorts,
 		DevServerPort:         sy.DevServerPort,
 		WorkerPorts:           sy.WorkerPorts,
+		FrankenPHPHostPort:    sy.FrankenPHPHostPort,
 		WorktreeDevPorts:      sy.WorktreeDevPorts,
+		WorktreeHostPorts:     sy.WorktreeHostPorts,
 		ContainerPort:         sy.ContainerPort,
 		ContainerSSL:          sy.ContainerSSL,
 		Runtime:               sy.Runtime,
 		RuntimeWorker:         sy.RuntimeWorker,
 		HostPort:              sy.HostPort,
+		HostPortMovedFrom:     sy.HostPortMovedFrom,
 		HostSSL:               sy.HostSSL,
 		HostCommand:           sy.HostCommand,
 		ApprovedCommands:      sy.ApprovedCommands,
 		PinnedCommands:        sy.PinnedCommands,
+		DismissedServices:     sy.DismissedServices,
+		DeclinedServices:      sy.DeclinedServices,
+		WiredServices:         sy.WiredServices,
+		PagePlugins:           sy.PagePlugins,
+		OverviewCards:         sy.OverviewCards,
+		HiddenTabs:            sy.HiddenTabs,
+		BrowserLogs:           sy.BrowserLogs,
 		Group:                 sy.Group,
 		GroupSubdomain:        sy.GroupSubdomain,
 		GroupSharedDB:         sy.GroupSharedDB,
@@ -392,6 +461,19 @@ func invalidateSitesCache() {
 	sitesCacheMu.Unlock()
 }
 
+// loadSitesFresh reads sites.yaml from disk without the cache, which a
+// read-modify-write under lockSites needs: a stale hit there undoes a save.
+func loadSitesFresh() (*SiteRegistry, error) {
+	data, err := os.ReadFile(SitesFile())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return &SiteRegistry{}, nil
+		}
+		return nil, err
+	}
+	return decodeSiteRegistry(data)
+}
+
 // LoadSites reads sites.yaml, returning an empty registry if the file does not exist.
 func LoadSites() (*SiteRegistry, error) {
 	path := SitesFile()
@@ -406,15 +488,7 @@ func LoadSites() (*SiteRegistry, error) {
 	}
 	sitesCacheMu.Unlock()
 
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return &SiteRegistry{}, nil
-		}
-		return nil, err
-	}
-
-	reg, err := decodeSiteRegistry(data)
+	reg, err := loadSitesFresh()
 	if err != nil {
 		return nil, err
 	}
@@ -458,6 +532,27 @@ func cloneSiteRegistry(in *SiteRegistry) *SiteRegistry {
 		}
 		if s.IdleSuspendedWorkers != nil {
 			cp.IdleSuspendedWorkers = append([]string(nil), s.IdleSuspendedWorkers...)
+		}
+		if s.DismissedServices != nil {
+			cp.DismissedServices = append([]string(nil), s.DismissedServices...)
+		}
+		if s.DeclinedServices != nil {
+			cp.DeclinedServices = append([]string(nil), s.DeclinedServices...)
+		}
+		if s.WiredServices != nil {
+			cp.WiredServices = append([]string(nil), s.WiredServices...)
+		}
+		if s.PagePlugins != nil {
+			cp.PagePlugins = append([]string(nil), s.PagePlugins...)
+		}
+		if s.OverviewCards != nil {
+			cp.OverviewCards = append([]string(nil), s.OverviewCards...)
+		}
+		if s.HiddenTabs != nil {
+			cp.HiddenTabs = append([]string(nil), s.HiddenTabs...)
+		}
+		if s.BrowserLogs != nil {
+			cp.BrowserLogs = s.BrowserLogs.clone()
 		}
 		if s.WorktreeIdleSuspended != nil {
 			cp.WorktreeIdleSuspended = make(map[string][]string, len(s.WorktreeIdleSuspended))
@@ -567,15 +662,26 @@ func AddSite(site Site) error {
 	if filepath.Clean(site.Path) == "/" {
 		return fmt.Errorf("invalid site path %q: lerd would bind-mount / into every container and shadow its rootfs", site.Path)
 	}
-	siteWriteMu.Lock()
-	defer siteWriteMu.Unlock()
-	reg, err := LoadSites()
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
 	if err != nil {
 		return err
 	}
 
 	for i, s := range reg.Sites {
 		if s.Name == site.Name {
+			// Claimed after the caller loaded the site, so its copy may predate it.
+			// Off FrankenPHP the port is given back, or it stays taken for good.
+			switch {
+			case !site.IsFrankenPHP():
+				site.FrankenPHPHostPort = 0
+			case site.FrankenPHPHostPort == 0:
+				site.FrankenPHPHostPort = s.FrankenPHPHostPort
+			}
 			reg.Sites[i] = site
 			return SaveSites(reg)
 		}
@@ -619,9 +725,12 @@ func ApproveSiteCommand(siteName, command string) error {
 	if command == "" {
 		return nil
 	}
-	siteWriteMu.Lock()
-	defer siteWriteMu.Unlock()
-	reg, err := LoadSites()
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
 	if err != nil {
 		return err
 	}
@@ -640,9 +749,12 @@ func ApproveSiteCommand(siteName, command string) error {
 
 // RemoveSite removes a site by name from the registry.
 func RemoveSite(name string) error {
-	siteWriteMu.Lock()
-	defer siteWriteMu.Unlock()
-	reg, err := LoadSites()
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
 	if err != nil {
 		return err
 	}
@@ -662,9 +774,12 @@ func RemoveSite(name string) error {
 // absent from order is kept and appended after the ordered ones in its original
 // relative position, so paused sites and grouped secondaries are never dropped.
 func ReorderSites(order []string) error {
-	siteWriteMu.Lock()
-	defer siteWriteMu.Unlock()
-	reg, err := LoadSites()
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
 	if err != nil {
 		return err
 	}
@@ -694,9 +809,12 @@ func ReorderSites(order []string) error {
 
 // IgnoreSite marks a site as ignored (used for parked sites that have been unlinked).
 func IgnoreSite(name string) error {
-	siteWriteMu.Lock()
-	defer siteWriteMu.Unlock()
-	reg, err := LoadSites()
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
 	if err != nil {
 		return err
 	}
@@ -715,9 +833,12 @@ func IgnoreSite(name string) error {
 // field, so a stale full-record write (FindSite -> mutate -> AddSite) can't clobber
 // a concurrent change to another field like Paused or Pinned.
 func SetSiteIdleSuspendedWorkers(name string, workers []string) error {
-	siteWriteMu.Lock()
-	defer siteWriteMu.Unlock()
-	reg, err := LoadSites()
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
 	if err != nil {
 		return err
 	}
@@ -730,14 +851,40 @@ func SetSiteIdleSuspendedWorkers(name string, workers []string) error {
 	return fmt.Errorf("site %q not found", name)
 }
 
+// SetSitePaused updates only a site's pause state under the write lock, so the
+// registry writes a pause or unpause makes along the way, such as a worktree's
+// port claim, are kept.
+func SetSitePaused(name string, paused bool, workers []string) error {
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
+	if err != nil {
+		return err
+	}
+	for i := range reg.Sites {
+		if reg.Sites[i].Name == name {
+			reg.Sites[i].Paused = paused
+			reg.Sites[i].PausedWorkers = workers
+			return SaveSites(reg)
+		}
+	}
+	return fmt.Errorf("site %q not found", name)
+}
+
 // SetSitePinned atomically updates just a site's idle-suspend pin flag. Like
 // SetSiteIdleSuspendedWorkers it rewrites only that field under the write lock, so
 // `lerd idle pin/unpin` can't clobber a concurrent SetSiteIdleSuspendedWorkers
 // write the idle engine makes for the same site.
 func SetSitePinned(name string, pinned bool) error {
-	siteWriteMu.Lock()
-	defer siteWriteMu.Unlock()
-	reg, err := LoadSites()
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
 	if err != nil {
 		return err
 	}
@@ -754,9 +901,12 @@ func SetSitePinned(name string, pinned bool) error {
 // site's commands, the same single-field rewrite under the write lock the other
 // registry mutators do.
 func SetSiteCommandPinned(name, command string, pinned bool) error {
-	siteWriteMu.Lock()
-	defer siteWriteMu.Unlock()
-	reg, err := LoadSites()
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
 	if err != nil {
 		return err
 	}
@@ -773,15 +923,146 @@ func SetSiteCommandPinned(name, command string, pinned bool) error {
 	return fmt.Errorf("site %q not found", name)
 }
 
+// DismissSiteService records that the user turned down the suggestion of
+// service for the site, under the same write lock as the other mutators.
+func DismissSiteService(name, service string) error {
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
+	if err != nil {
+		return err
+	}
+	for i := range reg.Sites {
+		if reg.Sites[i].Name != name {
+			continue
+		}
+		if slices.Contains(reg.Sites[i].DismissedServices, service) {
+			return nil
+		}
+		reg.Sites[i].DismissedServices = append(reg.Sites[i].DismissedServices, service)
+		return SaveSites(reg)
+	}
+	return fmt.Errorf("site %q not found", name)
+}
+
+// DeclinesService reports whether service was taken off the site and not
+// added back, so env detection leaves its leftover keys alone.
+func (s *Site) DeclinesService(service string) bool {
+	return slices.Contains(s.DeclinedServices, service)
+}
+
+// SetSiteServiceDeclined records or lifts the removal of service from the site,
+// under the same write lock as the other mutators. Lifting it on a site the
+// registry does not hold has nothing to lift.
+func SetSiteServiceDeclined(name, service string, declined bool) error {
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
+	if err != nil {
+		return err
+	}
+	for i := range reg.Sites {
+		if reg.Sites[i].Name != name {
+			continue
+		}
+		list := slices.DeleteFunc(reg.Sites[i].DeclinedServices, func(v string) bool { return v == service })
+		if declined {
+			list = append(list, service)
+		}
+		reg.Sites[i].DeclinedServices = list
+		return SaveSites(reg)
+	}
+	if !declined {
+		return nil
+	}
+	return fmt.Errorf("site %q not found", name)
+}
+
+// SetSiteWiredServices replaces the record of the services `lerd env` wired into
+// the site, under the same write lock as the other mutators.
+func SetSiteWiredServices(name string, services []string) error {
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
+	if err != nil {
+		return err
+	}
+	for i := range reg.Sites {
+		if reg.Sites[i].Name != name {
+			continue
+		}
+		reg.Sites[i].WiredServices = services
+		return SaveSites(reg)
+	}
+	return fmt.Errorf("site %q not found", name)
+}
+
+// SetSitePagePlugin switches a plugin's page script on or off for a site.
+func SetSitePagePlugin(name, plugin string, on bool) error {
+	return setSitePluginSwitch(name, plugin, on, func(s *Site) *[]string { return &s.PagePlugins })
+}
+
+// SetSiteOverviewCard switches a plugin's card on or off for a site's Overview.
+func SetSiteOverviewCard(name, plugin string, on bool) error {
+	return setSitePluginSwitch(name, plugin, on, func(s *Site) *[]string { return &s.OverviewCards })
+}
+
+// SetSiteTabHidden hides a plugin's tab on a site, or shows it again.
+func SetSiteTabHidden(name, plugin string, hidden bool) error {
+	return setSitePluginSwitch(name, plugin, hidden, func(s *Site) *[]string { return &s.HiddenTabs })
+}
+
+// setSitePluginSwitch adds plugin to, or drops it from, the list field picks
+// out on the named site, listing it once and leaving no empty list behind.
+func setSitePluginSwitch(name, plugin string, on bool, field func(*Site) *[]string) error {
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
+	if err != nil {
+		return err
+	}
+	for i := range reg.Sites {
+		if reg.Sites[i].Name != name {
+			continue
+		}
+		f := field(&reg.Sites[i])
+		list := slices.DeleteFunc(slices.Clone(*f), func(p string) bool { return p == plugin })
+		if on {
+			list = append(list, plugin)
+		}
+		if len(list) == 0 {
+			list = nil
+		}
+		*f = list
+		return SaveSites(reg)
+	}
+	return fmt.Errorf("site %q not found", name)
+}
+
 // SetWorktreeIdleSuspendedWorkers atomically updates a single worktree's
 // idle-suspended worker list (keyed by the worktree's unit-slug base). Passing an
 // empty list clears that worktree's entry, and clearing the last entry drops the
 // map, so a resumed worktree leaves no residue in sites.yaml. Uses the same write
 // lock as the other registry mutators.
 func SetWorktreeIdleSuspendedWorkers(name, wtBase string, workers []string) error {
-	siteWriteMu.Lock()
-	defer siteWriteMu.Unlock()
-	reg, err := LoadSites()
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
 	if err != nil {
 		return err
 	}
@@ -805,6 +1086,142 @@ func SetWorktreeIdleSuspendedWorkers(name, wtBase string, workers []string) erro
 		return SaveSites(reg)
 	}
 	return fmt.Errorf("site %q not found", name)
+}
+
+// ClaimWorktreeHostPort returns the host-proxy port recorded for a worktree, or
+// records the one pick returns. It holds the registry lock throughout, so two
+// worktrees claiming at once never get the same port.
+func ClaimWorktreeHostPort(name, wtBase string, pick func() int) (int, error) {
+	unlock, err := lockSites()
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
+	if err != nil {
+		return 0, err
+	}
+	for i := range reg.Sites {
+		if reg.Sites[i].Name != name {
+			continue
+		}
+		if p := reg.Sites[i].WorktreeHostPorts[wtBase]; p > 0 {
+			return p, nil
+		}
+		port := pick()
+		if reg.Sites[i].WorktreeHostPorts == nil {
+			reg.Sites[i].WorktreeHostPorts = map[string]int{}
+		}
+		reg.Sites[i].WorktreeHostPorts[wtBase] = port
+		return port, SaveSites(reg)
+	}
+	return 0, fmt.Errorf("site %q not found", name)
+}
+
+// HeldHostPorts lists the host ports the site has claimed, running or not.
+func (s Site) HeldHostPorts() []int {
+	var ports []int
+	for _, p := range []int{s.HostPort, s.DevServerPort, s.FrankenPHPHostPort} {
+		if p > 0 {
+			ports = append(ports, p)
+		}
+	}
+	for _, m := range []map[string]int{s.WorktreeHostPorts, s.WorktreeDevPorts, s.WorkerPorts} {
+		for _, p := range m {
+			if p > 0 {
+				ports = append(ports, p)
+			}
+		}
+	}
+	return ports
+}
+
+// ClaimFrankenPHPHostPort returns the loopback port recorded for a FrankenPHP
+// site, or records the one pick returns, under the registry lock so two sites
+// never get the same port. pick is handed the ports other sites already hold.
+func ClaimFrankenPHPHostPort(name string, pick func(taken map[int]bool) int) (int, error) {
+	unlock, err := lockSites()
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
+	if err != nil {
+		return 0, err
+	}
+	taken := map[int]bool{}
+	idx := -1
+	for i := range reg.Sites {
+		if reg.Sites[i].Name == name {
+			idx = i
+			continue
+		}
+		// A stopped dev server or worker still owns its port, which a bind check cannot see.
+		for _, p := range reg.Sites[i].HeldHostPorts() {
+			taken[p] = true
+		}
+	}
+	if idx < 0 {
+		return 0, fmt.Errorf("site %q not found", name)
+	}
+	if p := reg.Sites[idx].FrankenPHPHostPort; p > 0 {
+		return p, nil
+	}
+	port := pick(taken)
+	if port <= 0 {
+		return 0, fmt.Errorf("no free loopback port for %s", name)
+	}
+	reg.Sites[idx].FrankenPHPHostPort = port
+	return port, SaveSites(reg)
+}
+
+// SetSiteHostPort records the port a host-proxy site's dev server runs on, and
+// the declared port it stands in for (0 when it is the declared one).
+func SetSiteHostPort(name string, port, movedFrom int) error {
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
+	if err != nil {
+		return err
+	}
+	for i := range reg.Sites {
+		if reg.Sites[i].Name == name {
+			reg.Sites[i].HostPort, reg.Sites[i].HostPortMovedFrom = port, movedFrom
+			return SaveSites(reg)
+		}
+	}
+	return fmt.Errorf("site %q not found", name)
+}
+
+// ReleaseWorktreeHostPort forgets a removed worktree's host-proxy port, so it
+// stops being reserved.
+func ReleaseWorktreeHostPort(name, wtBase string) error {
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
+	if err != nil {
+		return err
+	}
+	for i := range reg.Sites {
+		if reg.Sites[i].Name != name {
+			continue
+		}
+		if _, ok := reg.Sites[i].WorktreeHostPorts[wtBase]; !ok {
+			return nil
+		}
+		delete(reg.Sites[i].WorktreeHostPorts, wtBase)
+		if len(reg.Sites[i].WorktreeHostPorts) == 0 {
+			reg.Sites[i].WorktreeHostPorts = nil
+		}
+		return SaveSites(reg)
+	}
+	return nil
 }
 
 // FindSite returns the site with the given name, or an error if not found.

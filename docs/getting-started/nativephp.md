@@ -1,4 +1,9 @@
-# NativePHP walkthrough
+---
+title: "NativePHP with Lerd: desktop and mobile apps"
+description: "Build a NativePHP desktop app, or an Android and iOS app, from a Laravel project while Lerd keeps serving the same code at a .test domain with HTTPS."
+---
+
+# NativePHP with Lerd: desktop and mobile apps
 
 End-to-end: a Laravel app that opens as a desktop window on your machine, or installs onto an Android emulator or an iOS simulator, while lerd keeps serving the same codebase at `https://myapp.test`.
 
@@ -47,7 +52,7 @@ Start the app:
 lerd worker start native
 ```
 
-An Electron window opens running your app. The `native` worker is a [host worker](../usage/framework-workers.md), supervised by systemd on Linux and launchd on macOS, and it appears on the site's card in the dashboard and in the TUI alongside the queue and scheduler. Stopping it closes the window:
+An Electron window opens running your app. The `native` worker is a [host worker](../usage/framework-workers.md), supervised by systemd on Linux and lerd-supervisor on macOS, and it appears on the site's card in the dashboard and in the TUI alongside the queue and scheduler. Stopping it closes the window:
 
 ```bash
 lerd worker stop native
@@ -154,7 +159,7 @@ Three checks are specific to NativePHP, and each is gated on the package, so a p
 
 | Command | What it did |
 |---|---|
-| `lerd link` | Registered `myapp.test` with nginx + dnsmasq, document root `public/` |
+| `lerd link` | Registered `myapp.test` with nginx + lerd-dns, document root `public/` |
 | `lerd run native:install` | Installed the native toolchain's own dependencies and unpacked the host PHP binary that drives them |
 | `lerd worker start native` | Launched the Electron window as a supervised host worker |
 | `lerd run native:run` | Built the app and installed it on a simulator, emulator or device |

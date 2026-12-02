@@ -34,6 +34,12 @@ type RemoveOptions struct {
 	// its own.
 	SnapshotLabel string
 
+	// KeepStorePreset leaves the cached store preset in place. Set by
+	// ReinstallService, which is about to install from that very definition:
+	// pruned, the install step finds nothing local and refetches, and a preset
+	// the store does not serve right now leaves the user with no service at all.
+	KeepStorePreset bool
+
 	// SkipFamilyRegen suppresses the post-remove RegenerateFamilyConsumers
 	// pass. Set by ReinstallService, which then drives the regen itself
 	// after install: InstallPresetByName regenerates internally for custom
@@ -71,21 +77,6 @@ var (
 // leaves behind.
 const defaultResetSnapshotLabel = "pre-remove"
 
-// RemoveService stops, removes, and (optionally) wipes the data of a service.
-// It is the single entry point shared by the CLI, MCP, and UI handlers.
-//
-// Order:
-//  0. (if RemoveData and not SkipSnapshot) snapshot every database on it
-//  1. emit stopping_unit, StopUnit (only if active/activating; abort on error)
-//  2. emit removing_container, RemoveContainer
-//  3. (if RemoveData) emit removing_data, rename-aside ~/.local/share/lerd/data/<name>
-//  4. emit removing_quadlet, RemoveQuadlet, DaemonReload
-//  5. emit removing_config, RemoveCustomService (no-op for default presets)
-//  6. emit regenerating_consumers, RegenerateFamilyConsumers (if family known)
-//  7. emit done
-//
-// emit may be nil. Default-preset services are accepted: their YAML doesn't
-// exist on disk, so RemoveCustomService is a tolerated no-op.
 // presetStillReferenced reports whether any installed custom service is still
 // materialised from the given preset (e.g. mariadb-11-8 and mariadb-10-11 both
 // reference "mariadb"). Fails safe — on a listing error it returns true so a
@@ -103,7 +94,13 @@ func presetStillReferenced(preset string) bool {
 	return false
 }
 
+// RemoveService stops, removes and optionally wipes a service for the CLI, MCP
+// and UI alike. emit may be nil; stopping_unit only fires when the unit is
+// running, so an external or stopped service never claims a stop.
 func RemoveService(name string, opts RemoveOptions, emit func(PhaseEvent)) error {
+	if err := RequireRemovable(name, opts.RemoveData); err != nil {
+		return err
+	}
 	if emit == nil {
 		emit = func(PhaseEvent) {}
 	}
@@ -117,6 +114,11 @@ func RemoveService(name string, opts RemoveOptions, emit func(PhaseEvent)) error
 	if existing, err := config.LoadCustomService(name); err == nil {
 		family = existing.Family
 		preset = existing.Preset
+		// The data is on someone else's server: lerd neither dumps it on the way
+		// out nor has anything of its own to wipe.
+		if existing.External != nil {
+			opts.SkipSnapshot, opts.RemoveData = true, false
+		}
 	}
 
 	// Before anything stops: the dump has to come off a running engine, and it
@@ -131,9 +133,9 @@ func RemoveService(name string, opts RemoveOptions, emit func(PhaseEvent)) error
 		}
 	}
 
-	emit(PhaseEvent{Phase: "stopping_unit", Unit: unit})
 	status, _ := removeUnitStatusFn(unit)
 	if status == "active" || status == "activating" {
+		emit(PhaseEvent{Phase: "stopping_unit", Unit: unit})
 		if err := removeStopUnit(unit); err != nil {
 			return fmt.Errorf("stop %s: %w", unit, err)
 		}
@@ -190,9 +192,14 @@ func RemoveService(name string, opts RemoveOptions, emit func(PhaseEvent)) error
 	// so a removed add-on reverts from "local" back to "store" and a reinstall
 	// fetches a fresh definition. Never touches embedded presets. Best-effort: a
 	// leftover cache file is harmless, so a failure here doesn't fail the removal.
-	if preset != "" && !presetStillReferenced(preset) {
+	if preset != "" && !opts.KeepStorePreset && !presetStillReferenced(preset) {
 		_ = config.RemoveStorePreset(preset)
 	}
+
+	// Remembered so a site whose .lerd.yaml still lists it cannot bring it back:
+	// install, link and every auto-start skip it until it is installed again.
+	_ = config.SetServiceRemoved(name, true)
+	_ = config.SetServiceIdleSuspended(name, false)
 
 	emit(PhaseEvent{Phase: "regenerating_consumers"})
 	if family != "" && !opts.SkipFamilyRegen {
@@ -204,6 +211,7 @@ func RemoveService(name string, opts RemoveOptions, emit func(PhaseEvent)) error
 	// unreferenced unless another service shares them. Reclaim exactly those refs
 	// (auto_cleanup gated); the protected set keeps any another service still holds.
 	cleanup.SweepRefs(removedImage, removedPrev)
+	syncDashboardVhost()
 	return nil
 }
 

@@ -34,6 +34,9 @@ const REGISTERED = 1;
 const PAYLOAD_KEYS = 60;
 const PAYLOAD_NESTED = 20;
 
+// How many recent template names a message can name as its own.
+const VIEW_STACK = 10;
+
 // full reports whether this process captures every kind. A worker is not one of
 // them unless the user opted into full worker capture: everything it does
 // besides running jobs is background polling that would bury the request being
@@ -49,8 +52,12 @@ function target(): string
     return (is_string($h) && $h !== '') ? $h : '';
 }
 
+// send ships one event on the worker's connection, kept across requests since
+// one closed per request left a TCP port in TIME_WAIT on macOS. One lerd-ui closed
+// for idling is reopened; a short write closes it so no event lands mid-line.
 function send(array $payload): void
 {
+    static $sock = null, $pid = 0;
     $t = target();
     if ($t === '') {
         return;
@@ -58,16 +65,35 @@ function send(array $payload): void
     if (strpos($t, '://') === false) {
         $t = 'tcp://' . $t;
     }
-    $sock = @\stream_socket_client($t, $errno, $errstr, 0.05, \STREAM_CLIENT_CONNECT);
-    if (!$sock) {
+    $line = \json_encode($payload, \JSON_UNESCAPED_SLASHES | \JSON_PARTIAL_OUTPUT_ON_ERROR);
+    if ($line === false) {
         return;
     }
-    @\stream_set_blocking($sock, false);
-    $line = \json_encode($payload, \JSON_UNESCAPED_SLASHES | \JSON_PARTIAL_OUTPUT_ON_ERROR);
-    if ($line !== false) {
-        @\fwrite($sock, $line . "\n");
+    $line .= "\n";
+    // A forked child would interleave its lines with the parent's.
+    if ($sock !== null && ($pid !== \getmypid() || @\feof($sock))) {
+        @\fclose($sock);
+        $sock = null;
     }
-    @\fclose($sock);
+    for ($attempt = 0; $attempt < 2; $attempt++) {
+        $fresh = $sock === null;
+        if ($fresh) {
+            $sock = @\stream_socket_client($t, $errno, $errstr, 0.05, \STREAM_CLIENT_CONNECT | \STREAM_CLIENT_PERSISTENT) ?: null;
+            if ($sock === null) {
+                return;
+            }
+            @\stream_set_timeout($sock, 0, 50000);
+            $pid = \getmypid();
+        }
+        if (@\fwrite($sock, $line) === \strlen($line)) {
+            return;
+        }
+        @\fclose($sock);
+        $sock = null;
+        if ($fresh) {
+            return;
+        }
+    }
 }
 
 function lerd_var(string $key): string
@@ -90,7 +116,11 @@ function new_id(): string
 
 // One request id per HTTP request / per job. Reset on JobProcessing so a
 // queue worker's jobs each form their own group instead of lumping together.
-$GLOBALS['__lerd_rid'] = new_id();
+// A request takes the extension's id, the one sent as X-Lerd-Rid, so what this
+// adapter reports links to the request the header names.
+if (empty($GLOBALS['__lerd_rid'])) {
+    $GLOBALS['__lerd_rid'] = \defined('LERD_DEVTOOLS_RID') ? (string) \LERD_DEVTOOLS_RID : new_id();
+}
 function rid(): string
 {
     return $GLOBALS['__lerd_rid'] ?? '';
@@ -142,11 +172,23 @@ function command_line(): string
     return strlen($line) > 120 ? substr($line, 0, 117) . '...' : $line;
 }
 
+// detect_site mirrors the collector's: a parallel test runner's worker
+// processes do not inherit LERD_SITE, so the CLI falls back to the project dir.
+function detect_site(): string
+{
+    $v = lerd_var('LERD_SITE');
+    if ($v !== '' || \PHP_SAPI !== 'cli') {
+        return $v;
+    }
+    $cwd = @getcwd();
+    return $cwd ? basename($cwd) : '';
+}
+
 function context(): array
 {
     $ctx = [
         'type'   => \PHP_SAPI === 'cli' ? 'cli' : 'fpm',
-        'site'   => lerd_var('LERD_SITE'),
+        'site'   => detect_site(),
         'branch' => lerd_var('LERD_BRANCH'),
         'rid'    => rid(),
     ];
@@ -226,6 +268,41 @@ function emit(string $kind, array $data): void
 {
     $bt = backtrace();
     emit_with($kind, $data, $bt['src'], $bt['trace']);
+}
+
+// notification_channel names the channel a notification went out on. Laravel
+// passes either a short driver name or the class of a custom channel, and the
+// class is the one worth shortening: a row reading vonage or slack says what a
+// fully qualified channel class does not.
+function notification_channel(string $channel): string
+{
+    if (strpos($channel, '\\') === false) {
+        return $channel;
+    }
+    $short = substr($channel, strrpos($channel, '\\') + 1);
+    if (substr($short, -7) === 'Channel') {
+        $short = substr($short, 0, -7);
+    }
+    return strtolower($short !== '' ? $short : $channel);
+}
+
+// notifiable_route asks the notifiable where this channel should deliver, the
+// same question Laravel asks it a moment later. It is the app's own method, so
+// anything it throws is swallowed and the row simply goes without a recipient.
+function notifiable_route($notifiable, string $channel): string
+{
+    if (!is_object($notifiable) || !method_exists($notifiable, 'routeNotificationFor')) {
+        return '';
+    }
+    try {
+        $route = $notifiable->routeNotificationFor($channel);
+    } catch (\Throwable $_) {
+        return '';
+    }
+    if (is_string($route) || is_numeric($route)) {
+        return (string) $route;
+    }
+    return is_object($route) ? get_class($route) : '';
 }
 
 // compiled_view_dir returns where Blade writes compiled templates, read from
@@ -456,10 +533,14 @@ function own_properties($subject): array
             if (isset($fromTrait[$prop->getName()])) {
                 continue;
             }
+            // Before 8.1 even isInitialized() throws on a private property without this;
+            // it is a no-op after that and deprecated from 8.5.
+            if (\PHP_VERSION_ID < 80100) {
+                $prop->setAccessible(true);
+            }
             if (method_exists($prop, 'isInitialized') && !$prop->isInitialized($subject)) {
                 continue;
             }
-            $prop->setAccessible(true);
             $out[$prop->getName()] = $prop->getValue($subject);
         }
     } catch (\Throwable $_) {
@@ -664,24 +745,66 @@ try {
         return;
     }
 
+    // Templates rendered since the last message went out. A mailable renders
+    // its own view immediately before handing the message to the transport, so
+    // whatever is in here at that point is the mail's view stack.
+    $renderedViews = [];
+
     if ($events) {
         // Mail — captured before send so a failed send is still recorded.
-        $events->listen(\Illuminate\Mail\Events\MessageSending::class, static function ($e) {
+        $events->listen(\Illuminate\Mail\Events\MessageSending::class, static function ($e) use (&$renderedViews) {
             $m = $e->message ?? null;
             if (!$m) {
                 return;
+            }
+            $views = array_slice($renderedViews, -VIEW_STACK);
+            $renderedViews = [];
+            // The catcher has no idea which template produced a message, so the
+            // answer travels with it: the header shows up in mailpit's own
+            // Headers tab, not just in the lerd debug window.
+            if ($views && method_exists($m, 'getHeaders')) {
+                try {
+                    $m->getHeaders()->addTextHeader('X-Lerd-View', implode(', ', $views));
+                } catch (\Throwable $ignored) {
+                }
             }
             $html = method_exists($m, 'getHtmlBody') ? (string) $m->getHtmlBody() : '';
             if ($html === '' && method_exists($m, 'getTextBody')) {
                 $html = (string) $m->getTextBody();
             }
             emit('mail', [
+                'views'   => $views,
                 'subject' => method_exists($m, 'getSubject') ? (string) $m->getSubject() : '',
                 'to'      => addrs(method_exists($m, 'getTo') ? $m->getTo() : []),
                 'from'    => addrs(method_exists($m, 'getFrom') ? $m->getFrom() : []),
                 'cc'      => addrs(method_exists($m, 'getCc') ? $m->getCc() : []),
                 'html'    => substr($html, 0, 20000),
             ]);
+        });
+
+        // Notifications on every channel but mail, which the mail listener above
+        // already reports in full. Captured as it goes out rather than after,
+        // so one that fails is still on the record.
+        //
+        // What the notification says is built inside the channel, by a to*
+        // method lerd must not call: it is the app's own code, it can query,
+        // and running it a second time to read the text would change what the
+        // request did. So the row is who it went to on which channel, and the
+        // notification class is what names the content.
+        $events->listen(\Illuminate\Notifications\Events\NotificationSending::class, static function ($e) {
+            $channel = (string) ($e->channel ?? '');
+            if ($channel === '' || $channel === 'mail') {
+                return;
+            }
+            $data = ['channel' => notification_channel($channel)];
+            if (isset($e->notification) && is_object($e->notification)) {
+                $data['notification'] = get_class($e->notification);
+            }
+            $to = notifiable_route($e->notifiable ?? null, $channel);
+            if ($to !== '') {
+                $data['to'] = $to;
+            }
+            emit('message', $data);
         });
 
         // Cache. Skip framework-internal keys (queue restart signals, the
@@ -727,22 +850,25 @@ try {
             emit('event', ['name' => $name]);
         });
 
-        // Outgoing HTTP client requests.
-        $events->listen(\Illuminate\Http\Client\Events\ResponseReceived::class, static function ($e) {
-            emit('http', [
-                'method' => method_exists($e->request, 'method') ? $e->request->method() : '',
-                'url'    => method_exists($e->request, 'url') ? $e->request->url() : '',
-                'status' => method_exists($e->response, 'status') ? $e->response->status() : 0,
-            ]);
-        });
-        $events->listen(\Illuminate\Http\Client\Events\ConnectionFailed::class, static function ($e) {
-            emit('http', [
-                'method' => method_exists($e->request, 'method') ? $e->request->method() : '',
-                'url'    => method_exists($e->request, 'url') ? $e->request->url() : '',
-                'status' => 0,
-                'failed' => true,
-            ]);
-        });
+        // Outgoing HTTP client requests, unless the extension's curl seam
+        // already reports them along with every other client's.
+        if (!\defined('LERD_DEVTOOLS_HTTP')) {
+            $events->listen(\Illuminate\Http\Client\Events\ResponseReceived::class, static function ($e) {
+                emit('http', [
+                    'method' => method_exists($e->request, 'method') ? $e->request->method() : '',
+                    'url'    => method_exists($e->request, 'url') ? $e->request->url() : '',
+                    'status' => method_exists($e->response, 'status') ? $e->response->status() : 0,
+                ]);
+            });
+            $events->listen(\Illuminate\Http\Client\Events\ConnectionFailed::class, static function ($e) {
+                emit('http', [
+                    'method' => method_exists($e->request, 'method') ? $e->request->method() : '',
+                    'url'    => method_exists($e->request, 'url') ? $e->request->url() : '',
+                    'status' => 0,
+                    'failed' => true,
+                ]);
+            });
+        }
     }
 
     // Views — name + path + the top-level data keys passed in, skipping the
@@ -750,15 +876,22 @@ try {
     $view = $app['view'] ?? null;
     if ($view) {
         $compiled = compiled_view_dir($app);
-        $view->composer('*', static function ($v) use ($compiled) {
+        $view->composer('*', static function ($v) use ($compiled, &$renderedViews) {
             $path = method_exists($v, 'getPath') ? (string) $v->getPath() : '';
             if (is_synthetic_view($path, $compiled)) {
                 return;
             }
+            $name = method_exists($v, 'getName') ? (string) $v->getName() : '';
+            if ($name !== '') {
+                $renderedViews[] = $name;
+                if (count($renderedViews) > VIEW_STACK) {
+                    array_shift($renderedViews);
+                }
+            }
             $vars = method_exists($v, 'getData') ? $v->getData() : [];
             $preview = preview_data($vars, shared_view_data($v));
             emit('view', [
-                'name'         => method_exists($v, 'getName') ? (string) $v->getName() : '',
+                'name'         => $name,
                 'path'         => $path,
                 'data_keys'    => array_keys($preview),
                 'data_preview' => $preview,

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -15,14 +16,15 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
 	"github.com/gabriel-sousa99/lerd/internal/hostbin"
+	"github.com/gabriel-sousa99/lerd/internal/plugins"
 	"github.com/gabriel-sousa99/lerd/internal/siteops"
 	"github.com/spf13/cobra"
 )
@@ -38,6 +40,7 @@ func NewShareCmd() *cobra.Command {
 	var domain string
 	var token string
 	var ngrokArgs string
+	var toolName string
 
 	cmd := &cobra.Command{
 		Use:   "share [site]",
@@ -56,6 +59,8 @@ Supported tools:
                  "lerd share:token pinggy" gives a stable subdomain
 
 A default tool can be set with "lerd share:tool"; flags override it per run.
+--tool picks any tool by the name "lerd share:tool" lists, including the
+tools installed plugins add, which have no flag of their own.
 
 --domain selects Cloudflare Tunnel on its own: a named tunnel is created (or
 reused) and the given hostname is routed to it, so the site is served on your
@@ -72,7 +77,7 @@ has no setting of its own for (--host-header=rewrite, --traffic-policy-file).
 dashboard.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			return runShare(args, useNgrok, useCloudflare, useExpose, useServeo, useLocalhostRun, usePinggy, domain, token, ngrokArgs)
+			return runShare(args, useNgrok, useCloudflare, useExpose, useServeo, useLocalhostRun, usePinggy, domain, token, ngrokArgs, toolName)
 		},
 	}
 
@@ -84,6 +89,7 @@ dashboard.`,
 	cmd.Flags().BoolVar(&usePinggy, "pinggy", false, "Use Pinggy (SSH, no signup)")
 	cmd.Flags().StringVar(&domain, "domain", "", "Serve on your own Cloudflare-managed hostname (implies Cloudflare Tunnel)")
 	cmd.Flags().StringVar(&token, "token", "", "Auth token for this run, overriding the stored one (ngrok, or Pinggy with --pinggy)")
+	cmd.Flags().StringVar(&toolName, "tool", "", "Use the tool with this name, as \"lerd share:tool\" lists them")
 	cmd.Flags().StringVar(&ngrokArgs, "ngrok-args", "", "Extra flags passed straight to ngrok for this run, overriding the stored ones")
 	return cmd
 }
@@ -95,6 +101,7 @@ const (
 	shareModeExpose     shareMode = iota
 	shareModeSSH        shareMode = iota
 	shareModeCloudflare shareMode = iota
+	shareModePlugin     shareMode = iota
 )
 
 type shareTool struct {
@@ -105,6 +112,7 @@ type shareTool struct {
 	// tool, and the token that authenticates it on either of them.
 	ngrok      ngrokRunner
 	ngrokToken string
+	plugin     *plugins.PluginShareTool // only for shareModePlugin
 }
 
 // sshProvider is the connection shape of one SSH tunnel provider. The providers
@@ -139,7 +147,10 @@ func pinggySSHProvider(token string) sshProvider {
 	return p
 }
 
-func runShare(args []string, useNgrok, useCloudflare, useExpose, useServeo, useLocalhostRun, usePinggy bool, domain, token, ngrokArgs string) error {
+func runShare(args []string, useNgrok, useCloudflare, useExpose, useServeo, useLocalhostRun, usePinggy bool, domain, token, ngrokArgs, toolName string) error {
+	if toolName != "" && (useNgrok || useCloudflare || useExpose || useServeo || useLocalhostRun || usePinggy || domain != "") {
+		return fmt.Errorf("--tool picks the tool on its own, drop the other tool flags and --domain")
+	}
 	site, branch, err := resolveShareSite(args)
 	if err != nil {
 		return err
@@ -158,20 +169,14 @@ func runShare(args []string, useNgrok, useCloudflare, useExpose, useServeo, useL
 		port = 80
 	}
 
-	// The flag is for a single run, so it outranks the stored token without
-	// replacing it. It goes to Pinggy when Pinggy was picked explicitly, and
-	// keeps meaning ngrok everywhere else.
-	ngrokToken := cfg.Share.NgrokToken
-	pinggyToken := cfg.Share.PinggyToken
-	if token != "" {
-		if usePinggy {
-			pinggyToken = token
-		} else {
-			ngrokToken = token
-		}
-	}
+	ngrokToken, pinggyToken := shareTokens(cfg.Share.NgrokToken, cfg.Share.PinggyToken, token, usePinggy || toolName == "pinggy")
 
-	tool, err := pickShareTool(useNgrok, useCloudflare, useExpose, useServeo, useLocalhostRun, usePinggy, domain, cfg.Share.DefaultTool, ngrokToken, pinggyToken)
+	var tool *shareTool
+	if toolName != "" {
+		tool, err = resolveTunnelTool(toolName, "", ngrokToken, pinggyToken)
+	} else {
+		tool, err = pickShareTool(useNgrok, useCloudflare, useExpose, useServeo, useLocalhostRun, usePinggy, domain, cfg.Share.DefaultTool, ngrokToken, pinggyToken)
+	}
 	if err != nil {
 		return err
 	}
@@ -199,10 +204,7 @@ func runShare(args []string, useNgrok, useCloudflare, useExpose, useServeo, useL
 		fmt.Printf("Public URL: https://%s\n\n", tool.domain)
 	}
 
-	httpsPort := cfg.Nginx.HTTPSPort
-	if httpsPort == 0 {
-		httpsPort = 443
-	}
+	_, httpsPort := config.NginxPorts()
 	cmd, stop, err := buildTunnelCommand(tool, tunnelName, target, port, httpsPort, false)
 	if err != nil {
 		return err
@@ -222,7 +224,14 @@ func runShare(args []string, useNgrok, useCloudflare, useExpose, useServeo, useL
 	recorder := newTunnelStateWriter(key, state)
 	defer recorder.clear()
 
-	cmd.Stdin = os.Stdin
+	// A plugin's script may start the real tunnel as a child, so it runs in a
+	// group of its own and is stopped as a group, as the dashboard stops it.
+	group := tool.mode == shareModePlugin
+	if group {
+		cmd.SysProcAttr = tunnelSysProcAttr()
+	} else {
+		cmd.Stdin = os.Stdin
+	}
 	cmd.Stdout = io.MultiWriter(os.Stdout, recorder)
 	cmd.Stderr = io.MultiWriter(os.Stderr, recorder)
 
@@ -231,23 +240,47 @@ func runShare(args []string, useNgrok, useCloudflare, useExpose, useServeo, useL
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigs)
-	done := make(chan struct{})
-	defer close(done)
-	var signalled atomic.Bool
-	go func() {
-		select {
-		case <-sigs:
-			signalled.Store(true)
-			if cmd.Process != nil {
-				_ = cmd.Process.Signal(syscall.SIGTERM)
-			}
-		case <-done:
-		}
-	}()
+	return runUntilStopped(cmd, group, sigs)
+}
 
-	if err := cmd.Run(); err != nil && !signalled.Load() {
+// shareTokens lays a --token over the stored ones for a single run, without
+// replacing them. It goes to Pinggy when Pinggy was picked explicitly, by
+// --pinggy or --tool pinggy, and keeps meaning ngrok everywhere else.
+func shareTokens(storedNgrok, storedPinggy, flag string, pinggy bool) (ngrok, pinggyToken string) {
+	switch {
+	case flag == "":
+		return storedNgrok, storedPinggy
+	case pinggy:
+		return storedNgrok, flag
+	default:
+		return flag, storedPinggy
+	}
+}
+
+// runUntilStopped runs cmd until it exits, or until a signal asks it to stop. A
+// group is out of Ctrl+C's reach, so it gets the dashboard's SIGTERM, then
+// SIGKILL, or a tool ignoring SIGTERM would hang the share.
+func runUntilStopped(cmd *exec.Cmd, group bool, sigs <-chan os.Signal) error {
+	if err := cmd.Start(); err != nil {
 		return err
 	}
+	exited := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(exited)
+	}()
+	select {
+	case <-exited:
+		return waitErr
+	case <-sigs:
+	}
+	if group {
+		killTunnel(&tunnelProc{cmd: cmd, done: exited})
+		return nil
+	}
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	<-exited
 	return nil
 }
 
@@ -260,6 +293,9 @@ type shareTarget struct {
 	name    string
 	domain  string
 	secured bool
+	// storage is the site's bucket on lerd's RustFS, served through the tunnel
+	// with the site; nil when it keeps no files there.
+	storage *shareStorage
 }
 
 // shareTargetFor resolves a site, and optionally one of its worktree branches,
@@ -269,11 +305,21 @@ func shareTargetFor(site *config.Site, branch string) (shareTarget, error) {
 	if err != nil {
 		return shareTarget{}, err
 	}
-	name := site.Name
+	name, path := site.Name, site.Path
 	if branch != "" {
 		name = site.Name + "-" + gitpkg.SanitizeBranch(branch)
+		// a worktree keeps its own env file, and with it a bucket of its own
+		wts, err := gitpkg.DetectWorktrees(site.Path, site.PrimaryDomain())
+		if err != nil {
+			return shareTarget{}, fmt.Errorf("detecting worktrees: %w", err)
+		}
+		i := slices.IndexFunc(wts, func(wt gitpkg.Worktree) bool { return wt.Branch == branch })
+		if i < 0 {
+			return shareTarget{}, fmt.Errorf("no worktree for branch %q on %s", branch, site.Name)
+		}
+		path = wts[i].Path
 	}
-	return shareTarget{name: name, domain: domain, secured: site.Secured}, nil
+	return shareTarget{name: name, domain: domain, secured: site.Secured, storage: siteShareStorage(path)}, nil
 }
 
 // normalizeBaseDomain cleans up what a user typed for a Cloudflare base domain
@@ -352,7 +398,7 @@ func buildTunnelCommand(tool *shareTool, tunnelName string, target shareTarget, 
 	var cmd *exec.Cmd
 	switch tool.mode {
 	case shareModeNgrok:
-		proxyPort, stopProxy, err := startHostProxy(target.domain, httpPort, httpsPort, target.secured)
+		proxyPort, stopProxy, err := startHostProxy(target.domain, httpPort, httpsPort, target.secured, target.storage)
 		if err != nil {
 			return nil, nil, fmt.Errorf("starting local proxy: %w", err)
 		}
@@ -365,7 +411,7 @@ func buildTunnelCommand(tool *shareTool, tunnelName string, target shareTarget, 
 		}
 		cmd = tool.ngrok.cmd(proxyPort, tool.ngrokToken, headless, name)
 	case shareModeExpose:
-		proxyPort, stopProxy, err := startHostProxy(target.domain, httpPort, httpsPort, target.secured)
+		proxyPort, stopProxy, err := startHostProxy(target.domain, httpPort, httpsPort, target.secured, target.storage)
 		if err != nil {
 			return nil, nil, fmt.Errorf("starting local proxy: %w", err)
 		}
@@ -378,7 +424,7 @@ func buildTunnelCommand(tool *shareTool, tunnelName string, target shareTarget, 
 		}
 		cmd = exec.Command(hostbin.Path("expose"), args...)
 	case shareModeCloudflare:
-		proxyPort, stopProxy, err := startHostProxy(target.domain, httpPort, httpsPort, target.secured)
+		proxyPort, stopProxy, err := startHostProxy(target.domain, httpPort, httpsPort, target.secured, target.storage)
 		if err != nil {
 			return nil, nil, fmt.Errorf("starting local proxy: %w", err)
 		}
@@ -392,7 +438,7 @@ func buildTunnelCommand(tool *shareTool, tunnelName string, target shareTarget, 
 		}
 	case shareModeSSH:
 		// Start a local reverse proxy that rewrites Host so nginx routes correctly.
-		proxyPort, stopProxy, err := startHostProxy(target.domain, httpPort, httpsPort, target.secured)
+		proxyPort, stopProxy, err := startHostProxy(target.domain, httpPort, httpsPort, target.secured, target.storage)
 		if err != nil {
 			return nil, nil, fmt.Errorf("starting local proxy: %w", err)
 		}
@@ -415,6 +461,26 @@ func buildTunnelCommand(tool *shareTool, tunnelName string, target shareTarget, 
 		// token starting with "-" would otherwise reach ssh as a flag.
 		args = append(args, "-R", fmt.Sprintf("%s:localhost:%d", tool.ssh.remotePort, proxyPort), "--", dest)
 		cmd = exec.Command(hostbin.Path("ssh"), args...)
+	case shareModePlugin:
+		proxyPort, stopProxy, err := startHostProxy(target.domain, httpPort, httpsPort, target.secured, target.storage)
+		if err != nil {
+			return nil, nil, fmt.Errorf("starting local proxy: %w", err)
+		}
+		env, err := tool.plugin.OptionEnv()
+		if err != nil {
+			stopProxy()
+			return nil, nil, err
+		}
+		maps.Copy(env, plugins.Env(map[string]string{
+			"port": strconv.Itoa(proxyPort), "site": target.name, "domain": target.domain,
+		}))
+		cmd, err = tool.plugin.Plugin.Command(tool.plugin.Run, plugins.SurfaceShare, nil, env)
+		if err != nil {
+			stopProxy()
+			return nil, nil, err
+		}
+		cmd.Dir = tool.plugin.Plugin.Dir
+		stop = stopProxy
 	default:
 		// Unreachable through pickShareTool, but a nil command here would be a
 		// nil dereference in the caller rather than an error it can report.
@@ -498,6 +564,9 @@ func pickShareTool(useNgrok, useCloudflare, useExpose, useServeo, useLocalhostRu
 		case "pinggy":
 			usePinggy = true
 		default:
+			if t := plugins.ShareToolByID(defaultTool); t != nil {
+				return &shareTool{mode: shareModePlugin, plugin: t}, nil
+			}
 			return nil, fmt.Errorf("unknown default share tool %q in config: run \"lerd share:tool\" to fix it", defaultTool)
 		}
 	}
@@ -679,7 +748,7 @@ func credentialsMissing(name string) bool {
 // It also rewrites Location response headers, replacing the local domain with the
 // tunnel host so browser redirects don't escape to the local .test URL.
 // Returns the chosen port and a stop function.
-func startHostProxy(domain string, httpPort, httpsPort int, secured bool) (int, func(), error) {
+func startHostProxy(domain string, httpPort, httpsPort int, secured bool, storage *shareStorage) (int, func(), error) {
 	var target *url.URL
 	if secured {
 		target = &url.URL{Scheme: "https", Host: fmt.Sprintf("localhost:%d", httpsPort)}
@@ -700,7 +769,7 @@ func startHostProxy(domain string, httpPort, httpsPort int, secured bool) (int, 
 	orig := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		// Save the incoming tunnel host before overwriting.
-		tunnelHost := req.Host
+		tunnelHost := tunnelPublicHost(req)
 		orig(req)
 		// Tell Laravel (and any other framework) the real public host/scheme.
 		req.Header.Set("X-Forwarded-Host", tunnelHost)
@@ -723,8 +792,13 @@ func startHostProxy(domain string, httpPort, httpsPort int, secured bool) (int, 
 		// one to its own client through a header of its own instead.
 		for _, h := range []string{"Location", "Content-Location", "X-Inertia-Location"} {
 			if v := resp.Header.Get(h); v != "" {
-				resp.Header.Set(h, rewriteTunnelURL(v, domain, tunnelHost))
+				resp.Header.Set(h, string(storage.rewrite([]byte(rewriteTunnelURL(v, domain, tunnelHost)), tunnelHost)))
 			}
+		}
+		// Frameworks send asset preloads as Link headers, several URLs per
+		// value, and a dev server URL carries the .test origin.
+		for i, v := range resp.Header.Values("Link") {
+			resp.Header["Link"][i] = string(storage.rewrite(rewriteTunnelBody([]byte(v), domain, tunnelHost), tunnelHost))
 		}
 
 		ct := resp.Header.Get("Content-Type")
@@ -762,7 +836,7 @@ func startHostProxy(domain string, httpPort, httpsPort int, secured bool) (int, 
 			return nil // unknown encoding, leave untouched
 		}
 
-		body = rewriteTunnelBody(body, domain, tunnelHost)
+		body = storage.rewrite(rewriteTunnelBody(body, domain, tunnelHost), tunnelHost)
 		resp.Body = io.NopCloser(bytes.NewReader(body))
 		resp.ContentLength = int64(len(body))
 		resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
@@ -774,11 +848,29 @@ func startHostProxy(domain string, httpPort, httpsPort int, secured bool) (int, 
 		return 0, nil, err
 	}
 
-	srv := &http.Server{Handler: proxy}
+	srv := &http.Server{Handler: withShareStorage(proxy, storage)}
 	go srv.Serve(ln) //nolint:errcheck
 
 	port := ln.Addr().(*net.TCPAddr).Port
 	return port, func() { srv.Close() }, nil
+}
+
+// tunnelPublicHost trusts X-Forwarded-Host only when Host is loopback, which is
+// Expose: it sets Host to the proxy's address and the public host there. Other
+// tunnels pass a visitor's own X-Forwarded-Host through, so their Host wins.
+func tunnelPublicHost(req *http.Request) string {
+	host := req.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		return req.Host
+	}
+	forwarded, _, _ := strings.Cut(req.Header.Get("X-Forwarded-Host"), ",")
+	if forwarded = strings.TrimSpace(forwarded); forwarded != "" {
+		return forwarded
+	}
+	return req.Host
 }
 
 // rewriteTunnelURL swaps the site's own domain for the public one in a single

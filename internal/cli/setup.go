@@ -30,7 +30,9 @@ type setupStep struct {
 	// optional marks a non-essential step whose failure is surfaced as a warning
 	// and skipped rather than aborting setup (e.g. the in-container bun install).
 	optional bool
-	run      func() error
+	// service is the one a worker step needs running, resolved before steps run.
+	service string
+	run     func() error
 }
 
 // NewSetupCmd returns the setup command.
@@ -57,7 +59,7 @@ Steps for all frameworks:
   3. lerd env                — configure env file with lerd service settings
   4. lerd mcp:inject         — inject MCP config (off by default)
   5. npm run <build|production|prod> — build front-end assets (detected from package.json scripts)
-  6. lerd secure             — enable HTTPS via mkcert (off by default)
+  6. lerd secure             — enable HTTPS with lerd's local CA (off by default)
 
 Additional steps for Laravel projects:
   7. php artisan storage:link — create storage symlink
@@ -133,6 +135,35 @@ func printSetupStepPlan(cwd string, skipOpen bool) error {
 	return enc.Encode(setupStepPlan(planSetupSteps(cwd, skipOpen)))
 }
 
+// chooseSetupSteps returns the labels of the steps to run: every step with all,
+// the default selection when there is no terminal to ask on, otherwise the
+// user's pick from a multi-select preloaded with the defaults.
+func chooseSetupSteps(steps []setupStep, all bool) ([]string, error) {
+	var labels, defaults []string
+	for _, s := range steps {
+		labels = append(labels, s.label)
+		if s.enabled {
+			defaults = append(defaults, s.label)
+		}
+	}
+	if all {
+		return labels, nil
+	}
+	if !promptableTTY() {
+		feedback.Note("no terminal to ask on, running the default steps. Pass --all for every step")
+		return defaults, nil
+	}
+	selected := defaults
+	if err := huh.NewForm(
+		huh.NewGroup(
+			newMultiSelect("Setup steps", "", labels, &selected),
+		),
+	).WithTheme(huh.ThemeFunc(huh.ThemeCatppuccin)).Run(); err != nil {
+		return nil, err
+	}
+	return selected, nil
+}
+
 // selectSetupSteps picks the named steps out of a plan, in plan order rather
 // than the order the names arrived in, since the steps depend on each other
 // (the asset build needs the install that precedes it). A name the plan does
@@ -171,6 +202,12 @@ func runNamedSetupSteps(cwd string, labels []string, skipOpen bool) error {
 	for _, label := range skipped {
 		fmt.Printf("→ %s (nothing left to do)\n", label)
 	}
+	// The caller already picked these steps and has no terminal to answer with.
+	chosen := map[string]bool{}
+	for _, s := range selected {
+		chosen[s.label] = true
+	}
+	resolveSetupServices(selected, chosen, true, serviceRunning, nil, ensureSetupService)
 	for _, s := range selected {
 		fmt.Printf("→ %s\n", s.label)
 		if err := s.run(); err != nil {
@@ -199,9 +236,40 @@ func siteServedByPHPFPM(site *config.Site) bool {
 	return !site.IsHostProxy() && !site.IsCustomContainer()
 }
 
-// declaredFalse reports a framework definition explicitly opting a package
-// manager out (`composer: false`, `npm: false`). Empty and "auto" mean "detect".
-func declaredFalse(v string) bool { return strings.EqualFold(strings.TrimSpace(v), "false") }
+// pkgManagerState is what a framework definition's `composer:` / `npm:` field
+// asks for. Anything outside the known set comes from a store newer than this
+// binary, and must not be read as "yes" merely because it is not "false".
+type pkgManagerState int
+
+const (
+	pkgManagerAuto pkgManagerState = iota
+	pkgManagerOff
+	pkgManagerUnknown
+)
+
+func packageManagerState(v string) pkgManagerState {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "auto", "true":
+		return pkgManagerAuto
+	case "false":
+		return pkgManagerOff
+	}
+	return pkgManagerUnknown
+}
+
+// packageManagerEnabled reports whether a setup step should be offered. An
+// unrecognised state falls back to auto-detection, which is what every
+// definition wanted before the field existed, and says so rather than guessing
+// in silence.
+func packageManagerEnabled(declared, name string) bool {
+	switch packageManagerState(declared) {
+	case pkgManagerOff:
+		return false
+	case pkgManagerUnknown:
+		feedback.Warn("framework definition sets %s: %q, which this version of lerd does not understand; falling back to auto-detection. Update lerd to honour it.", name, declared)
+	}
+	return true
+}
 
 // frameworkForSetup resolves the site's framework definition, falling back to
 // detection. Returns a zero Framework rather than nil so callers can read its
@@ -234,38 +302,17 @@ func runSetup(allSteps, skipOpen bool) error {
 	if !linkApplied {
 		feedback.Line("configuring site")
 	}
-	if err := runSetupInit(cwd, allSteps); err != nil {
+	// With no terminal the wizard cannot run either, so it takes the same
+	// auto-detected path --all does.
+	if err := runSetupInit(cwd, allSteps || !promptableTTY()); err != nil {
 		feedback.Warn("%v", err)
 	}
 
 	steps := planSetupSteps(cwd, skipOpen)
-
-	// Determine which steps to run.
-	var selected []string
-	if allSteps {
-		feedback.Begin()
-		for _, s := range steps {
-			selected = append(selected, s.label)
-		}
-	} else {
-		options := make([]string, len(steps))
-		defaults := []string{}
-		for i, s := range steps {
-			options[i] = s.label
-			if s.enabled {
-				defaults = append(defaults, s.label)
-			}
-		}
-
-		selected = defaults // pre-select enabled steps
-		feedback.Begin()
-		if err := huh.NewForm(
-			huh.NewGroup(
-				newMultiSelect("Setup steps", "", options, &selected),
-			),
-		).WithTheme(huh.ThemeFunc(huh.ThemeCatppuccin)).Run(); err != nil {
-			return err
-		}
+	feedback.Begin()
+	selected, err := chooseSetupSteps(steps, allSteps)
+	if err != nil {
+		return err
 	}
 
 	if len(selected) == 0 {
@@ -279,6 +326,15 @@ func runSetup(allSteps, skipOpen bool) error {
 		selectedSet[s] = true
 	}
 
+	unattended := allSteps || !promptableTTY()
+	resolveSetupServices(steps, selectedSet, unattended, serviceRunning, promptConfirm, ensureSetupService)
+	return runSelectedSteps(steps, selectedSet, promptContinue, unattended)
+}
+
+// runSelectedSteps executes the selected steps in order. An unattended run has
+// nobody to ask whether to go on after a failure, so it stops with an error,
+// the same outcome as the prompt's default answer.
+func runSelectedSteps(steps []setupStep, selectedSet map[string]bool, askContinue func() bool, unattended bool) error {
 	// Execute steps in order. Each step's own output is captured behind a single
 	// feedback line and only surfaced when the step fails, matching the link
 	// flow's "action … ✓" styling. The separating blank line was already printed
@@ -303,7 +359,7 @@ func runSetup(allSteps, skipOpen bool) error {
 			}
 			step.Fail(err)
 			_, _ = os.Stdout.Write(out)
-			if !promptContinue() {
+			if unattended || !askContinue() {
 				return fmt.Errorf("setup aborted after %q failed", s.label)
 			}
 			continue
@@ -375,8 +431,8 @@ func planSetupSteps(cwd string, skipOpen bool) []setupStep {
 	// Drupal, WordPress). Honour it, and never offer a JS step to a project with
 	// no package.json at all.
 	setupFW := frameworkForSetup(site, cwd)
-	wantComposer := hasComposerJSON && !declaredFalse(setupFW.Composer)
-	wantJS := hasPackageJSON && !declaredFalse(setupFW.NPM)
+	wantComposer := hasComposerJSON && packageManagerEnabled(setupFW.Composer, "composer")
+	wantJS := hasPackageJSON && packageManagerEnabled(setupFW.NPM, "npm")
 
 	steps := []setupStep{}
 	// composer install only makes sense for a PHP project; skip it entirely for
@@ -506,6 +562,9 @@ func planSetupSteps(cwd string, skipOpen bool) []setupStep {
 			fwName, _ = config.DetectFrameworkForDir(cwd)
 		}
 		if fw, ok := config.GetFrameworkForDir(fwName, cwd); ok {
+			if step, ok := frameworkInstallStep(cwd, fw); ok {
+				steps = append(steps, step)
+			}
 			tplCtx := sitetpl.ForSite(site)
 			for _, sc := range fw.Setup {
 				// Skip commands whose check doesn't pass.
@@ -526,8 +585,10 @@ func planSetupSteps(cwd string, skipOpen bool) []setupStep {
 		}
 	}
 
-	// Only offer the secure step when the site isn't already secured by lerd init.
-	if site == nil || !site.Secured {
+	// Only offer the secure step when the site isn't already secured by lerd init,
+	// and never on a .localhost install, where lerd secure can only refuse.
+	gcfg, _ := config.LoadGlobal()
+	if (site == nil || !site.Secured) && gcfg.DNSManaged() {
 		steps = append(steps, setupStep{
 			label:   "lerd secure",
 			enabled: false,
@@ -591,6 +652,7 @@ func planSetupSteps(cwd string, skipOpen bool) []setupStep {
 				steps = append(steps, setupStep{
 					label:   wn + ":start",
 					enabled: savedWorkers[wn],
+					service: requiredServiceFor(cwd, wd),
 					run: func() error {
 						phpVersion := ownerSite.PHPVersion
 						if phpVersion == "" {
@@ -661,39 +723,11 @@ func detectBuildScript(pkgJSONPath string) string {
 	return ""
 }
 
-// siteUsesRedisQueue returns true if the site at cwd has QUEUE_CONNECTION=redis.
-// Checks .env first, falls back to .env.example (for projects not yet configured).
-func siteUsesRedisQueue(cwd string) bool {
-	for _, name := range []string{".env", ".env.example"} {
-		v := envfile.ReadKey(filepath.Join(cwd, name), "QUEUE_CONNECTION")
-		if v != "" {
-			return v == "redis"
-		}
-	}
-	return false
-}
-
-// siteNeedsStorageLink returns true when storage:link has not been run yet and
-// the site uses the local filesystem disk (the default).
-func siteNeedsStorageLink(cwd string) bool {
-	if _, err := os.Lstat(filepath.Join(cwd, "public", "storage")); err == nil {
-		return false // symlink already exists
-	}
-	for _, name := range []string{".env", ".env.example"} {
-		v := envfile.ReadKey(filepath.Join(cwd, name), "FILESYSTEM_DISK")
-		if v != "" {
-			return v == "local"
-		}
-	}
-	return true // FILESYSTEM_DISK unset → defaults to local
-}
-
-// siteHasStripeSecret returns true if a Stripe secret is present for the
-// project. The live .env is resolved through config.StripeSecretSet so a pinned
-// secret_env_key is honoured (matching what StripeStartForSite will read);
-// .env.example is probed against the candidate keys as a scaffold fallback.
+// siteHasStripeSecret reports whether the listener can sign in, resolved the
+// way StripeStartForSite reads it, with .env.example's candidate keys probed
+// as a scaffold fallback.
 func siteHasStripeSecret(cwd string) bool {
-	if config.StripeSecretSet(cwd) {
+	if config.StripeConfigured(cwd) {
 		return true
 	}
 	for _, key := range config.StripeSecretEnvCandidates {
@@ -708,23 +742,31 @@ func siteHasStripeSecret(cwd string) bool {
 // composerInContainer runs composer inside the project's PHP-FPM container,
 // ensuring the correct PHP version is used for dependency resolution.
 func composerInContainer(dir string, args ...string) error {
-	version, err := phpDet.DetectVersion(dir)
+	version, err := phpDet.VersionForDir(dir)
 	if err != nil {
 		cfg, _ := config.LoadGlobal()
 		version = cfg.PHP.DefaultVersion
 	}
+	composerPhar := composer.PharPath()
+	env := append(composer.Env(dir), "COMPOSER_HOME="+composerHomeDir())
+	if took, err := execOnHostIfNative(dir, append([]string{"php", composerPhar}, args...), env...); took {
+		return err
+	}
 	container := fpmContainerForDir(dir, version)
+	if err := awaitContainerFn(version, container); err != nil {
+		return err
+	}
 
 	podman.EnsurePathMounted(dir, version)
 
 	home := os.Getenv("HOME")
-	composerPhar := composer.PharPath()
 
-	cmdArgs := []string{"exec", "-i", "-w", dir,
-		"--env", "HOME=" + home,
-		"--env", "COMPOSER_HOME=" + filepath.Join(home, ".config", "composer"),
-		container, "php", composerPhar,
+	cmdArgs := []string{"exec", "-i", "-w", dir, "--env", "HOME=" + home}
+	for _, e := range env {
+		cmdArgs = append(cmdArgs, "--env", e)
 	}
+	cmdArgs = append(cmdArgs, debugSiteEnvArgs(dir)...)
+	cmdArgs = append(cmdArgs, container, "php", composerPhar)
 	cmdArgs = append(cmdArgs, args...)
 
 	cmd := podman.Cmd(cmdArgs...)
@@ -734,22 +776,61 @@ func composerInContainer(dir string, args ...string) error {
 	return cmd.Run()
 }
 
+// frameworkInstallStep offers the framework's own installer while the file it
+// writes is absent, ticked, since a fresh project is not usable without it.
+func frameworkInstallStep(cwd string, fw *config.Framework) (setupStep, bool) {
+	inst := fw.Install
+	if inst == nil {
+		return setupStep{}, false
+	}
+	if inst.MissingFile == "" {
+		feedback.Warn("framework definition declares install %q with no missing_file, so lerd cannot tell whether the project is installed; skipping it", inst.Label)
+		return setupStep{}, false
+	}
+	if !config.MatchesRule(cwd, config.FrameworkRule{MissingFile: inst.MissingFile}) {
+		return setupStep{}, false
+	}
+	return setupStep{
+		label:   inst.Label,
+		enabled: true,
+		// Through lerd's shims, like `lerd run`, so php and composer reach the
+		// site's container with the framework's cli_ini applied.
+		run: func() error {
+			c := newCommandExec(cwd, inst.Command)
+			c.Stdin = os.Stdin
+			c.Stdout = os.Stdout
+			c.Stderr = os.Stderr
+			return c.Run()
+		},
+	}, true
+}
+
 func execInContainer(dir, command string) error {
-	version, err := phpDet.DetectVersion(dir)
+	version, err := phpDet.VersionForDir(dir)
 	if err != nil {
 		cfg, _ := config.LoadGlobal()
 		version = cfg.PHP.DefaultVersion
 	}
+	if parts := strings.Fields(command); len(parts) > 0 {
+		if took, err := execOnHostIfNative(dir, parts); took {
+			return err
+		}
+	}
 	container := fpmContainerForDir(dir, version)
+	if err := awaitContainerFn(version, container); err != nil {
+		return err
+	}
 	podman.EnsurePathMounted(dir, version)
 	// This execs php in the container directly, bypassing the shim, so the
 	// framework's cli_ini has to be folded in here too.
-	command = injectPHPIniIntoCommand(command, phpIniArgsForDir(dir))
+	command = injectPHPIniIntoCommand(command, config.CLIIniArgsForDir(dir))
 	parts := strings.Fields(command)
 	if len(parts) == 0 {
 		return fmt.Errorf("empty setup command")
 	}
-	cmdArgs := append([]string{"exec", "-i", "-w", dir, container}, parts...)
+	cmdArgs := append([]string{"exec", "-i", "-w", dir}, debugSiteEnvArgs(dir)...)
+	cmdArgs = append(cmdArgs, container)
+	cmdArgs = append(cmdArgs, parts...)
 	cmd := podman.Cmd(cmdArgs...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

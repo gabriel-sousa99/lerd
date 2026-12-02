@@ -124,13 +124,18 @@ func pullArgs(image string) []string {
 	return append(args, image)
 }
 
+// OfflineKeeps reports whether offline mode leaves image as it is instead of
+// pulling or rebuilding it. Only an image that is missing outright is worth the
+// bytes on a metered connection, so whatever already works is kept.
+func OfflineKeeps(image string) bool {
+	return imagepull.Offline() && ImageExists(image)
+}
+
 // runPull builds and runs `podman pull image`, sending podman's stdout and
 // stderr to the given writers so the three entry points share one error-wrap
 // and one platform-aware argv (pullArgs).
 func runPull(image string, stdout, stderr io.Writer) error {
-	// Offline keeps whatever already works: only an image that is missing
-	// outright is worth the bytes on a metered connection.
-	if imagepull.Offline() && ImageExists(image) {
+	if OfflineKeeps(image) {
 		fmt.Fprintf(stdout, "Offline: keeping the local %s\n", PlatformImage(image))
 		return nil
 	}
@@ -297,12 +302,36 @@ func ServiceVersionLabel(image string) string {
 
 // ContainerRunning returns true if the named container is running.
 func ContainerRunning(name string) (bool, error) {
+	if _, running, listed := memoRunID(name); running || listed {
+		return running, nil
+	}
 	out, err := Run("inspect", "--format={{.State.Running}}", name)
 	if err != nil {
 		// container doesn't exist
 		return false, nil
 	}
 	return strings.TrimSpace(out) == "true", nil
+}
+
+// ContainerImageID returns the ID of the image the named container runs, or ""
+// when the container does not exist.
+func ContainerImageID(name string) string {
+	out, err := Run("inspect", "--format={{.Image}}", name)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// ContainerRunningKnown is ContainerRunning that tells a missing container
+// apart from a podman that could not be asked: known is false when inspect
+// failed for any reason other than the container not existing.
+func ContainerRunningKnown(name string) (running, known bool) {
+	out, err := Run("inspect", "--format={{.State.Running}}", name)
+	if err != nil {
+		return false, strings.Contains(err.Error(), "no such")
+	}
+	return strings.TrimSpace(out) == "true", true
 }
 
 // ContainerStartedAt returns the running container's last start time and whether

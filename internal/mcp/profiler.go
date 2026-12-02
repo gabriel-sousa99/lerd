@@ -86,6 +86,9 @@ func execProfilerReport(args map[string]any) (any, *rpcError) {
 	if errBody := ensureFPMStartedMCP(phpVersion, short, container); errBody != nil {
 		return errBody, nil
 	}
+	if err := wakeSiteServicesMCP(projectPath); err != nil {
+		return toolErr(err.Error()), nil
+	}
 
 	// SPX_REPORT=fp prints a flat profile to the run's output instead of storing it
 	// for the web UI, which is the machine-readable form an agent can act on.
@@ -94,6 +97,7 @@ func execProfilerReport(args map[string]any) (any, *rpcError) {
 		cmdArgs = append(cmdArgs, "--env", e)
 	}
 	cmdArgs = append(cmdArgs, envpass.Args(projectPath, os.Environ())...)
+	cmdArgs = append(cmdArgs, phpDet.SiteEnvArgs(projectPath)...)
 	cmdArgs = append(cmdArgs, container, "php")
 	cmdArgs = append(cmdArgs, argv...)
 
@@ -101,7 +105,7 @@ func execProfilerReport(args map[string]any) (any, *rpcError) {
 	cmd := podman.Cmd(cmdArgs...)
 	cmd.Stdout = &out
 	cmd.Stderr = &out
-	runErr := cmd.Run()
+	runErr := runCall(cmd, container)
 
 	report := extractSpxReport(stripANSI(out.String()))
 	if !strings.Contains(report, "SPX Report") {

@@ -36,7 +36,7 @@ The answers are saved to `.lerd.yaml` in the project root and applied immediatel
 
 The HTTPS question starts on yes for a project with nothing committed yet, so a new site ends up served over https without anyone having to answer for it. A project whose `.lerd.yaml` already exists keeps what that file asks for, and a site already registered on http stays there when the file never recorded the field.
 
-The Node version field asks which version, not whether. It is prefilled like the PHP field above it, from `.lerd.yaml` if a version is already saved and otherwise from `.nvmrc`, `.node-version`, `package.json` engines or the global default. Accepting it writes `node_version` to `.lerd.yaml`, which outranks all four from then on. Clear the field and no version is saved, so the project keeps resolving its own.
+The Node version field asks which version, not whether. It is prefilled like the PHP field above it, from `.lerd.yaml` if a version is already saved and otherwise from `.nvmrc`, `.node-version`, `mise.toml` or `.tool-versions`, `package.json` engines or the global default. Accepting it writes `node_version` to `.lerd.yaml`, which outranks all of them from then on. Clear the field and no version is saved, so the project keeps resolving its own.
 
 The services list includes both built-in services and any custom services already registered with `lerd service add`. The workers step pre-selects workers based on the framework and detected packages; Horizon is shown automatically when `laravel/horizon` is in `composer.json`, replacing the generic queue option.
 
@@ -104,6 +104,8 @@ After the wizard, a checkbox list appears with all available steps pre-selected 
 
 The `lerd secure` step is omitted entirely when HTTPS was already enabled in the init wizard, because there is nothing left to do.
 
+The dashboard's Add site wizard ends on the same list, and every step on it is optional. With nothing ticked the footer offers only the ways to finish: **View in Dashboard**, which ends the wizard on the site's page, and **Open in browser**, which does the same and opens the site itself in a new tab. Ticking a step brings back **Run setup** and **Skip setup**.
+
 On a machine where `.lerd.yaml` already exists the wizard is skipped and the saved configuration is applied silently before the step selector appears.
 
 `lerd link` also applies `.lerd.yaml` when the file is present, so cloning a repo and running `lerd link` is enough to restore the full environment without running `lerd setup` or `lerd init` first. When workers are configured in `.lerd.yaml` but not yet running, `lerd link` prompts to run `lerd setup` so you can install dependencies, run migrations, and start workers in the right order.
@@ -124,7 +126,7 @@ See [Configuration](../configuration.md#per-project-config-lerd-yaml) for the fu
 
 ## Automatic version switching
 
-When the Lerd watcher is running it monitors `.lerd.yaml`, `.php-version`, `.node-version`, and `.nvmrc` in every linked site directory. If any of these files change, for example after a `git checkout` to a branch with a different `.lerd.yaml`, Lerd automatically:
+When the Lerd watcher is running it monitors `.lerd.yaml`, `.php-version`, `.node-version`, `.nvmrc`, `mise.toml`, `.mise.toml` and `.tool-versions` in every linked site directory. If any of these files change, for example after a `git checkout` to a branch with a different `.lerd.yaml`, Lerd automatically:
 
 1. Re-detects the PHP and Node versions for the site.
 2. Updates the site registry.
@@ -163,6 +165,8 @@ If a step fails, you are prompted to continue or abort:
   Continue with remaining steps? [y/N]:
 ```
 
+In the dashboard's site wizard, a step that fails with only an exit status is reported with the reason it printed above it, so a missing PHP version reads `PHP 8.6 is not installed (…/php-native-8.6) — composer install: exit status 1` rather than the exit status alone. The reason is the step's own `✗` line when it has one, otherwise the message of a Composer error such as an invalid `composer.json`, otherwise the step's last line of output, and it is never taken from an earlier step.
+
 ---
 
 ## Flags
@@ -173,6 +177,10 @@ If a step fails, you are prompted to continue or abort:
 | `--skip-open` | Skip opening the browser at the end |
 | `--list-steps` | Print the steps this directory would run as JSON and exit, configuring nothing |
 | `--step "<label>"` | Run only the named step, repeatable, skipping the configure phase |
+
+Run without a terminal and with none of these flags, `lerd setup` asks nothing: the configure phase takes the same auto-detected path `--all` does, and the steps that are selected by default run, so a script gets the same result as pressing Enter at the selector. When a step fails, an interactive run asks whether to continue; `--all` and a run without a terminal stop there and exit with an error naming the step.
+
+A worker step whose definition declares `requires_service` needs that service running. Before the steps run, `lerd setup` asks whether to install and start any such service that is not running; answering no skips the workers that need it. With `--all`, without a terminal, or through `--step`, the service is installed from the store and started without asking.
 
 `--list-steps` and `--step` are how a caller with no terminal works through the
 same list the selector shows: the dashboard's site wizard enumerates the steps

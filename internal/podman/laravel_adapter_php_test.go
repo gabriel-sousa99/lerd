@@ -2,15 +2,11 @@ package podman
 
 import (
 	"encoding/json"
-	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 )
 
 // runLaravelAdapterPHP writes the real laravel-adapter.php next to a probe
@@ -43,30 +39,8 @@ func runLaravelAdapterPHP(t *testing.T, body string) []string {
 		t.Skip("php cannot read host files (containerised/sandboxed wrapper); native php needed")
 	}
 
-	sock := shortSocketPath(t)
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	defer ln.Close()
-
-	var mu sync.Mutex
-	var lines []string
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			b, _ := io.ReadAll(conn)
-			conn.Close()
-			if s := strings.TrimSpace(string(b)); s != "" {
-				mu.Lock()
-				lines = append(lines, s)
-				mu.Unlock()
-			}
-		}
-	}()
+	sink := listenCapture(t, false)
+	sock := sink.sock
 
 	script := strings.ReplaceAll(body, "ADAPTER", phpQuote(adapterPath))
 	scriptPath := filepath.Join(dir, "probe.php")
@@ -85,11 +59,8 @@ func runLaravelAdapterPHP(t *testing.T, body string) []string {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("php run failed: %v\n%s", err, out)
 	}
-	time.Sleep(200 * time.Millisecond) // let the accept loop drain
-
-	mu.Lock()
-	defer mu.Unlock()
-	return append([]string(nil), lines...)
+	lines, _ := sink.result()
+	return lines
 }
 
 // TestLaravelAdapterPHP_StampsCommandForCLI pins that the adapter's own
@@ -129,6 +100,37 @@ require ADAPTER;
 	}
 	if e.Ctx.Type != "cli" {
 		t.Errorf("ctx.type = %q, want cli", e.Ctx.Type)
+	}
+}
+
+// TestLaravelAdapterPHP_SiteFallsBackToWorkingDir pins the collector's fallback:
+// a parallel test runner's worker processes do not inherit LERD_SITE, so the
+// site comes from the project directory the CLI runs in.
+func TestLaravelAdapterPHP_SiteFallsBackToWorkingDir(t *testing.T) {
+	lines := runLaravelAdapterPHP(t, `<?php
+putenv('LERD_SITE');
+unset($_SERVER['LERD_SITE'], $_ENV['LERD_SITE']);
+$dir = sys_get_temp_dir() . '/acme-site-' . getmypid();
+@mkdir($dir);
+chdir($dir);
+define('LERD_DEVTOOLS_ON', true);
+require ADAPTER;
+\Lerd\LaravelAdapter\emit('query', ['sql' => 'select 1']);
+rmdir($dir);
+`)
+	if len(lines) != 1 {
+		t.Fatalf("got %d events, want 1: %v", len(lines), lines)
+	}
+	var e struct {
+		Ctx struct {
+			Site string `json:"site"`
+		} `json:"ctx"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &e); err != nil {
+		t.Fatalf("bad JSON line %q: %v", lines[0], err)
+	}
+	if !strings.HasPrefix(e.Ctx.Site, "acme-site-") {
+		t.Errorf("ctx.site = %q, want the working directory's name", e.Ctx.Site)
 	}
 }
 
@@ -432,5 +434,228 @@ $events->fire('Illuminate\\Queue\\Events\\JobQueued', $queued);
 		if e.Data.Payload[k] != v {
 			t.Errorf("payload[%s] = %q, want %q", k, e.Data.Payload[k], v)
 		}
+	}
+}
+
+// TestLaravelAdapterPHP_NamesTheTemplateThatBuiltTheMail checks a caught message
+// carries the template it was rendered from, both in the capture event and as a
+// header the mail catcher itself shows.
+func TestLaravelAdapterPHP_NamesTheTemplateThatBuiltTheMail(t *testing.T) {
+	lines := runLaravelAdapterPHP(t, `<?php
+`+fakeLaravelApp+`
+class FakeHeaders {
+    public $added = [];
+    public function addTextHeader($name, $value) { $this->added[$name] = $value; }
+}
+class FakeMessage {
+    public $headers;
+    public function __construct() { $this->headers = new FakeHeaders(); }
+    public function getHeaders() { return $this->headers; }
+    public function getSubject() { return 'Your invoice'; }
+    public function getHtmlBody() { return '<p>hi</p>'; }
+    public function getTo() { return []; }
+    public function getFrom() { return []; }
+    public function getCc() { return []; }
+}
+class FakeViewFile {
+    private $name; private $path;
+    public function __construct($name, $path) { $this->name = $name; $this->path = $path; }
+    public function getName() { return $this->name; }
+    public function getPath() { return $this->path; }
+    public function getData() { return ['invoice' => 'INV-1']; }
+}
+class FakeViewFactory {
+    public $cbs = [];
+    public function composer($pattern, $cb) { $this->cbs[] = $cb; }
+    public function compose($v) { foreach ($this->cbs as $cb) { $cb($v); } }
+    public function getShared() { return []; }
+}
+$GLOBALS['__lerd_fake_app']['view'] = new FakeViewFactory();
+$GLOBALS['__lerd_fake_app']['config'] = ['view.compiled' => '/app/storage/framework/views'];
+define('LERD_DEVTOOLS_ON', true);
+require ADAPTER;
+$app = $GLOBALS['__lerd_fake_app'];
+$app['view']->compose(new FakeViewFile('mail.invoice', '/app/resources/views/mail/invoice.blade.php'));
+$msg = new FakeMessage();
+$e = new FakeMailEvent();
+$e->message = $msg;
+$app['events']->fire('Illuminate\\Mail\\Events\\MessageSending', $e);
+\Lerd\LaravelAdapter\emit('header', ['value' => $msg->headers->added['X-Lerd-View'] ?? 'MISSING']);
+`)
+
+	type ev struct {
+		Kind string `json:"kind"`
+		Data struct {
+			Views   []string `json:"views"`
+			Subject string   `json:"subject"`
+			Value   string   `json:"value"`
+		} `json:"data"`
+	}
+	var mail, header *ev
+	for _, line := range lines {
+		var e ev
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("bad JSON line %q: %v", line, err)
+		}
+		cp := e
+		switch e.Kind {
+		case "mail":
+			mail = &cp
+		case "header":
+			header = &cp
+		}
+	}
+	if mail == nil {
+		t.Fatalf("no mail event captured: %v", lines)
+	}
+	if len(mail.Data.Views) != 1 || mail.Data.Views[0] != "mail.invoice" {
+		t.Errorf("mail views = %v, want the template it rendered", mail.Data.Views)
+	}
+	if header == nil || header.Data.Value != "mail.invoice" {
+		t.Errorf("X-Lerd-View = %v, want the template the catcher should show", header)
+	}
+}
+
+// TestLaravelAdapterPHP_ReportsNotificationsOffTheMailChannel checks a
+// notification sent on any channel but mail reaches the messages lens with the
+// channel, the notification that built it and where it was routed, and that a
+// mail notification is left to the mail listener that reports it in full.
+func TestLaravelAdapterPHP_ReportsNotificationsOffTheMailChannel(t *testing.T) {
+	lines := runLaravelAdapterPHP(t, `<?php
+`+fakeLaravelApp+`
+class FakeNotificationEvent { public $notifiable; public $notification; public $channel; }
+class OrderShipped {}
+class FakeUser {
+    public function routeNotificationFor($channel) { return $channel === 'vonage' ? '+40711000000' : null; }
+}
+class RefusingUser {
+    public function routeNotificationFor($channel) { throw new \RuntimeException('no route'); }
+}
+define('LERD_DEVTOOLS_ON', true);
+require ADAPTER;
+$events = $GLOBALS['__lerd_fake_app']['events'];
+
+$e = new FakeNotificationEvent();
+$e->notifiable = new FakeUser();
+$e->notification = new OrderShipped();
+$e->channel = 'vonage';
+$events->fire('Illuminate\\Notifications\\Events\\NotificationSending', $e);
+
+// A custom channel arrives as its class and reads as its own short name.
+$e2 = new FakeNotificationEvent();
+$e2->notifiable = new FakeUser();
+$e2->notification = new OrderShipped();
+$e2->channel = 'App\\Notifications\\Channels\\WhatsAppChannel';
+$events->fire('Illuminate\\Notifications\\Events\\NotificationSending', $e2);
+
+// Mail is the mail listener's, reported there in full.
+$e3 = new FakeNotificationEvent();
+$e3->notifiable = new FakeUser();
+$e3->notification = new OrderShipped();
+$e3->channel = 'mail';
+$events->fire('Illuminate\\Notifications\\Events\\NotificationSending', $e3);
+
+// A notifiable that refuses to answer must not take the row down with it.
+$e4 = new FakeNotificationEvent();
+$e4->notifiable = new RefusingUser();
+$e4->notification = new OrderShipped();
+$e4->channel = 'vonage';
+$events->fire('Illuminate\\Notifications\\Events\\NotificationSending', $e4);
+`)
+
+	type ev struct {
+		Kind string `json:"kind"`
+		Data struct {
+			Channel      string `json:"channel"`
+			To           string `json:"to"`
+			Notification string `json:"notification"`
+		} `json:"data"`
+	}
+	var msgs []ev
+	for _, line := range lines {
+		var e ev
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("bad JSON line %q: %v", line, err)
+		}
+		if e.Kind == "message" {
+			msgs = append(msgs, e)
+		}
+	}
+	if len(msgs) != 3 {
+		t.Fatalf("got %d messages, want one per non-mail notification: %v", len(msgs), lines)
+	}
+	if msgs[0].Data.Channel != "vonage" || msgs[0].Data.To != "+40711000000" || msgs[0].Data.Notification != "OrderShipped" {
+		t.Errorf("first = %+v, want the channel, the route and the notification", msgs[0].Data)
+	}
+	if msgs[1].Data.Channel != "whatsapp" {
+		t.Errorf("custom channel = %q, want its own short name", msgs[1].Data.Channel)
+	}
+	if msgs[2].Data.To != "" || msgs[2].Data.Channel != "vonage" {
+		t.Errorf("refusing notifiable = %+v, want the row without a recipient", msgs[2].Data)
+	}
+}
+
+// TestLaravelAdapterPHP_KeepsTheExtensionsRequestID pins that a request's
+// adapter events carry the extension's id, the one sent as X-Lerd-Rid, so the
+// header and the events name the same request.
+func TestLaravelAdapterPHP_KeepsTheExtensionsRequestID(t *testing.T) {
+	lines := runLaravelAdapterPHP(t, `<?php
+define('LERD_DEVTOOLS_ON', true);
+define('LERD_DEVTOOLS_RID', 'ext-rid-1');
+require ADAPTER;
+\Lerd\LaravelAdapter\emit('query', ['sql' => 'select 1']);
+`)
+	if len(lines) != 1 {
+		t.Fatalf("got %d events, want 1: %v", len(lines), lines)
+	}
+	var e struct {
+		Ctx struct {
+			RID string `json:"rid"`
+		} `json:"ctx"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &e); err != nil {
+		t.Fatalf("bad JSON line %q: %v", lines[0], err)
+	}
+	if e.Ctx.RID != "ext-rid-1" {
+		t.Errorf("ctx.rid = %q, want the extension's id", e.Ctx.RID)
+	}
+}
+
+// TestLaravelAdapterPHP_OwnPropertiesRaisesNoDeprecation pins that describing a
+// payload stays silent on PHP 8.5, where setAccessible() is deprecated: the app's
+// error handler would log it against every request that fires an event.
+func TestLaravelAdapterPHP_OwnPropertiesRaisesNoDeprecation(t *testing.T) {
+	lines := runLaravelAdapterPHP(t, `<?php
+define('LERD_DEVTOOLS_ON', true);
+require ADAPTER;
+class Probe { private $held = 'kept'; }
+$raised = [];
+set_error_handler(function ($no, $msg) use (&$raised) { $raised[] = $msg; return true; });
+$props = \Lerd\LaravelAdapter\own_properties(new Probe());
+restore_error_handler();
+\Lerd\LaravelAdapter\send(['raised' => $raised, 'props' => $props]);
+`)
+	assertOwnPropertiesSilent(t, lines)
+}
+
+// assertOwnPropertiesSilent reads the single probe event the adapter and
+// collector tests ship: no PHP error raised, and the private value still read.
+func assertOwnPropertiesSilent(t *testing.T, lines []string) {
+	t.Helper()
+	if len(lines) != 1 {
+		t.Fatalf("got %d events, want 1: %v", len(lines), lines)
+	}
+	var e struct {
+		Raised []string          `json:"raised"`
+		Props  map[string]string `json:"props"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &e); err != nil {
+		t.Fatalf("bad JSON line %q: %v", lines[0], err)
+	}
+	if len(e.Raised) != 0 {
+		t.Errorf("raised %v, want none", e.Raised)
+	}
+	if e.Props["held"] != "kept" {
+		t.Errorf("props = %v, want the private value read", e.Props)
 	}
 }

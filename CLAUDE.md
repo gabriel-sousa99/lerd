@@ -1,7 +1,7 @@
 # CLAUDE.md — agent guide for the lerd codebase
 
-You are a coding agent working on **lerd**: an open-source, Herd-like local PHP
-development environment for Linux and macOS (Windows via WSL2, beta). It runs
+You are a coding agent working on **lerd**: an open-source local PHP
+development environment for Linux and macOS (Windows via WSL2). It runs
 Nginx, PHP-FPM, and services as rootless Podman containers, and ships a built-in
 Svelte web UI, a TUI, a CLI, and an MCP server. No Docker, no sudo, no system
 pollution.
@@ -12,10 +12,10 @@ habit, the rule wins.
 
 ---
 
-## 1. The three design laws
+## 1. The four design laws
 
 Almost every mistake an agent makes here is a violation of one of these. Check
-your change against all three before writing code.
+your change against all four before writing code.
 
 1. **Store-first, never hardcode.** lerd ships only the default stack. Every
    framework lives in `lerd-frameworks/` and every service in `lerd-services/`,
@@ -33,7 +33,15 @@ your change against all three before writing code.
    yourself branching on a framework name in Go, the logic is in the wrong layer
    — move it into the store as declarative data.
 
-3. **Env belongs to sites, not workers.** All environment variables live in the
+3. **A store change must not break an older binary.** Definitions reach every
+   install within a day with no version gate, so the schema may only grow: add
+   optional keys, never retype or remove one, and treat a key's accepted values
+   as part of its type — widening an enum breaks the old binary's switch exactly
+   as retyping does. In Go, a value from the store you do not recognise is
+   refused with a message naming it, never defaulted. See
+   `docs/usage/framework-definitions.md` for the full rule.
+
+4. **Env belongs to sites, not workers.** All environment variables live in the
    site's `.env`. Workers never declare env vars. Service presets inject their
    host/port/credentials into the site `.env` via the framework's `env.services`
    mapping.
@@ -86,6 +94,9 @@ three laws in §1. If it's store data, you're editing YAML, not Go.
 New functionality **must** include tests, and behaviour changes must update them.
 A PR without corresponding test coverage will not merge. Write the failing test,
 then make it pass. Keep tests out of `/tmp` — those get wiped; use a repo fixture.
+A behaviour change also updates the release lanes: the matching check in
+`tests/vm/phases/` and its checkbox in `tests/release-test-plan.md`, or the next
+release's lanes fail on it.
 
 ### Step 3 — Implement (DRY, KISS)
 Reuse existing patterns and helpers; do not duplicate. In the web UI, extract
@@ -159,6 +170,14 @@ and `lerd-env/services` repos. A store change ships to every install within ~24h
 with no binary release and no Go code. That is the point — resist the urge to
 "just add it in Go."
 
+- **A plugin that needs something lerd does not offer yet** (a new event to
+  hook, or a job like `worktree_database` it can take charge of): extend the
+  plugin system in Go, following `docs/contributing/plugins.md`. Three rules:
+  Go never names a particular plugin, events fire once from the shared
+  operation every surface uses, and a new `provides` job needs a real plugin
+  asking for it. Never help a plugin work around a gap by editing lerd's
+  config files or containers.
+
 ---
 
 ## 6. Commit conventions
@@ -186,6 +205,10 @@ with no binary release and no Go code. That is the point — resist the urge to
 - PR body is human prose. **Do not** add: a Test plan, a Verified/Tested section,
   a checklist (`- [ ]` / `- [x]`), a "Notes for reviewers" section, or file:line
   citations. We own the project; there is no external reviewer to address.
+- A PR that changes the web UI, TUI or tray needs before/after screenshots in
+  its description; the `UI Screenshots` check fails without one. Capture them
+  from the installed build and hand them to the human to attach, since `gh`
+  cannot upload images. Use the `no-ui-change` label only for invisible refactors.
 - Issue linking: feature PRs use `Closes #N` (auto-close on merge). Bug-report
   issues use `Refs #N` and stay open until the stable release ships — **except**
   security issues, which close once the fix merges to main.

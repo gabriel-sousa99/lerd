@@ -29,10 +29,19 @@ func notifySink(cfg *config.GlobalConfig, nativeSupported func() bool) sink {
 	if cfg == nil || !cfg.IsNotificationsEnabled() {
 		return sinkOff
 	}
-	if cfg.NotificationTarget() == config.NotifyTargetNative && nativeSupported() {
+	if notifyTarget(cfg) == config.NotifyTargetNative && nativeSupported() {
 		return sinkNative
 	}
 	return sinkBrowser
+}
+
+// notifyTarget is the sink in effect: the one the user chose, or native while a
+// desktop app listens and none was chosen, since raising them is what it is for.
+func notifyTarget(cfg *config.GlobalConfig) string {
+	if cfg.Notifications.Target == "" && desktopApps.listening() {
+		return config.NotifyTargetNative
+	}
+	return cfg.NotificationTarget()
 }
 
 // nativeRequest maps a notification to a native desktop request, using the
@@ -62,6 +71,18 @@ var (
 	desktopSupported        = desktopnotify.Supported
 )
 
+// alwaysRaised names the kinds that reach the desktop even while a dashboard
+// window has focus. The focus rule exists because the dashboard is already
+// showing whatever the notification would say, which holds for a captured mail
+// or a finished operation sitting on screen. It does not hold for a message: it
+// went to a real person, off a machine that cannot take it back and usually for
+// money, and the developer watching a different tab of the dashboard has no
+// sign of it at all. The test notification is raised for its own reason, being
+// the proof that the desktop path works.
+func alwaysRaised(kind string) bool {
+	return kind == "test" || kind == "message"
+}
+
 func dispatchNotification(n push.Notification) {
 	cfg, err := config.LoadGlobal()
 	if err != nil {
@@ -72,17 +93,26 @@ func dispatchNotification(n push.Notification) {
 	// one is open. The event still rides the websocket to the page. The test
 	// notification is the exception: its whole job is to prove the desktop path
 	// works, and it is always sent from the settings panel, which has focus.
-	focused := uiWindowFocused() && n.Kind != "test"
-	switch notifySink(cfg, desktopSupported) {
-	case sinkOff:
+	focused := uiWindowFocused() && !alwaysRaised(n.Kind)
+	// A desktop app listening can raise a notification even where lerd has no
+	// emitter of its own.
+	nativeSupported := func() bool { return desktopApps.listening() || desktopSupported() }
+	sink := notifySink(cfg, nativeSupported)
+	if sink == sinkOff {
 		return
+	}
+	// Recorded before any page hears it, so the bell holds it whether or not a
+	// dashboard is open.
+	payload, err := recordNotification(n)
+	if err != nil {
+		return
+	}
+	switch sink {
 	case sinkNative:
 		// Every open page gets the event either way, so the notification centre
 		// holds what the desktop showed while the user was away as well as what
 		// it was asked not to show.
-		if payload, err := n.Payload(); err == nil {
-			broker.broadcastNotification(payload)
-		}
+		broker.broadcastNotification(payload)
 		if focused {
 			return
 		}
@@ -91,14 +121,14 @@ func dispatchNotification(n push.Notification) {
 		if n.Kind != "test" && !cfg.NativeKindEnabled(n.Kind) {
 			return
 		}
-		if _, err := emitDesktopNotification(nativeRequest(n)); err != nil {
+		req := nativeRequest(n)
+		if desktopApps.deliver(req) {
+			return
+		}
+		if _, err := emitDesktopNotification(req); err != nil {
 			fmt.Printf("[notifier] native notify failed: %v\n", err)
 		}
 	default:
-		payload, err := n.Payload()
-		if err != nil {
-			return
-		}
 		broker.broadcastNotification(payload)
 		if focused {
 			// Web Push exists to reach a page that isn't there to listen; a

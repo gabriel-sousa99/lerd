@@ -3,7 +3,6 @@ package cli
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -12,6 +11,8 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/desktopapp"
 	"github.com/gabriel-sousa99/lerd/internal/dns"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
+	"github.com/gabriel-sousa99/lerd/internal/nativephp"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/services"
 	"github.com/spf13/cobra"
@@ -19,30 +20,62 @@ import (
 
 // NewUninstallCmd returns the uninstall command.
 func NewUninstallCmd() *cobra.Command {
-	var force bool
+	var force, keepData bool
 	cmd := &cobra.Command{
 		Use:   "uninstall",
 		Short: "Remove Lerd and all its components",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			return runUninstall(force)
+			return runUninstall(force, keepData)
 		},
 	}
-	cmd.Flags().BoolVar(&force, "force", false, "Skip confirmation prompts")
+	cmd.Flags().BoolVar(&force, "force", false, "Skip confirmation prompts and remove everything, data included")
+	cmd.Flags().BoolVar(&keepData, "keep-data", false, "Skip confirmation prompts but keep config, databases and images for a later reinstall")
 	return cmd
 }
 
-func runUninstall(force bool) error {
+// uninstallPlan is what an uninstall removes beyond lerd itself.
+type uninstallPlan struct {
+	removeData, removeMCP, removeMkcertCA, purgeImages, removeDesktopApp bool
+	// restoreEnvs are the project paths whose pre-lerd env file goes back.
+	restoreEnvs []string
+}
+
+// uninstallPlanFor settles the plan from the flags, asking only when neither
+// says what to do. A refusal is an error so a script never reads it as done.
+func uninstallPlanFor(force, keepData bool) (uninstallPlan, error) {
+	if keepData {
+		return uninstallPlan{removeMCP: true, removeMkcertCA: true}, nil
+	}
+	if force {
+		return uninstallPlan{removeData: true, removeMCP: true, removeMkcertCA: true, purgeImages: true, removeDesktopApp: desktopAppInstalled()}, nil
+	}
+	if !feedback.Confirm("This will stop all containers and remove lerd. Continue?", false) {
+		return uninstallPlan{}, fmt.Errorf("uninstall aborted")
+	}
+	return uninstallPlan{
+		removeData:       confirmRemoveData(),
+		removeMCP:        confirmRemoveMCPIntegration(),
+		removeMkcertCA:   confirmRemoveMkcertCA(),
+		purgeImages:      confirmPurgeLerdImages(),
+		removeDesktopApp: desktopAppInstalled() && confirmRemoveDesktopApp(),
+		restoreEnvs:      confirmRestoreEnvs(),
+	}, nil
+}
+
+func runUninstall(force, keepData bool) error {
 	feedback.Begin()
 	feedback.Line("uninstalling lerd")
 
-	if !force {
-		if !feedback.Confirm("This will stop all containers and remove lerd. Continue?", false) {
-			feedback.Line("aborted")
-			return nil
-		}
+	plan, err := uninstallPlanFor(force, keepData)
+	if err != nil {
+		return err
 	}
-
-	removeData := force || confirmRemoveData()
+	// Asked once the uninstall is confirmed, while the person is still reading;
+	// --force and --keep-data promise no prompts, so only a plain run asks.
+	if !force && !keepData {
+		offerUninstallFeedback()
+	}
+	removeData := plan.removeData
 
 	// Global npm packages the npm shim captured into lerd's prefix would
 	// silently vanish with the data dir — nobody expects uninstalling a dev
@@ -61,19 +94,28 @@ func runUninstall(force bool) error {
 		}
 	}
 
-	removeMCP := force || confirmRemoveMCPIntegration()
-	removeMkcertCA := force || confirmRemoveMkcertCA()
-	purgeImages := force || confirmPurgeLerdImages()
+	removeMCP := plan.removeMCP
+	removeMkcertCA := plan.removeMkcertCA
+	purgeImages := plan.purgeImages
 
 	// DNS teardown runs outside the step runner because it may prompt for sudo;
 	// the lock glyph warns that the password prompt below is expected.
 	feedback.Sudo("Removing DNS configuration")
-	dns.Teardown()
+	if err := stopWatcherThenTeardownDNS(podman.StopUnit, unitStopped, dns.Teardown); err != nil {
+		return err
+	}
+	removePortDropIn()
+	removeLoopbackRedirect()
+
+	if !removeData {
+		_ = config.SetKeptServices(installedDefaultServices(knownServices(), podman.QuadletInstalled))
+	}
 
 	step("Stopping containers and services")
 	{
 		// Use the service manager so this works on both Linux (systemd/quadlet)
 		// and macOS (launchd plists).
+		stopNativePools(nativephp.ListInstalled(), nativephp.Stop)
 		seen := map[string]bool{}
 		for _, unit := range services.Mgr.ListContainerUnits("lerd-*") {
 			seen[unit] = true
@@ -114,6 +156,45 @@ func runUninstall(force bool) error {
 		ok()
 	}
 
+	if plan.removeDesktopApp {
+		step("Removing the Lerd desktop app")
+		if err := removeDesktopApp(removeData); err != nil {
+			fmt.Println(feedback.Amber("!"))
+			feedback.Note(err.Error())
+		} else {
+			ok()
+		}
+	}
+
+	if found, err := removeOmarchyGlance(); found {
+		step("Removing the Lerd Glance plugin from the Omarchy bar")
+		if err != nil {
+			fmt.Println(feedback.Amber("!"))
+			feedback.Note("remove it with: omarchy-plugin-remove " + glancePluginID + " --yes")
+		} else {
+			ok()
+		}
+	}
+
+	if found, err := removeNoctaliaTemplate(); found {
+		step("Removing the Noctalia theme template")
+		if err != nil {
+			fmt.Println(feedback.Amber("!"))
+			feedback.Note(err.Error())
+		} else {
+			ok()
+		}
+	}
+
+	if platform.Current.WindowsSide {
+		step("Removing lerd from Windows")
+		if err := removeWindowsSide(); err != nil {
+			fmt.Printf(" %v\n", err)
+		} else {
+			ok()
+		}
+	}
+
 	step("Reloading service manager")
 	_ = podman.DaemonReloadFn()
 	ok()
@@ -128,14 +209,7 @@ func runUninstall(force bool) error {
 	}
 
 	if removeMkcertCA {
-		feedback.Sudo("Uninstalling mkcert CA from system trust stores")
-		cmd := exec.Command(certs.MkcertPath(), "-uninstall")
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		_ = cmd.Run()
-		// mkcert only removes the anchor it wrote itself, so the one lerd
-		// installed as root has to go separately or it stays trusted for good.
+		certs.RemoveBrowserTrust()
 		removeSystemTrustAnchor()
 	}
 
@@ -144,6 +218,7 @@ func runUninstall(force bool) error {
 		if home, err := os.UserHomeDir(); err == nil {
 			_ = RemoveGlobalAISkills(home, true)
 		}
+		removeWindowsAIClients(true)
 		feedback.Line("removing MCP integration (registered sites)")
 		if reg, err := config.LoadSites(); err == nil {
 			for _, s := range reg.Sites {
@@ -152,6 +227,12 @@ func runUninstall(force bool) error {
 				}
 			}
 		}
+	}
+
+	// Before the config goes: it names the sites and their frameworks.
+	restoreSiteEnvs(plan.restoreEnvs)
+	for _, path := range registeredEnvBackups() {
+		feedback.Note("the env file from before lerd is still in " + path)
 	}
 
 	step("Removing shell PATH entry")
@@ -206,6 +287,48 @@ func runUninstall(force bool) error {
 // removal reset what it removed without a systemd to reset it on.
 var resetFailedUnit = podman.ResetFailedUnit
 
+// installedDefaultServices lists the built-in services that have a unit.
+func installedDefaultServices(names []string, installed func(unit string) bool) []string {
+	var out []string
+	for _, n := range names {
+		if installed("lerd-" + n) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// stopWatcherThenTeardownDNS stops the watcher first: it heals DNS it finds
+// broken, and mid-uninstall rebuilt lerd0 for a lerd-dns about to be gone. A
+// failed stop is fine only when the watcher is confirmed down.
+func stopWatcherThenTeardownDNS(stop func(string) error, stopped func(string) bool, teardown func() error) error {
+	if err := stop("lerd-watcher"); err != nil && !stopped("lerd-watcher") {
+		return fmt.Errorf("could not stop lerd-watcher before removing the DNS setup, stop it and run lerd uninstall again: %w", err)
+	}
+	// Going on would delete the saved copy with the data directory.
+	if err := teardown(); err != nil {
+		return fmt.Errorf("%w; fix that or delete the copy, then run lerd uninstall again", err)
+	}
+	return nil
+}
+
+func unitStopped(unit string) bool { return confirmedStopped(podman.UnitStatus(unit)) }
+
+// confirmedStopped reads a unit state as stopped only when the service manager
+// answered and said so; "unknown" is what an unreachable bus reports.
+func confirmedStopped(state string, err error) bool {
+	return err == nil && (state == "inactive" || state == "failed")
+}
+
+// stopNativePools takes the native FPM pools down by their own launchd label.
+// The sweep below addresses jobs as com.lerd.<file>, which these are not, so it
+// would delete their plists and leave the pools running.
+func stopNativePools(versions []string, stop func(string) error) {
+	for _, v := range versions {
+		_ = stop(v)
+	}
+}
+
 // removeServiceUnits deletes every lerd unit file and clears the failed state
 // systemd keeps for it, which the installer script has always done and this path
 // did not: a unit already failed when its file goes is listed as failed and
@@ -250,11 +373,11 @@ func confirmRemoveMCPIntegration() bool {
 }
 
 func confirmRemoveMkcertCA() bool {
-	return feedback.Confirm("Uninstall mkcert CA from system trust stores?", false)
+	return feedback.Confirm("Uninstall the lerd CA from system and browser trust stores?", false)
 }
 
 func confirmPurgeLerdImages() bool {
-	return feedback.Confirm("Purge lerd-built container images (lerd-php*-fpm, lerd-custom-*, lerd-dnsmasq)? Databases and app files are unaffected.", false)
+	return feedback.Confirm("Purge lerd-built container images (lerd-php*-fpm, lerd-custom-*)? Databases and app files are unaffected.", false)
 }
 
 // removeLerdImages removes locally-built lerd images. Upstream pulls
@@ -329,12 +452,13 @@ var shellRCMarkers = []struct {
 	{"# Lerd", 1},
 }
 
-// removeInstalledBinaries deletes the lerd binary and the tray binary the
-// installer puts beside it. The tray can be launched from a desktop entry
-// without a unit, so leaving it behind outlives the uninstall that removed lerd.
+// removeInstalledBinaries deletes lerd and the tray and lerd.exe beside it; a
+// tray left behind could still be launched from its desktop entry.
 func removeInstalledBinaries(self string) {
-	os.Remove(self)                                           //nolint:errcheck
-	os.Remove(filepath.Join(filepath.Dir(self), "lerd-tray")) //nolint:errcheck
+	os.Remove(self) //nolint:errcheck
+	for _, name := range []string{"lerd-tray", "lerd.exe"} {
+		os.Remove(filepath.Join(filepath.Dir(self), name)) //nolint:errcheck
+	}
 }
 
 // removeScriptInstalledBinaries clears the pair lerd's own installers write to
@@ -349,7 +473,7 @@ func removeScriptInstalledBinaries(self string) {
 	if err != nil {
 		return
 	}
-	for _, name := range []string{"lerd", "lerd-tray"} {
+	for _, name := range []string{"lerd", "lerd-tray", "lerd.exe"} {
 		p := filepath.Join(home, ".local", "bin", name)
 		if p == self {
 			continue

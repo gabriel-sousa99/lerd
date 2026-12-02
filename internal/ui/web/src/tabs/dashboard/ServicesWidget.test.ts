@@ -1,4 +1,4 @@
-import { render } from '@testing-library/svelte';
+import { render, fireEvent, within, waitFor } from '@testing-library/svelte';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import ServicesWidget from './ServicesWidget.svelte';
 import { services, servicesLoaded, type Service } from '$stores/services';
@@ -7,6 +7,16 @@ import { accessMode } from '$stores/accessMode';
 vi.mock('$stores/dashboard', () => ({
   openServiceDashboard: vi.fn()
 }));
+const updateServices = vi.fn();
+vi.mock('$stores/services', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('$stores/services')>();
+  return { ...actual, updateServices: (...args: unknown[]) => updateServices(...args) };
+});
+const notifyLocalFailure = vi.fn();
+vi.mock('$lib/notify', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('$lib/notify')>();
+  return { ...actual, notifyLocalFailure: (...args: unknown[]) => notifyLocalFailure(...args) };
+});
 
 function svc(over: Partial<Service> = {}): Service {
   return {
@@ -30,7 +40,7 @@ describe('ServicesWidget', () => {
   beforeEach(() => {
     services.set([]);
     servicesLoaded.set(true);
-    accessMode.set({ localControl: true, lanExposed: false, checked: true });
+    accessMode.set({ localControl: true, local: true, lanExposed: false, checked: true });
   });
 
   it('shows the empty hint when nothing is installed', () => {
@@ -69,7 +79,26 @@ describe('ServicesWidget', () => {
     expect(tileLabels(container)[0]).toBe('MySQL');
   });
 
-  it('keeps the store order among services without updates', () => {
+  it('leads with the service the most sites use', () => {
+    services.set([
+      svc({ name: 'redis', site_count: 1 }),
+      svc({ name: 'mysql', site_count: 4 }),
+      svc({ name: 'mailpit', site_count: 2 })
+    ]);
+    const { container } = render(ServicesWidget);
+    expect(tileLabels(container)).toEqual(['MySQL', 'Mailpit', 'Redis']);
+  });
+
+  it('still floats an update above a busier service', () => {
+    services.set([
+      svc({ name: 'mysql', site_count: 4 }),
+      svc({ name: 'redis', update_available: true })
+    ]);
+    const { container } = render(ServicesWidget);
+    expect(tileLabels(container)[0]).toBe('Redis');
+  });
+
+  it('keeps the store order among services with the same site count', () => {
     services.set([svc({ name: 'redis' }), svc({ name: 'mailpit' }), svc({ name: 'mysql' })]);
     const { container } = render(ServicesWidget);
     expect(tileLabels(container)).toEqual(['Redis', 'Mailpit', 'MySQL']);
@@ -81,19 +110,57 @@ describe('ServicesWidget', () => {
     services.set([svc({ update_available: true }), svc({ name: 'redis', status: 'inactive' })]);
     const { container, getByText, queryByText } = render(ServicesWidget);
     expect(getByText('1/2 active')).toBeTruthy();
-    expect(getByText('1 update(s) available')).toBeTruthy();
+    expect(getByText('1 update')).toBeTruthy();
     expect(queryByText('↑')).toBeTruthy();
     expect(container.querySelector('.bg-yellow-50')).toBeNull();
+  });
+
+  it('counts sleeping services in their own badge and keeps the running one green', () => {
+    services.set([
+      svc({ name: 'mysql', status: 'inactive', idle_suspended: true }),
+      svc({ name: 'redis', status: 'inactive', idle_suspended: true }),
+      svc({ name: 'mailpit', status: 'active' })
+    ]);
+    const { getByText } = render(ServicesWidget);
+    expect(getByText('2/3 suspended').closest('span')!.className).toMatch(/text-sky-700/);
+    expect(getByText('1/3 active').closest('span')!.className).toMatch(/text-emerald-700/);
+  });
+
+  it('still turns the running count amber for a service that is simply stopped', () => {
+    services.set([svc({ name: 'mysql', status: 'inactive' }), svc({ name: 'redis', status: 'active' })]);
+    const { getByText, queryByText } = render(ServicesWidget);
+    expect(getByText('1/2 active').closest('span')!.className).toMatch(/text-yellow-700/);
+    expect(queryByText(/suspended/)).toBeNull();
   });
 
   it('shows no update pill when everything is current', () => {
     services.set([svc()]);
     const { queryByText } = render(ServicesWidget);
-    expect(queryByText('0 update(s) available')).toBeNull();
+    expect(queryByText(/update/)).toBeNull();
+  });
+
+  // The count is the shortest way to the update, so it opens the dialog that
+  // runs it, and says one update or several the way a person would.
+  it('opens the update dialog from its update count', async () => {
+    services.set([svc({ update_available: true, version: 'v8.4', latest_version: 'v8.4.2' }), svc({ name: 'redis', update_available: true })]);
+    const { getByRole } = render(ServicesWidget);
+    await fireEvent.click(getByRole('button', { name: '2 updates' }));
+    expect(within(getByRole('dialog')).getByText('v8.4 → v8.4.2')).toBeTruthy();
+  });
+
+  // The dialog closes once the batch ends and the card has no results line,
+  // so a failure has to reach the user some other way.
+  it('reports an update that failed from the card', async () => {
+    updateServices.mockResolvedValue([{ name: 'mysql', ok: false, error: 'pull failed' }]);
+    services.set([svc({ update_available: true })]);
+    const { getByRole } = render(ServicesWidget);
+    await fireEvent.click(getByRole('button', { name: '1 update' }));
+    await fireEvent.click(within(getByRole('dialog')).getByRole('button', { name: 'Update' }));
+    await waitFor(() => expect(notifyLocalFailure).toHaveBeenCalledWith('service_update', 'Update all', 'MySQL: pull failed'));
   });
 
   it('hides the add button without local control', () => {
-    accessMode.set({ localControl: false, lanExposed: false, checked: true });
+    accessMode.set({ localControl: false, local: false, lanExposed: false, checked: true });
     services.set([svc()]);
     const { queryByText, getByText } = render(ServicesWidget);
     expect(queryByText('Add')).toBeNull();

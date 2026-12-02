@@ -6,10 +6,10 @@ Database commands work with any project type: Laravel, Symfony, NestJS, Next.js,
 
 | Command | Description |
 |---|---|
-| `lerd db:create [name]` | Create a database and a `<name>_testing` database |
+| `lerd db:create [name]` | Create a database, and a `<name>_testing` database unless the project's tests run on another one |
 | `lerd db:import [-s service] [-d name] [--fresh] <file.sql>` | Import a SQL dump |
 | `lerd db:export [-s service] [-d name] [-o file.sql]` | Export a database to a SQL dump |
-| `lerd db:shell [-s service] [-d name]` | Open an interactive MySQL or PostgreSQL shell |
+| `lerd db:shell [-s service] [-d name]` | Open an interactive MySQL, MariaDB or PostgreSQL shell; SQL piped in (`echo "SELECT 1" \| lerd db:shell`) runs and exits. When the database does not exist, a terminal is offered to create it and SQL piped in is told to run `lerd db:create` |
 | `lerd db:extension list\|add <name>` | List or create the extensions an engine offers |
 | `lerd db:snapshot [name] [-A]` | Create a named, restorable snapshot of a database |
 | `lerd db:snapshots [--all]` | List stored snapshots |
@@ -60,6 +60,7 @@ Each database engine's detail page in the web UI (Services → pick MySQL, Maria
 - **Open in the admin UI** appears on the card when an admin tool is installed for the engine, and opens it straight to this database when the tool supports a per-database URL (phpMyAdmin and Adminer for MySQL/MariaDB, Mongo Express for MongoDB). pgAdmin has no such URL, so it opens at its root.
 - **The linked site**, when a site owns the database, is shown as a link on the card that jumps to that site. Which database a site owns is read through that site's framework definition: the env file it declares, in the format it declares, at the keys it declares, so a WordPress site is matched on `DB_NAME` in `wp-config.php` and a Magento site on `db.connection.default.dbname` in `app/etc/env.php`, the same as a Laravel site is on `DB_DATABASE` in `.env`. A `<name>_testing` database links to the same site as `<name>`. A worktree's isolated database is shown under the branch's own domain (`staging.astrolov.test` for the `staging` branch of `astrolov.test`), so it reads as that branch's data rather than as a stray database of the parent site, and the link still opens the parent site's page.
 - **A `<name>_testing` database shares the card of the `<name>` database it tests**, rather than taking a second card of its own for what is usually an empty database. The card header carries an App/Testing segment, and the name, size, linked site and every action below it act on whichever half is selected, so an export, an import, a snapshot or a drop always applies to the database currently shown. Dropping the app half offers to take its testing database along, in a checkbox that names that database outright and starts ticked, since the two were created together and the half left behind belongs to nothing and points at nothing. Both go in a single request that either drops the pair or reports which half it could not, rather than two drops fired from the browser. The testing half is offered nothing of its own, being nobody's pair. A `_testing` database whose matching database does not exist keeps an ordinary card of its own.
+- **Dropping a database keeps its snapshots unless you ask.** When the database has any, the drop dialog adds an *Also delete its snapshots* checkbox with their count, unticked, since a snapshot is the only way back once the database is gone. Ticked, the snapshots of everything the drop removes go with it, the testing half's too when it is dropped alongside.
 
 The same "open in the admin tool" affordance is on the database service card in a site's own overview (a database-icon button), so from a site you can jump straight into that site's database in phpMyAdmin, Adminer or Mongo Express.
 
@@ -72,6 +73,8 @@ Next to the Databases tab, every database engine carries a **Snapshots** tab: th
 The card above the table states the schedule at a glance: how often it runs (a count and a unit), how many snapshots it keeps per database, any maximum age, whether it is opt-in or opt-out, how many of the engine's databases are covered, and what its snapshots cost on disk. Changing any of it opens the **snapshot settings** dialog, so there is one place the schedule is edited rather than a second set of controls per engine.
 
 Two filters narrow the table, by **site** and by **when it was taken** (last 24 hours, 7 days, 30 days, or older than 30), and a long history is paged twenty rows at a time. Each row carries four actions: keep an automatic snapshot (or put it back under retention), download it as a dump, restore it, and delete it. Restore and delete both ask first, naming what they are about to overwrite or remove.
+
+From a site's page, the camera button on its database service card opens this tab already filtered to that site.
 
 A checkbox in front of each row, and one in the table header, select snapshots for removal together. The header checkbox covers the rows on screen, never one the filters or the paging are hiding, while what you picked on another page stays picked, which is what the removal count reflects.
 
@@ -96,7 +99,7 @@ Every db command resolves which service to target and which database to use thro
 1. **`--service` flag**: explicit override, e.g. `lerd db:shell --service postgres`
 2. **`.lerd.yaml` `db:` block**: declared in the project root, works even on unlinked sites
 3. **Framework definition**: lerd detects the framework and reads the env file the definition declares, in the format it declares, at the keys it declares: Symfony's `DATABASE_URL` in `.env.local`, WordPress's `DB_NAME` and `DB_HOST` in `wp-config.php`, Magento's dotted keys in `app/etc/env.php`
-4. **`.env` key inference**: reads `DB_CONNECTION`, `DB_TYPE`, `TYPEORM_CONNECTION`, `DATABASE_URL`, or `DB_PORT` from `.env`
+4. **`.env` key inference**: reads `DB_CONNECTION`, `DB_TYPE`, `TYPEORM_CONNECTION`, `DATABASE_URL`, or `DB_PORT` from `.env`. A `DB_HOST` naming a lerd container picks that exact service, so `lerd-postgres-18` targets `postgres-18`; the connection type only falls back to its family's default service when the host is not a lerd container. The MCP `db` tool resolves its snapshots the same way
 5. **Error**: with instructions listing all options above
 
 The `--database` flag overrides the database name at any resolution level.
@@ -110,6 +113,8 @@ db:
   service: postgres
   database: myapp
 ```
+
+A `database` set here is also the name `lerd env` writes into the project's env file and creates, along with its `_testing` twin, in place of the one derived from the site name, and a site sharing its group main's database follows whichever database the main's env file names. The name may hold letters, digits, underscores, dashes and interior dots; anything else is ignored with a warning and the site-derived name is used.
 
 ### Supported `.env` keys
 
@@ -135,7 +140,11 @@ Name is resolved in this order (first match wins):
 2. Database name from the resolution chain above
 3. Project name derived from the registered site name (or directory name)
 
-A `<name>_testing` database is always created alongside the main one. If a database already exists the command reports it instead of failing.
+A `<name>_testing` database is created alongside the main one unless the project's tests run on another database. If a database already exists the command reports it instead of failing.
+
+### When the testing database is created
+
+Lerd reads the project's PHPUnit config, `phpunit.xml` or else the committed `phpunit.xml.dist` or `phpunit.dist.xml`, the same file PHPUnit would pick, and looks at its `<env>` and `<server>` values. The `_testing` database is left out only when those values clearly run the tests on another database: `DB_CONNECTION` set to `sqlite`, as a new Laravel app ships, a SQLite URL, or a database name or URL naming something other than `<name>_testing`. Anything less keeps it, as before: a config that says nothing about the database, one whose database keys are empty, such as the stock `DB_URL` with the SQLite lines commented out so a `.env.testing` takes over, or one picking a connection lerd can't read, such as a `mysql_testing` connection that appends the suffix itself. The keys it checks are the ones the site's framework definition reads its database from, so a framework addressing its database by a single URL is judged on that URL. `lerd env`, `lerd db:create` and the MCP `db` tool's `create` action all decide the same way, and a database created earlier is left alone.
 
 ---
 
@@ -287,6 +296,8 @@ max_allowed_packet = 1G
 
 When you restore with an external client instead (a GUI, a manual `mysql` call), raise the packet size there too, either with `mysql --max-allowed-packet=1G` or a matching `[client]` entry in the same tuning file.
 
+A restore that dies with `Can't connect to local MySQL server` and leaves the container restarted ran out of memory instead. [Large databases](../getting-started/moving-databases.md#large-databases) covers the VM's memory and MySQL's buffer pool for imports of several gigabytes.
+
 ---
 
 ## Picking a database for a Laravel project
@@ -305,9 +316,13 @@ For SQLite, the `database/database.sqlite` file is created automatically if it d
 
 Because no service is started, the commands on this page do not apply to a SQLite project: they drive a database engine running in a container, and SQLite is a file your framework opens directly. Running one there refuses with a message naming the file it found rather than trying to treat the path as a database name. Back a SQLite project up by copying the file, and use your framework's own tooling (`php artisan migrate:fresh`, for example) to reset it. To move the project onto an engine these commands do cover, run `lerd db:move --to mysql`, or point a single command at a service you already have with `--service`.
 
-For MySQL or PostgreSQL (and their family alternates), the matching `lerd-<service>` container is started if it isn't already, and the project database (plus a `_testing` variant) is created via `lerd db:create`.
+For MySQL or PostgreSQL (and their family alternates), the matching `lerd-<service>` container is started if it isn't already, and the project database is created via `lerd db:create`, with a `_testing` variant unless the project's tests run on another database.
 
 You can change the choice at any time by editing the `services:` list in `.lerd.yaml` and re-running `lerd env`, or by running `lerd init --fresh` and picking a different database in the wizard.
+
+### Schema dumps
+
+`php artisan schema:dump` and the schema load that `migrate` does run inside the PHP container, which ships the MySQL and PostgreSQL clients for them (`mysql`, `mysqldump`, `psql`, `pg_dump`). `pg_dump` refuses to dump a server newer than itself, so the image carries the newest PostgreSQL client its Alpine base offers: 18 for PHP 8.2 to 8.5, 17 for PHP 8.1, and 14 for PHP 7.4 and 8.0. On those older PHP versions, dumping a newer server fails with a version mismatch; run the dump from a newer PHP version or lower the service's major.
 
 ---
 
@@ -315,7 +330,7 @@ You can change the choice at any time by editing the `services:` list in `.lerd.
 
 A project can use the MySQL, MariaDB or PostgreSQL already installed on the machine instead of lerd's container, keeping your existing data and users while lerd manages the rest. The connection values and the `LERD_EXTERNAL_SERVICES` opt-out go in the project's `.env.lerd_override`; the host server also has to accept a connection that does not come from its own loopback, which on Linux means changing what it listens on and who it grants to. See [Using a service you run on the host](services.md#using-a-service-you-run-on-the-host).
 
-Note that the `lerd db:*` commands on this page resolve their target from the service rather than from `DB_HOST`, so they keep talking to lerd's container. Use your own `mysql` or `psql` client against a host-run server.
+lerd's database commands, such as `lerd db:export`, `lerd db:snapshot` and `lerd db:restore`, run inside its containers, so they cannot reach a server set up that way. On such a project they refuse and name the host instead of acting on a database of the same name in lerd's service. Pass `--service <name>` when you do mean a lerd service. To use them on your server, [add it as a service](services.md#adding-an-external-database-server) and run `lerd db:use` in the project.
 
 ---
 

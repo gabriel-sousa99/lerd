@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // wordpressStoreDef mirrors the published wordpress definition: the
@@ -351,9 +352,9 @@ func TestDBEnvBindingFor_WordPressKeysAndFormat(t *testing.T) {
 	}
 }
 
-// A DSN-only framework has no standalone name key to rewrite, so the writer
-// gets the default shape and reports the site as unmanaged, as it always has.
-func TestDBEnvBindingFor_DSNFrameworkKeepsTheDefaultShape(t *testing.T) {
+// A DSN-only framework has no standalone name key, so the binding names the key
+// holding the whole connection and writers rename the database inside it.
+func TestDBEnvBindingFor_DSNFrameworkNamesItsURLKey(t *testing.T) {
 	setConfigDir(t)
 	installStoreFramework(t, &Framework{
 		Name:   "acme",
@@ -374,8 +375,8 @@ func TestDBEnvBindingFor_DSNFrameworkKeepsTheDefaultShape(t *testing.T) {
 	writeProjectFile(t, dir, ".env", "DATABASE_URL=mysql://root:lerd@lerd-mysql:3306/shop\n")
 
 	got := DBEnvBindingFor(dir)
-	if got.NameKey != "DB_DATABASE" || got.HostKey != "DB_HOST" {
-		t.Errorf("DBEnvBindingFor = %+v, want the default DB_HOST/DB_DATABASE shape", got)
+	if got.URLKey != "DATABASE_URL" || got.NameKey != "" || got.HostKey != "" {
+		t.Errorf("DBEnvBindingFor = %+v, want the URL key and no separate keys", got)
 	}
 }
 
@@ -466,5 +467,229 @@ func TestDBTargetsFor_SQLiteProjectHasNoServerTarget(t *testing.T) {
 	got := DBTargetsFor(dir)
 	if len(got) != 1 || got[0].Service != "mysql" || got[0].Database != "shop" {
 		t.Errorf("DBTargetsFor = %+v, want {mysql shop}", got)
+	}
+}
+
+// The services snapshot asks for every site's env file once per service, and
+// an uncached answer reads every framework definition from disk each time.
+func TestFrameworkFor_ReusesAnswerWithinTTL(t *testing.T) {
+	dir := t.TempDir()
+	first := frameworkFor(dir)
+	frameworkForCache.Lock()
+	e, ok := frameworkForCache.entries[dir]
+	frameworkForCache.Unlock()
+	if !ok || e.fw != first {
+		t.Fatal("first answer was not cached")
+	}
+	frameworkForCache.Lock()
+	frameworkForCache.entries[dir] = frameworkForEntry{fw: &Framework{Name: "sentinel"}, at: time.Now()}
+	frameworkForCache.Unlock()
+	if got := frameworkFor(dir); got == nil || got.Name != "sentinel" {
+		t.Errorf("fresh entry not reused, got %v", got)
+	}
+	frameworkForCache.Lock()
+	frameworkForCache.entries[dir] = frameworkForEntry{fw: &Framework{Name: "sentinel"}, at: time.Now().Add(-frameworkForTTL)}
+	frameworkForCache.Unlock()
+	if got := frameworkFor(dir); got != nil && got.Name == "sentinel" {
+		t.Error("expired entry was reused")
+	}
+}
+
+// A long-running dashboard visits many worktrees; expired entries for deleted
+// ones must not stay in memory for the life of the process.
+func TestFrameworkFor_DropsExpiredEntriesOnStore(t *testing.T) {
+	gone := filepath.Join(t.TempDir(), "deleted-worktree")
+	frameworkForCache.Lock()
+	if frameworkForCache.entries == nil {
+		frameworkForCache.entries = map[string]frameworkForEntry{}
+	}
+	frameworkForCache.entries[gone] = frameworkForEntry{at: time.Now().Add(-frameworkForTTL)}
+	frameworkForCache.Unlock()
+
+	frameworkFor(t.TempDir())
+
+	frameworkForCache.Lock()
+	_, ok := frameworkForCache.entries[gone]
+	frameworkForCache.Unlock()
+	if ok {
+		t.Error("expired entry survived a store")
+	}
+}
+
+// worktreeDBProject is a project listing mysql in .lerd.yaml with the env given.
+func worktreeDBProject(t *testing.T, env, override string) string {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(env), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".lerd.yaml"), []byte("services:\n  - mysql\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if override != "" {
+		if err := os.WriteFile(filepath.Join(dir, ".env.lerd_override"), []byte(override), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func publishMySQL(t *testing.T, port int) {
+	t.Helper()
+	if err := UpdateGlobal(func(c *GlobalConfig) {
+		sc := c.Services["mysql"]
+		sc.Port = port
+		if c.Services == nil {
+			c.Services = map[string]ServiceConfig{}
+		}
+		c.Services["mysql"] = sc
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A host-proxy site on lerd's MySQL reads loopback on lerd's published port.
+func TestWorktreeDBService_LoopbackOnLerdsPortIsLerds(t *testing.T) {
+	dir := worktreeDBProject(t, "DB_HOST=127.0.0.1\nDB_PORT=3308\nDB_DATABASE=acme\n", "")
+	publishMySQL(t, 3308)
+	if got := WorktreeDBService(dir); got != "mysql" {
+		t.Errorf("got %q", got)
+	}
+}
+
+// Loopback on any other port is a server on the machine, and treating it as
+// lerd's would clone into, or drop from, the wrong one.
+func TestWorktreeDBService_LoopbackOnAnotherPortIsNotLerds(t *testing.T) {
+	dir := worktreeDBProject(t, "DB_HOST=127.0.0.1\nDB_PORT=3306\nDB_DATABASE=acme\n", "")
+	publishMySQL(t, 3308)
+	if got := WorktreeDBService(dir); got != "" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestWorktreeDBService_MarkedExternalIsNotLerds(t *testing.T) {
+	dir := worktreeDBProject(t, "DB_HOST=127.0.0.1\nDB_PORT=3308\nDB_DATABASE=acme\n", "LERD_EXTERNAL_SERVICES=mysql\n")
+	publishMySQL(t, 3308)
+	if got := WorktreeDBService(dir); got != "" {
+		t.Errorf("got %q", got)
+	}
+}
+
+// With no port to compare, the site keeps working as it did.
+func TestWorktreeDBService_LoopbackWithoutAPortStaysLerds(t *testing.T) {
+	dir := worktreeDBProject(t, "DB_HOST=127.0.0.1\nDB_DATABASE=acme\n", "")
+	publishMySQL(t, 3308)
+	if got := WorktreeDBService(dir); got != "mysql" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestWorktreeDBService_ContainerHostIsLerdsWhateverThePort(t *testing.T) {
+	dir := worktreeDBProject(t, "DB_HOST=lerd-mysql\nDB_PORT=3306\nDB_DATABASE=acme\n", "")
+	publishMySQL(t, 3308)
+	if got := WorktreeDBService(dir); got != "mysql" {
+		t.Errorf("got %q", got)
+	}
+}
+
+// Every shape a framework declares its database in has to read and rewrite the
+// same way, whichever one the store definition uses.
+func TestDBEnvBinding_ReadsAndRenamesEveryShape(t *testing.T) {
+	for name, tc := range map[string]struct {
+		binding DBEnvBinding
+		env     map[string]string
+		wantDB  string
+		want    map[string]string
+	}{
+		"separate keys": {
+			DBEnvBinding{HostKey: "DB_HOST", NameKey: "DB_DATABASE"},
+			map[string]string{"DB_DATABASE": "shop"}, "shop",
+			map[string]string{"DB_DATABASE": "shop_b"},
+		},
+		"dotted keys": {
+			DBEnvBinding{HostKey: "db.connection.default.host", NameKey: "db.connection.default.dbname"},
+			map[string]string{"db.connection.default.dbname": "shop"}, "shop",
+			map[string]string{"db.connection.default.dbname": "shop_b"},
+		},
+		"connection url": {
+			DBEnvBinding{URLKey: "DATABASE_URL"},
+			map[string]string{"DATABASE_URL": "mysql://root:lerd@lerd-mysql:3306/shop?serverVersion=8.4"}, "shop",
+			map[string]string{"DATABASE_URL": "mysql://root:lerd@lerd-mysql:3306/shop_b?serverVersion=8.4"},
+		},
+		"pdo dsn": {
+			DBEnvBinding{URLKey: "dsn"},
+			map[string]string{"dsn": "mysql:host=lerd-mysql;dbname=shop"}, "shop",
+			map[string]string{"dsn": "mysql:host=lerd-mysql;dbname=shop_b"},
+		},
+		"pdo dsn with more after the name": {
+			DBEnvBinding{URLKey: "dsn"},
+			map[string]string{"dsn": "pgsql:host=lerd-postgres;dbname=shop;port=5432"}, "shop",
+			map[string]string{"dsn": "pgsql:host=lerd-postgres;dbname=shop_b;port=5432"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			read := func(k string) string { return tc.env[k] }
+			if got := tc.binding.Database(read); got != tc.wantDB {
+				t.Errorf("database = %q, want %q", got, tc.wantDB)
+			}
+			got := tc.binding.NameUpdate(read, "shop_b")
+			if len(got) != len(tc.want) {
+				t.Fatalf("update = %v", got)
+			}
+			for k, v := range tc.want {
+				if got[k] != v {
+					t.Errorf("%s = %q, want %q", k, got[k], v)
+				}
+			}
+		})
+	}
+}
+
+func TestDSNTarget_ReadsAPDODSN(t *testing.T) {
+	for value, want := range map[string]DBTarget{
+		"mysql:host=lerd-mysql;dbname=shop":           {Service: "mysql", Database: "shop"},
+		"pgsql:host=lerd-postgres;port=5432;dbname=x": {Service: "postgres", Database: "x"},
+		"mysql:host=127.0.0.1;dbname=shop":            {},
+		"mysql:host=lerd-mysql":                       {},
+	} {
+		if got := dsnTarget(value); got != want {
+			t.Errorf("dsnTarget(%q) = %+v, want %+v", value, got, want)
+		}
+	}
+}
+
+// A value the file computes, such as getenv('DB_USER'), cannot be read back, and
+// copying it as empty would wipe the expression out of the worktree.
+func TestDBURLConnection_LeavesOutWhatItCannotRead(t *testing.T) {
+	setConfigDir(t)
+	installStoreFramework(t, &Framework{
+		Name:   "acme",
+		Detect: []FrameworkRule{{File: "acme.lock"}},
+		Env: FrameworkEnvConf{
+			File:   "db.php",
+			Format: "php-array",
+			Services: map[string]FrameworkServiceDef{
+				"mysql": {
+					Detect: []FrameworkServiceDetect{{Key: "dsn", ValuePrefix: "mysql:"}},
+					Vars:   []string{"dsn=mysql:host=lerd-mysql;dbname={{site}}", "username=root", "password=lerd"},
+				},
+			},
+		},
+	})
+	dir := t.TempDir()
+	writeProjectFile(t, dir, "acme.lock", "")
+	writeProjectFile(t, dir, "db.php", "<?php\nreturn ['dsn' => 'mysql:host=lerd-mysql;dbname=shop', 'username' => getenv('DB_USER'), 'password' => ''];\n")
+
+	got := DBURLConnection(dir)
+	if _, ok := got["username"]; ok {
+		t.Errorf("computed username came across as %q", got["username"])
+	}
+	if v, ok := got["password"]; !ok || v != "" {
+		t.Errorf("a literal empty password must stay: %q %v", v, ok)
+	}
+	if got["dsn"] != "mysql:host=lerd-mysql;dbname=shop" {
+		t.Errorf("dsn = %q", got["dsn"])
 	}
 }

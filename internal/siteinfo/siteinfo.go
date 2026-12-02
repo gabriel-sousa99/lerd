@@ -1,8 +1,10 @@
 package siteinfo
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -60,6 +62,7 @@ type WorkerInfo struct {
 // the *Override flags say which it is so callers can render an "inherited" hint.
 type WorktreeInfo struct {
 	Branch              string
+	GitBranch           string
 	Domain              string
 	Path                string
 	PHPVersion          string
@@ -70,6 +73,8 @@ type WorktreeInfo struct {
 	FrameworkLabel      string
 	DBIsolated          bool
 	DBDatabase          string
+	// HasDatabase says the worktree's checkout points at a database.
+	HasDatabase bool
 	// LANPort, when non-zero, means a per-worktree reverse proxy is
 	// listening on 0.0.0.0:LANPort. Independent of the parent's LAN port.
 	LANPort int
@@ -90,6 +95,9 @@ type ConflictingDomain struct {
 
 // EnrichedSite is the superset of site information needed by all surfaces.
 type EnrichedSite struct {
+	// ExternalDB names the external database service the site chose, whose name
+	// says nothing about what it is.
+	ExternalDB string
 	// Base fields from config.Site
 	Name          string
 	Domains       []string
@@ -137,9 +145,15 @@ type EnrichedSite struct {
 	HasHorizon        bool
 	HorizonRunning    bool
 	HorizonFailing    bool
+	// StripeSecretSet is true when the listener can sign in, through a .env
+	// secret or a saved Stripe CLI project.
 	StripeSecretSet   bool
 	StripeRunning     bool
 	StripeWebhookPath string
+	// StripeSecretEnvKey is the .env key the Stripe secret was resolved from.
+	StripeSecretEnvKey string
+	// StripeProjectName is the Stripe CLI login the listener signs in with.
+	StripeProjectName string
 
 	// Custom framework workers
 	FrameworkWorkers []WorkerInfo
@@ -161,6 +175,15 @@ type EnrichedSite struct {
 	Group          string
 	GroupSubdomain string
 	GroupSharedDB  bool
+	// OverviewCards are the plugins whose card the site's Overview shows.
+	OverviewCards []string
+	// HiddenTabs are the plugins whose tab the site hides.
+	HiddenTabs []string
+	// HasDatabase says the site points at a database, for plugin tabs shown
+	// only where there is one.
+	HasDatabase bool
+	// Databases are the ones the site points at, for plugins that open them.
+	Databases []config.DBTarget
 
 	// Git
 	Branch    string
@@ -171,11 +194,21 @@ type EnrichedSite struct {
 
 	// Services
 	Services []string
+	// DeclaredServices is the subset of Services listed in .lerd.yaml, the
+	// only ones the dashboard can remove. The rest come from the env file or
+	// from the services the last `lerd env` recorded for the site.
+	DeclaredServices []string
+	// SuggestedServices are presets the site's packages suggest that it neither
+	// uses nor had dismissed, for the dashboard to offer.
+	SuggestedServices []config.ServiceSuggestion
 
 	// Custom container
 	ContainerPort  int
 	ContainerSSL   bool
 	ContainerImage string
+	// ContainerBuildFailed means the last build of the site's own image failed,
+	// so it still serves the image built before.
+	ContainerBuildFailed bool
 
 	// Host proxy — non-zero HostPort means nginx proxies the domain to a dev
 	// server lerd supervises on the host (the "app" worker).
@@ -195,9 +228,9 @@ type EnrichedSite struct {
 	// App metadata
 	HasAppLogs bool
 	HasFavicon bool
-	// AppName is the Laravel APP_NAME from .env, or "" for non-Laravel sites and
-	// for the stock "Laravel" default, so a surface can title a site by its
-	// application name without burying customised ones under identical defaults.
+	// AppName is the project's app_name from .lerd.yaml, else the Laravel APP_NAME
+	// from .env, or "" when neither is set or APP_NAME is the stock "Laravel", so
+	// a surface can title a site without burying it under identical defaults.
 	AppName string
 
 	// Version change tracking (for write-back by caller)
@@ -307,6 +340,7 @@ func Enrich(s config.Site, flags EnrichFlag) EnrichedSite {
 		ContainerPort:         s.ContainerPort,
 		ContainerSSL:          s.ContainerSSL,
 		ContainerImage:        containerImage(s),
+		ContainerBuildFailed:  (s.IsCustomContainer() || s.IsCustomFPM()) && podman.CustomBuildFailed(s.Name),
 		HostPort:              s.HostPort,
 		HostSSL:               s.HostSSL,
 		HostCommand:           s.HostCommand,
@@ -316,6 +350,10 @@ func Enrich(s config.Site, flags EnrichFlag) EnrichedSite {
 		Group:                 s.Group,
 		GroupSubdomain:        s.GroupSubdomain,
 		GroupSharedDB:         s.GroupSharedDB,
+		OverviewCards:         s.OverviewCards,
+		HiddenTabs:            s.HiddenTabs,
+		HasDatabase:           config.HasDatabase(s.Path),
+		Databases:             config.SiteDatabases(s.Path),
 		IdleSuspendedWorkers:  s.IdleSuspendedWorkers,
 		WorktreeIdleSuspended: s.WorktreeIdleSuspended,
 		OriginalPHPVersion:    s.PHPVersion,
@@ -353,7 +391,7 @@ func Enrich(s config.Site, flags EnrichFlag) EnrichedSite {
 
 	if flags&EnrichFramework != 0 {
 		e.FrameworkLabel = frameworkLabel(e.FrameworkName, s.Path, fw, hasFw)
-		e.AppName = LaravelAppName(e.FrameworkName, s.Path)
+		e.AppName = AppName(e.FrameworkName, s.Path)
 	}
 
 	if flags&EnrichVersions != 0 {
@@ -374,10 +412,30 @@ func Enrich(s config.Site, flags EnrichFlag) EnrichedSite {
 
 	if flags&EnrichGit != 0 {
 		e.enrichGit()
+		if svc := config.ExternalDBServiceFor(e.Path); svc != nil {
+			e.ExternalDB = svc.Name
+		}
 	}
 
 	if flags&EnrichServices != 0 {
 		e.enrichServices()
+		// The registry record has to land before either suggestion pass, or a
+		// service the env reaches only as 127.0.0.1 stays on offer.
+		e.addWiredServices(s)
+		if hasFw {
+			filled := rolesFilledBy(e.Services)
+			e.SuggestedServices = suggestedServices(fw.PackageServices, e.Services, s.DismissedServices, filled, func(name string) bool {
+				return podman.QuadletInstalled("lerd-" + name)
+			})
+			answered := slices.Concat(e.Services, s.DismissedServices)
+			for _, sg := range e.SuggestedServices {
+				answered = append(answered, sg.Name)
+			}
+			envFile, envFormat := config.EnvFileFor(s.Path)
+			env := envfile.Values(filepath.Join(s.Path, envFile), envFormat)
+			e.SuggestedServices = append(e.SuggestedServices,
+				envSuggestedServices(fw.Env.Services, env, answered, filled)...)
+		}
 	}
 
 	if flags&EnrichDomainConflicts != 0 {
@@ -418,22 +476,19 @@ func readUserPHPPin(dir string) string {
 	return ""
 }
 
-// PersistVersionChanges writes back any detected version changes to the site registry.
+// PersistVersionChanges writes back detected Node version changes to the site
+// registry. PHP is left to the watcher, which moves the vhost with it: writing it
+// here alone made the watcher see no change and nginx kept the old version.
 func PersistVersionChanges(sites []EnrichedSite) error {
 	for _, e := range sites {
-		if !e.PHPVersionChanged && !e.NodeVersionChanged {
+		if !e.NodeVersionChanged {
 			continue
 		}
 		s, err := config.FindSite(e.Name)
 		if err != nil {
 			continue
 		}
-		if e.PHPVersionChanged {
-			s.PHPVersion = e.PHPVersion
-		}
-		if e.NodeVersionChanged {
-			s.NodeVersion = e.NodeVersion
-		}
+		s.NodeVersion = e.NodeVersion
 		if err := config.AddSite(*s); err != nil {
 			return err
 		}
@@ -460,35 +515,24 @@ func (e *EnrichedSite) enrichVersions(s config.Site, fw *config.Framework, hasFw
 		return
 	}
 
-	// A custom-FPM site's PHP version is fixed by its Containerfile FROM line, so
-	// don't let detection override it — otherwise this enrichment (run by lerd-ui
-	// and the TUI, then persisted) drifts the stored version away from the image the
-	// container actually runs, undoing what link pinned. Node tooling still applies.
-	if !s.IsCustomFPM() {
-		// Oracle fork: when the user has an explicit pin (`.php-version` or
-		// `.lerd.yaml` php_version), respect it absolutely. The framework's
-		// PHP.Min/Max constraints come from the BUNDLED framework definition
-		// (always the upstream latest, e.g. Laravel 13 ≥ PHP 8.4), which would
-		// otherwise clamp a legitimate Laravel 8 + PHP 7.4 project up to PHP 8.5
-		// on every site-snapshot refresh, undoing the user's choice.
-		if pinned := readUserPHPPin(s.Path); pinned != "" {
-			if pinned != s.PHPVersion {
-				e.PHPVersion = pinned
-				e.PHPVersionChanged = true
-			}
-		} else {
-			phpMin, phpMax := "", ""
-			// A guessed framework targets a different version than the project, so its
-			// PHP range must not constrain detection, or a Laravel 6 project pinned to
-			// 7.4 would be bumped to the Laravel 10 minimum on every snapshot.
-			if hasFw && !fw.VersionGuessed {
-				phpMin, phpMax = fw.PHP.Min, fw.PHP.Max
-			}
-			detected := phpPkg.DetectVersionClamped(s.Path, phpMin, phpMax, s.PHPVersion)
-			if detected != s.PHPVersion {
-				e.PHPVersion = detected
-				e.PHPVersionChanged = true
-			}
+	// A custom-FPM site's PHP comes from its Containerfile and a paused site's may be
+	// uninstalled, so neither is re-detected: the result is persisted and would drift
+	// from the image, or move the site before it resumes. Node still applies.
+	if !s.IsCustomFPM() && !s.Paused {
+		phpMin, phpMax := "", ""
+		// A guessed framework targets a different version than the project, so its
+		// PHP range must not constrain detection, or a Laravel 6 project pinned to
+		// 7.4 would be bumped to the Laravel 10 minimum on every snapshot.
+		if hasFw && !fw.VersionGuessed {
+			phpMin, phpMax = fw.PHP.Min, fw.PHP.Max
+		}
+		detected := readUserPHPPin(s.Path)
+		if detected == "" {
+			detected = phpPkg.DetectVersionKeeping(s.Path, phpMin, phpMax, s.PHPVersion)
+		}
+		if detected != s.PHPVersion {
+			e.PHPVersion = detected
+			e.PHPVersionChanged = true
 		}
 	}
 
@@ -526,6 +570,10 @@ func (e *EnrichedSite) enrichFPM() {
 		e.FPMRunning, _ = containerRunningFn("lerd-fp-" + e.Name)
 		return
 	}
+	if e.Runtime == "fpm-custom" {
+		e.FPMRunning, _ = containerRunningFn(podman.CustomFPMContainerName(e.Name))
+		return
+	}
 	if e.PHPVersion == "" {
 		return
 	}
@@ -542,12 +590,18 @@ func (e *EnrichedSite) enrichFPM() {
 }
 
 func (e *EnrichedSite) enrichStripe() {
-	if config.StripeSecretSet(e.Path) {
-		e.StripeSecretSet = true
-		e.StripeWebhookPath = config.StripeWebhookPath(e.Path)
-		status, _ := unitStatusFn("lerd-stripe-" + e.Name)
-		e.StripeRunning = status == "active"
+	key, val := config.ResolveStripeSecret(e.Path)
+	if val != "" {
+		e.StripeSecretEnvKey = key
 	}
+	e.StripeProjectName = config.StripeProjectName(e.Path)
+	if val == "" && e.StripeProjectName == "" {
+		return
+	}
+	e.StripeSecretSet = true
+	e.StripeWebhookPath = config.StripeWebhookPath(e.Path)
+	status, _ := unitStatusFn("lerd-stripe-" + e.Name)
+	e.StripeRunning = status == "active"
 }
 
 func (e *EnrichedSite) enrichWorkers(fw *config.Framework, hasFw bool) {
@@ -697,8 +751,9 @@ func workerLiveness(schedule, serviceState, timerState string) (running, failing
 	return serviceState == "active" || serviceState == "activating", failing
 }
 
-// enrichWorktreeWorkers returns running state for framework workers that the
-// framework yaml flags as per_worktree (default true; q/s/r/h default false).
+// enrichWorktreeWorkers returns running state for every framework worker that
+// applies at the worktree. per_worktree only decides which ones start on their
+// own; the rest are offered stopped, for a branch that needs its own queue.
 func enrichWorktreeWorkers(siteName, wtPath string, fw *config.Framework) []WorkerInfo {
 	if fw == nil || fw.Workers == nil {
 		return nil
@@ -706,10 +761,13 @@ func enrichWorktreeWorkers(siteName, wtPath string, fw *config.Framework) []Work
 	wtBase := config.WorktreeUnitSlug(filepath.Base(wtPath))
 	names := make([]string, 0, len(fw.Workers))
 	for n, wDef := range fw.Workers {
-		if !wDef.IsPerWorktree() {
+		if !wDef.RunsInWorktree() {
 			continue
 		}
 		if wDef.Check != nil && !config.MatchesRule(wtPath, *wDef.Check) {
+			continue
+		}
+		if wDef.ExcludeCheck != nil && config.MatchesRule(wtPath, *wDef.ExcludeCheck) {
 			continue
 		}
 		names = append(names, n)
@@ -756,6 +814,7 @@ func (e *EnrichedSite) enrichGit() {
 		for _, wt := range wts {
 			info := WorktreeInfo{
 				Branch:      wt.Branch,
+				GitBranch:   wt.GitBranch,
 				Domain:      wt.Domain,
 				Path:        wt.Path,
 				PHPVersion:  e.PHPVersion,
@@ -773,7 +832,8 @@ func (e *EnrichedSite) enrichGit() {
 				info.DBIsolated = cfg.DBIsolated
 			}
 			wtBinding := config.DBEnvBindingFor(wt.Path)
-			info.DBDatabase = envfile.Reader(filepath.Join(wt.Path, wtBinding.File), wtBinding.Format)(wtBinding.NameKey)
+			info.DBDatabase = wtBinding.Database(envfile.Reader(filepath.Join(wt.Path, wtBinding.File), wtBinding.Format))
+			info.HasDatabase = config.HasDatabase(wt.Path)
 			if entry, ok, err := config.FindWorktreeLAN(e.Name, wt.Branch); err == nil && ok {
 				info.LANPort = entry.Port
 			}
@@ -811,6 +871,7 @@ func (e *EnrichedSite) enrichServices() {
 			e.Services = append(e.Services, ps.Name)
 			svcSet[ps.Name] = true
 		}
+		e.DeclaredServices = slices.Clone(e.Services)
 	}
 
 	envFile, _ := config.EnvFileFor(e.Path)
@@ -839,6 +900,82 @@ func (e *EnrichedSite) enrichServices() {
 			}
 		}
 	}
+}
+
+// addWiredServices adds installed services the last `lerd env` recorded, since a
+// loopback env cannot name them. This is usage, not a .lerd.yaml declaration,
+// and a declined service stays off.
+func (e *EnrichedSite) addWiredServices(s config.Site) {
+	if len(s.WiredServices) == 0 {
+		return
+	}
+	have := make(map[string]bool, len(e.Services))
+	for _, name := range e.Services {
+		have[name] = true
+	}
+	for _, name := range s.WiredServices {
+		if name == "" || name == "sqlite" || have[name] || slices.Contains(s.DeclinedServices, name) {
+			continue
+		}
+		// Stopped is still installed: the quadlet file is the signal, not a
+		// running container. Custom services use the same lerd-<name> unit.
+		if !podman.QuadletInstalled("lerd-" + name) {
+			continue
+		}
+		e.Services = append(e.Services, name)
+		have[name] = true
+	}
+}
+
+// suggestedServices is what the site's packages put forward. A dismissed
+// service counts as an answer for its package, so turning down redis does not
+// bring valkey up in its place, and so does a role filled by a drop-in picked
+// from the add menu, valkey for redis.
+func suggestedServices(suggested []config.ServiceSuggestion, have, dismissed []string, filled, installed func(string) bool) []config.ServiceSuggestion {
+	answered := func(name string) bool {
+		return slices.Contains(have, name) || slices.Contains(dismissed, name) || filled(name)
+	}
+	return config.PickPackageSuggestions(suggested, answered, installed)
+}
+
+// envSuggestedServices offers the framework services whose detect rules match
+// the env file, so a service taken off a site stays one click from coming back.
+// Only rules naming a present key count: an absent-key rule says nothing about
+// what the project wants. skip holds names already used, dismissed or offered.
+func envSuggestedServices(defs map[string]config.FrameworkServiceDef, env map[string]string, skip []string, covered func(string) bool) []config.ServiceSuggestion {
+	var out []config.ServiceSuggestion
+	for _, name := range slices.Sorted(maps.Keys(defs)) {
+		if slices.Contains(skip, name) || covered(name) {
+			continue
+		}
+		for _, rule := range defs[name].Detect {
+			if rule.Absent || rule.Key == "" || !config.DetectRulesMatch([]config.FrameworkServiceDetect{rule}, env) {
+				continue
+			}
+			out = append(out, config.ServiceSuggestion{Name: name, Reason: "The env file sets " + rule.Key})
+			break
+		}
+	}
+	return out
+}
+
+// rolesFilledBy reports whether a framework service role is already served by
+// one of the site's services, directly or as a drop-in: postgres-pgvector
+// fills postgres, mariadb fills mysql.
+func rolesFilledBy(services []string) func(string) bool {
+	filled := map[string]bool{}
+	for _, name := range services {
+		filled[name] = true
+		filled[config.FamilyOfName(name)] = true
+		if svc, err := config.LoadCustomService(name); err == nil && svc != nil {
+			filled[svc.Preset] = true
+			filled[config.EnvRoleOf(svc)] = true
+		}
+		if p, err := config.LoadPreset(name); err == nil {
+			filled[p.EnvRole] = true
+		}
+	}
+	return func(role string) bool { return filled[role] }
 }
 
 func (e *EnrichedSite) enrichDomainConflicts() {
@@ -925,6 +1062,19 @@ type appNameCacheEntry struct {
 // a changed .env just recomputes the same value, which is harmless.
 var appNameCache sync.Map
 
+// AppName is the name a surface titles a site by: the project's own app_name
+// from .lerd.yaml when set, otherwise the Laravel APP_NAME, otherwise "".
+func AppName(frameworkName, sitePath string) string {
+	if sitePath != "" {
+		if proj, err := config.LoadProjectConfig(sitePath); err == nil {
+			if name := strings.TrimSpace(proj.AppName); name != "" {
+				return name
+			}
+		}
+	}
+	return LaravelAppName(frameworkName, sitePath)
+}
+
 // LaravelAppName reads APP_NAME from a Laravel project's .env so a surface can
 // label a site by its application name instead of just the URL. Returns "" for
 // non-Laravel projects, a missing .env or APP_NAME, and the stock "Laravel"
@@ -955,16 +1105,6 @@ func LaravelAppName(frameworkName, sitePath string) string {
 	}
 	appNameCache.Store(sitePath, appNameCacheEntry{mod: mod, size: size, name: name})
 	return name
-}
-
-// FrameworkLabel returns the display label for a framework name.
-// Exported for use by callers that need the label without full enrichment.
-func FrameworkLabel(name, path string) string {
-	if name == "" {
-		return ""
-	}
-	fw, hasFw := config.GetFrameworkForDir(name, path)
-	return frameworkLabel(name, path, fw, hasFw)
 }
 
 func hasLogFiles(hasFw bool, fw *config.Framework, projectPath string) bool {

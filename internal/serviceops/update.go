@@ -68,6 +68,9 @@ func RefreshUpdateAvailability(name string) (*UpdateAvailability, error) {
 }
 
 func computeUpdateAvailable(name string) (*UpdateAvailability, error) {
+	if externalServiceFor(name) != nil {
+		return &UpdateAvailability{Service: name}, nil
+	}
 	svc, strategy, allowMajor, err := resolveServiceForUpdate(name)
 	if err != nil {
 		return nil, err
@@ -188,16 +191,15 @@ func UpdateServiceStreaming(name, targetImage string, emit func(PhaseEvent)) err
 		return err
 	}
 
-	unit := "lerd-" + name
-	emit(PhaseEvent{Phase: "restarting_unit", Unit: unit})
-	if err := restartWithRetry(unit); err != nil {
+	if err := restartUntilReady(name, emit); err != nil {
 		return err
 	}
-	emit(PhaseEvent{Phase: "done", Image: chosenImage, Unit: unit})
+	emit(PhaseEvent{Phase: "done", Image: chosenImage, Unit: "lerd-" + name})
 	// Reclaim exactly the image this update superseded (the old rollback target),
 	// not the whole repo, so a user's own same-repo image is never touched. The
 	// protected set still guards against removing an image another service holds.
 	cleanup.SweepRefs(superseded)
+	syncDashboardVhost()
 	return nil
 }
 
@@ -220,6 +222,22 @@ func serviceImageRefs(name string) (current, previous string) {
 		return svc.Image, svc.PreviousImage
 	}
 	return current, previous
+}
+
+// imageRestartFn is restartWithRetry; a seam for tests.
+var imageRestartFn = restartWithRetry
+
+// restartUntilReady restarts a service's unit after its image changed and waits
+// until it accepts connections: systemd reports the unit started well before
+// the engine answers, and a site's next request would fail in between.
+func restartUntilReady(name string, emit func(PhaseEvent)) error {
+	unit := "lerd-" + name
+	emit(PhaseEvent{Phase: "restarting_unit", Unit: unit})
+	if err := imageRestartFn(unit); err != nil {
+		return err
+	}
+	emit(PhaseEvent{Phase: "waiting_ready", Unit: unit})
+	return awaitReady(name, unit, 90*time.Second)
 }
 
 // restartWithRetry handles the "unit not found" race after writing a fresh
@@ -375,18 +393,7 @@ func persistImageChoice(name, newImage, op string) error {
 		if v := canonicalVersionForMigrate(name, newImage, op); v != "" {
 			next.CanonicalVersion = v
 		}
-		cfg.Services[name] = next
-		if err := config.SaveGlobal(cfg); err != nil {
-			return fmt.Errorf("saving global config: %w", err)
-		}
-		if err := EnsureDefaultPresetQuadlet(name); err != nil {
-			cfg.Services[name] = prev
-			if rbErr := config.SaveGlobal(cfg); rbErr != nil {
-				return fmt.Errorf("writing quadlet failed: %w; AND rolling config back failed: %v", err, rbErr)
-			}
-			return fmt.Errorf("writing quadlet: %w", err)
-		}
-		return nil
+		return saveDefaultServicePin(cfg, name, prev, next)
 	}
 	svc, err := config.LoadCustomService(name)
 	if err != nil {
@@ -406,6 +413,23 @@ func persistImageChoice(name, newImage, op string) error {
 	}
 	if err := EnsureCustomServiceQuadlet(svc); err != nil {
 		if rbErr := config.SaveCustomService(&prevSvc); rbErr != nil {
+			return fmt.Errorf("writing quadlet failed: %w; AND rolling config back failed: %v", err, rbErr)
+		}
+		return fmt.Errorf("writing quadlet: %w", err)
+	}
+	return nil
+}
+
+// saveDefaultServicePin records a default service's new image choice and
+// rewrites its quadlet, putting the old choice back when the quadlet fails.
+func saveDefaultServicePin(cfg *config.GlobalConfig, name string, prev, next config.ServiceConfig) error {
+	cfg.Services[name] = next
+	if err := config.SaveGlobal(cfg); err != nil {
+		return fmt.Errorf("saving global config: %w", err)
+	}
+	if err := EnsureDefaultPresetQuadlet(name); err != nil {
+		cfg.Services[name] = prev
+		if rbErr := config.SaveGlobal(cfg); rbErr != nil {
 			return fmt.Errorf("writing quadlet failed: %w; AND rolling config back failed: %v", err, rbErr)
 		}
 		return fmt.Errorf("writing quadlet: %w", err)
@@ -463,12 +487,10 @@ func RollbackService(name string, emit func(PhaseEvent)) error {
 	if err := swapImagePin(name, prev, current); err != nil {
 		return err
 	}
-	unit := "lerd-" + name
-	emit(PhaseEvent{Phase: "restarting_unit", Unit: unit})
-	if err := restartWithRetry(unit); err != nil {
+	if err := restartUntilReady(name, emit); err != nil {
 		return err
 	}
-	emit(PhaseEvent{Phase: "done", Image: prev, Unit: unit})
+	emit(PhaseEvent{Phase: "done", Image: prev, Unit: "lerd-" + name})
 	return nil
 }
 
@@ -505,18 +527,7 @@ func swapImagePin(name, newImage, newPrev string) error {
 		next.PreviousImage = newPrev
 		next.LastOp = "update"
 		next.PreMigrateBackup = ""
-		cfg.Services[name] = next
-		if err := config.SaveGlobal(cfg); err != nil {
-			return fmt.Errorf("saving global config: %w", err)
-		}
-		if err := EnsureDefaultPresetQuadlet(name); err != nil {
-			cfg.Services[name] = prev
-			if rbErr := config.SaveGlobal(cfg); rbErr != nil {
-				return fmt.Errorf("writing quadlet failed: %w; AND rolling config back failed: %v", err, rbErr)
-			}
-			return fmt.Errorf("writing quadlet: %w", err)
-		}
-		return nil
+		return saveDefaultServicePin(cfg, name, prev, next)
 	}
 	svc, err := config.LoadCustomService(name)
 	if err != nil {

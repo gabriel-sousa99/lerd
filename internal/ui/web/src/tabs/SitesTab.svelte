@@ -1,12 +1,14 @@
 <script lang="ts">
   import ListPanel from '$components/ListPanel.svelte';
+  import CellButtons, { type CellAction } from '$components/CellButtons.svelte';
   import ActionButton from '$components/ActionButton.svelte';
   import DumpBridgeToggle from '$components/DumpBridgeToggle.svelte';
   import ProfilerToggle from '$components/ProfilerToggle.svelte';
-  import EmptyState from '$components/EmptyState.svelte';
+  import SitesEmptyState from '$components/SitesEmptyState.svelte';
   import Icon from '$components/Icon.svelte';
   import SiteIcon from '$components/SiteIcon.svelte';
   import SiteIndicators from '$components/SiteIndicators.svelte';
+  import WorkspaceHideToggle from '$components/WorkspaceHideToggle.svelte';
   import SitesSectionHeader from '$components/SitesSectionHeader.svelte';
   import LoadingRow from '$components/LoadingRow.svelte';
   import { accessMode } from '$stores/accessMode';
@@ -19,6 +21,7 @@
     UNGROUPED,
     createWorkspace,
     renameWorkspace,
+    setWorkspacePrivate,
     saveWorkspaceLayout,
     toggleWorkspaceCollapse,
     workspaceCollapse,
@@ -385,6 +388,12 @@
     if (!res.ok) console.error('rename workspace failed:', res.error);
   }
 
+  async function toggleWorkspacePrivate(key: string) {
+    menuKey = null;
+    const res = await setWorkspacePrivate(key, !($status.private_workspaces ?? []).includes(key));
+    if (!res.ok) console.error('workspace privacy failed:', res.error);
+  }
+
   // Every member is ungrouped by a delete, paused ones included, so the count in
   // the confirmation is drawn from the whole list rather than the visible rows.
   function removeWorkspace(key: string) {
@@ -430,6 +439,24 @@
     };
   });
 
+  const listActions = $derived.by(() => {
+    const sort: CellAction = {
+      icon: 'sort',
+      label: m.sites_sort_label(),
+      menu: true,
+      open: sortMenuOpen,
+      onclick: () => ((sortMenuOpen = !sortMenuOpen), (addingWorkspace = false))
+    };
+    if (!$accessMode.localControl) return [sort];
+    const add: CellAction = {
+      icon: 'plus',
+      label: m.workspaces_add(),
+      open: addingWorkspace,
+      onclick: () => ((addingWorkspace = !addingWorkspace), (sortMenuOpen = false))
+    };
+    return [add, sort];
+  });
+
   // The section menus are separate popovers; one document listener closes them.
   $effect(() => {
     if (!menuKey) return;
@@ -461,9 +488,6 @@
   {/if}
 {/snippet}
 
-{#snippet parkHint()}
-  {@html m.sites_emptyHint({ cmd: '<code class="bg-gray-100 dark:bg-white/5 px-1 rounded-sm">lerd park</code>' })}
-{/snippet}
 
 {#snippet overlayControls()}
   <!-- Spans the panel so the popovers can size to the column rather than to the
@@ -493,7 +517,7 @@
           <button
             type="button"
             onclick={submitNewWorkspace}
-            class="px-2 py-1 text-xs font-medium rounded-md bg-lerd-red hover:bg-lerd-redhov text-white">{m.common_add()}</button
+            class="px-2 py-1 text-xs font-medium rounded-md bg-lerd-red hover:bg-lerd-redhov text-lerd-onred">{m.common_add()}</button
           >
         </div>
       </div>
@@ -524,46 +548,24 @@
       </div>
     {/if}
 
-    {#if $accessMode.localControl}
-      <button
-        type="button"
-        onclick={() => ((addingWorkspace = !addingWorkspace), (sortMenuOpen = false))}
-        title={m.workspaces_add()}
-        aria-label={m.workspaces_add()}
-        aria-expanded={addingWorkspace}
-        class="pointer-events-auto flex items-center justify-center w-7 h-7 rounded-full bg-gray-100 dark:bg-white/10 border border-gray-200 dark:border-white/15 backdrop-blur-sm text-gray-800 dark:text-gray-200 hover:border-lerd-red hover:text-lerd-red transition-colors"
-      >
-        <Icon name="plus" class="w-3.5 h-3.5" />
-      </button>
-    {/if}
-
-    <button
-      type="button"
-      onclick={() => ((sortMenuOpen = !sortMenuOpen), (addingWorkspace = false))}
-      title={m.sites_sort_label()}
-      aria-haspopup="menu"
-      aria-expanded={sortMenuOpen}
-      aria-label={m.sites_sort_label()}
-      class="pointer-events-auto flex items-center justify-center w-7 h-7 rounded-full bg-gray-100 dark:bg-white/10 border border-gray-200 dark:border-white/15 backdrop-blur-sm text-gray-800 dark:text-gray-200 hover:border-lerd-red hover:text-lerd-red transition-colors"
-    >
-      <Icon name="sort" class="w-3.5 h-3.5" />
-    </button>
+    <CellButtons actions={listActions} />
   </div>
 {/snippet}
 
 {#snippet siteRow(s: Site, grouped = false)}
   <button
     onclick={() => select(s)}
-    class="group relative w-full flex items-center gap-2 px-3 py-2.5 text-left transition-colors border-b border-gray-50 dark:border-lerd-border/50 {selected ===
+    aria-current={selected === s.domain ? 'page' : undefined}
+    class="group relative w-full flex items-center gap-2 px-3 py-2.5 text-left transition-colors border-b border-lerd-chromeborder/50 dark:border-lerd-border/50 {selected ===
     s.domain
       ? 'bg-lerd-red/10 text-lerd-red'
       : 'text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-white/3'}"
   >
     {#if canReorder && !grouped}
+      <!-- Mouse-only affordance: keyboard users reorder through the list item itself (Space, then arrows). -->
       <span
-        role="button"
-        tabindex="-1"
-        aria-label={m.sites_sort_reorder()}
+        aria-hidden="true"
+        title={m.sites_sort_reorder()}
         use:dragHandle
         onclick={(e) => e.stopPropagation()}
         onkeydown={(e) => e.stopPropagation()}
@@ -573,14 +575,14 @@
       </span>
     {/if}
     {#if grouped}
-      <Icon name="group" class="w-3.5 h-3.5 shrink-0 text-gray-400 dark:text-gray-500" />
+      <Icon name="group" class="w-3.5 h-3.5 shrink-0 text-gray-500 dark:text-gray-400" />
     {/if}
     <span class="relative shrink-0 w-4 h-4 flex items-center justify-center">
       <SiteIcon site={s} />
     </span>
     <span class="flex-1 text-sm truncate">{s.domain}</span>
     {#if s.tls}
-      <svg class="w-3 h-3 shrink-0 text-emerald-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+      <svg class="w-3 h-3 shrink-0 text-emerald-500" fill="none" stroke="currentColor" viewBox="0 0 24 24" role="img" aria-label={m.sites_tls_on()}>
         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/>
       </svg>
     {/if}
@@ -594,10 +596,12 @@
        always live, and a press that reached it would drag the whole workspace
        instead of the row. The grip's own listener has already run by then, so
        row dragging is unaffected. -->
-  <section
+  <!-- A div, not a section: the drag library gives the zone role="list", which a section may not carry. -->
+  <div
+    data-row-zone
     class="{hasWorkspaces && (zones[key]?.length ?? 0) === 0 ? 'min-h-[1.75rem]' : ''} {key === UNGROUPED &&
     hasWorkspaces
-      ? 'border-t border-gray-100 dark:border-lerd-border'
+      ? 'border-t border-lerd-chromeborder dark:border-lerd-border'
       : ''}"
     use:stopDragBubbling
     use:dndzone={{ items: zones[key] ?? [], type: dndType, flipDurationMs: FLIP_MS, dragDisabled, dropTargetStyle: {} }}
@@ -612,10 +616,11 @@
         {/each}
       </div>
     {/each}
-  </section>
+  </div>
 {/snippet}
 
 {#snippet workspaceMenu(key: string)}
+  <WorkspaceHideToggle workspace={key} />
   <div class="relative">
     <button
       type="button"
@@ -643,6 +648,17 @@
           class="w-full px-3 py-1.5 text-left text-xs text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-white/5"
           >{m.workspaces_rename()}</button
         >
+        {#if $status.streaming_enabled}
+          <button
+            type="button"
+            role="menuitem"
+            onclick={() => toggleWorkspacePrivate(key)}
+            class="w-full px-3 py-1.5 text-left text-xs text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-white/5"
+            >{($status.private_workspaces ?? []).includes(key)
+              ? m.sites_showWhileStreaming()
+              : m.sites_hideWhileStreaming()}</button
+          >
+        {/if}
         <button
           type="button"
           role="menuitem"
@@ -687,7 +703,7 @@
   {#if !$sitesLoaded}
     <LoadingRow />
   {:else if $sites.length === 0}
-    <EmptyState title={m.sites_empty()} hint={parkHint} size="sm" />
+    <SitesEmptyState size="sm" />
   {:else}
     <div
       use:dndzone={{
@@ -726,9 +742,9 @@
         {#each paused as s (s.domain)}
           <button
             onclick={() => select(s)}
-            class="w-full flex items-center gap-2 px-3 py-2 text-left transition-colors border-t border-gray-50 dark:border-lerd-border/50 {selected === s.domain
+            class="w-full flex items-center gap-2 px-3 py-2 text-left transition-colors border-t border-lerd-chromeborder/50 dark:border-lerd-border/50 {selected === s.domain
               ? 'bg-lerd-red/10 text-lerd-red'
-              : 'text-gray-400 dark:text-gray-500 hover:bg-gray-50 dark:hover:bg-white/3'}"
+              : 'text-gray-500 dark:text-gray-400 hover:bg-gray-50 dark:hover:bg-white/3'}"
           >
             <svg class="w-3 h-3 shrink-0 opacity-60" fill="currentColor" viewBox="0 0 24 24">
               <path d="M6 5h4v14H6zM14 5h4v14h-4z"/>

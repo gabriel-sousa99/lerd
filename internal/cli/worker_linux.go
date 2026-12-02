@@ -5,6 +5,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -59,6 +60,9 @@ func writeWorkerUnitFile(unitName, label, siteName, sitePath, phpVersion, comman
 	container := fpmUnit
 
 	if schedule != "" {
+		if !calendarValidFn(schedule) {
+			return false, fmt.Errorf("worker unit %q: schedule %q is not a calendar expression this host's systemd can parse; update lerd or systemd to use this framework definition", unitName, schedule)
+		}
 		serviceUnit := fmt.Sprintf(`[Unit]
 Description=Lerd %s (%s)
 After=network.target %s.service
@@ -135,7 +139,11 @@ func writeHostWorkerUnitFile(unitName, label, siteName, sitePath, command, resta
 	// lerd's shim must lead PATH so wayfinder + friends find `php`; we
 	// rebuild the path systemd's user default would have supplied so
 	// `~/.local/bin` stays reachable — issue #375.
-	envPath := config.BinDir() + ":" + filepath.Join(home, ".local", "bin") + ":/usr/local/bin:/usr/bin:/bin"
+	pathDirs := []string{config.BinDir()}
+	toolDirs, fallbackDirs := hostToolDirs(sitePath, home, "/")
+	pathDirs = append(pathDirs, toolDirs...)
+	pathDirs = append(pathDirs, filepath.Join(home, ".local", "bin"), "/usr/local/bin", "/usr/bin", "/bin")
+	envPath := strings.Join(append(pathDirs, fallbackDirs...), ":")
 
 	shellCommand := command
 	if bun := bunRunnerFor(sitePath, false); bun != "" {
@@ -168,7 +176,15 @@ func writeHostWorkerUnitFile(unitName, label, siteName, sitePath, command, resta
 			return false, errNoUsableNode()
 		}
 	}
-	escaped := strings.ReplaceAll(shellCommand, "'", `'"'"'`)
+	// systemd expands $VAR and %-specifiers in ExecStart before sh runs, so both
+	// are doubled to reach the shell literally.
+	systemdEscape := strings.NewReplacer("'", `'"'"'`, "$", "$$", "%", "%%")
+	escaped := systemdEscape.Replace(shellCommand)
+	// The leading '-' lets the dev server start even if this step fails.
+	preStart := ""
+	if pre := devServerFilesStep(sitePath); pre != "" {
+		preStart = fmt.Sprintf("ExecStartPre=-/bin/sh -c '%s'\n", systemdEscape.Replace(pre))
+	}
 	// Order after and pull up the site's FPM container: host tools like Vite
 	// run wayfinder (php artisan) at startup, which fails if FPM isn't up yet
 	// at boot. Wants, not BindsTo, so a transient FPM restart can't kill Vite.
@@ -180,6 +196,8 @@ func writeHostWorkerUnitFile(unitName, label, siteName, sitePath, command, resta
 	if requiresUnit != "" {
 		fpmOrder += fmt.Sprintf("After=%s.service\nWants=%s.service\n", requiresUnit, requiresUnit)
 	}
+	// A dev server stopped while npm is still starting it can miss the SIGTERM,
+	// and systemd's 90s default would then hold every stop, sleep and restart.
 	unit := fmt.Sprintf(`[Unit]
 Description=Lerd %s (%s)
 %s
@@ -190,11 +208,12 @@ RestartSec=5
 WorkingDirectory=%s
 Environment=PATH=%s
 %sSuccessExitStatus=1 130 143
-ExecStart=/bin/sh -c '%s'
+TimeoutStopSec=10
+%sExecStart=/bin/sh -c '%s'
 
 [Install]
 WantedBy=default.target
-`, label, siteName, fpmOrder, restart, sitePath, envPath, logcolor.QuadletEnvLines(), escaped)
+`, label, siteName, fpmOrder, restart, sitePath, envPath, logcolor.QuadletEnvLines(), preStart, escaped)
 
 	_ = services.Mgr.RemoveTimerUnit(unitName)
 	return services.Mgr.WriteServiceUnitIfChanged(unitName, unit)
@@ -226,6 +245,9 @@ func restoreWorker(siteName, sitePath, phpVersion, workerName string, w config.F
 		if allowed, _ := config.HostCommandAllowed(siteName, command); !allowed {
 			return
 		}
+	}
+	if noContainerForWorkerMsg(siteName, workerName, w) != "" {
+		return
 	}
 	command = withWorkerProxyPort(siteName, sitePath, workerName, w, command)
 	// The unit is rewritten here on every `lerd start`, so the dev server flags
@@ -259,4 +281,24 @@ func restoreWorker(siteName, sitePath, phpVersion, workerName string, w config.F
 			feedback.Warn("enable %s: %v", enableTarget, err)
 		}
 	}
+}
+
+// calendarValidFn answers whether this host's systemd can parse an OnCalendar
+// expression; a seam so tests need no systemd. A timer whose calendar fails to
+// parse is refused by systemd outright rather than ignored ("Timer unit lacks
+// value setting"), so the scheduled worker silently stops existing. The store
+// reaches binaries older than the definition that shipped, which makes this
+// host's systemd the only version worth asking.
+var calendarValidFn = calendarValid
+
+func calendarValid(expr string) bool {
+	if !systemdAnalyzeAvailable() {
+		return true
+	}
+	return exec.Command("systemd-analyze", "calendar", expr).Run() == nil
+}
+
+func systemdAnalyzeAvailable() bool {
+	_, err := exec.LookPath("systemd-analyze")
+	return err == nil
 }

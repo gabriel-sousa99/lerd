@@ -10,7 +10,12 @@
   import { accessMode } from '$stores/accessMode';
   import { profilerEnabled } from '$stores/profiler';
   import { notifyPrefs } from '$lib/notify';
-  import { status, lerdStatusColor, dnsState } from '$stores/status';
+  import ToolsUpdateModal from '$components/ToolsUpdateModal.svelte';
+  import PhpUpdateModal from '$components/PhpUpdateModal.svelte';
+  import NodeUpdateModal from '$components/NodeUpdateModal.svelte';
+  import { nodeVersionStatuses, type NodeVersionStatus } from '$stores/nodeVersions';
+  import { status, lerdStatusColor, dnsState, type ToolStatus } from '$stores/status';
+  import { updatesLabel } from '$stores/services';
   import { sitesByPhp, sitesByNode } from '$stores/sites';
   import { goToTab } from '$stores/route';
   import { m } from '../../paraglide/messages.js';
@@ -33,13 +38,49 @@
     }
   });
 
-  const cardTone = $derived($lerdStatusColor === 'red' ? 'critical' : 'default');
+  const outdatedTools = $derived(($status.tools ?? []).filter((t) => t.update_available));
+  const outdatedPhp = $derived($status.php_fpms.filter((f) => f.update_available).map((f) => f.version));
+  const outdatedNode = $derived($nodeVersionStatuses.filter((s) => s.update_available));
+  // What was outdated when the dialog opened, null while it is closed.
+  let nodeBatch = $state<NodeVersionStatus[] | null>(null);
+  let toolBatch = $state<ToolStatus[] | null>(null);
+  let phpBatch = $state<string[] | null>(null);
+
+  const cardTone = $derived(
+    $lerdStatusColor === 'red' ? 'critical' : outdatedTools.length + outdatedPhp.length + outdatedNode.length > 0 ? 'warn' : 'default'
+  );
   onMount(loadPHPRuntime);
 </script>
 
 <DashboardCard title={m.dashboard_health_title()} tone={cardTone}>
   {#snippet badge()}
-    <StatusPill tone={headerTone.tone} label={headerTone.label} />
+    <div class="flex flex-wrap items-center justify-end gap-1.5 min-w-0">
+      <StatusPill size="sm" tone={headerTone.tone} label={headerTone.label} />
+      {#if outdatedPhp.length > 0}
+        <StatusPill
+          size="sm"
+          tone="warn"
+          label={'PHP · ' + updatesLabel(outdatedPhp.length)}
+          onclick={$accessMode.localControl ? () => (phpBatch = [...outdatedPhp]) : undefined}
+        />
+      {/if}
+      {#if outdatedNode.length > 0}
+        <StatusPill
+          size="sm"
+          tone="warn"
+          label={m.system_nodeJs() + ' · ' + updatesLabel(outdatedNode.length)}
+          onclick={$accessMode.localControl ? () => (nodeBatch = [...outdatedNode]) : undefined}
+        />
+      {/if}
+      {#if outdatedTools.length > 0}
+        <StatusPill
+          size="sm"
+          tone="warn"
+          label={m.system_tools_title() + ' · ' + updatesLabel(outdatedTools.length)}
+          onclick={$accessMode.localControl ? () => (toolBatch = [...outdatedTools]) : undefined}
+        />
+      {/if}
+    </div>
   {/snippet}
 
   {#if $status.dns?.enabled !== false}
@@ -70,7 +111,7 @@
     <span class="text-gray-600 dark:text-gray-300">{m.dashboard_health_dumpBridge()}</span>
     <span class="flex items-center gap-1.5">
       {#if dumpsOn && dumpsBuffered > 0}
-        <span class="text-[10px] font-mono text-gray-400 dark:text-gray-500">{dumpsBuffered}</span>
+        <span class="text-[10px] font-mono text-gray-500 dark:text-gray-400">{dumpsBuffered}</span>
       {/if}
       {#if $accessMode.localControl}
         <DumpBridgeToggle />
@@ -81,6 +122,7 @@
       {/if}
     </span>
   </div>
+
 
   <div class="flex items-center justify-between text-sm">
     <span class="text-gray-600 dark:text-gray-300">{m.dashboard_health_profiler()}</span>
@@ -106,7 +148,7 @@
 
   {#if $status.php_fpms.length > 0}
     <div class="pt-2 border-t border-gray-100 dark:border-lerd-border">
-      <div class="text-xs font-semibold text-gray-400 dark:text-gray-500 uppercase tracking-wide mb-2">
+      <div class="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wide mb-2">
         {$phpRuntime === 'native' ? m.dashboard_health_phpNative() : m.dashboard_health_php()}
       </div>
       <div class="flex flex-wrap gap-2">
@@ -116,7 +158,10 @@
             <StatusDot color={fpm.running ? 'green' : 'gray'} size="xs" />
             {fpm.version}
             {#if count > 0}
-              <span class="text-gray-400 dark:text-gray-500">· {count}</span>
+              <span class="text-gray-500 dark:text-gray-400">· {count}</span>
+            {/if}
+            {#if fpm.update_available}
+              <span role="img" class="text-yellow-600 dark:text-yellow-400" aria-label={m.system_php_baseUpdate()}>↑</span>
             {/if}
           </span>
         {/each}
@@ -126,14 +171,14 @@
 
   {#if nodeVersions.length > 0 || $status.bun_available}
     <div class="pt-2 border-t border-gray-100 dark:border-lerd-border">
-      <div class="text-xs font-semibold text-gray-400 dark:text-gray-500 uppercase tracking-wide mb-2">{$status.using_system_bun ? m.dashboard_health_jsRuntime() : m.dashboard_health_node()}</div>
+      <div class="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wide mb-2">{$status.using_system_bun ? m.dashboard_health_jsRuntime() : m.dashboard_health_node()}</div>
       <div class="flex flex-wrap gap-2">
         {#if !$status.using_system_bun}
           {#each nodeVersions as [version, count] (version)}
             <span class="inline-flex items-center gap-1.5 text-xs font-mono px-2 py-0.5 rounded-sm bg-gray-100 dark:bg-white/5 text-gray-600 dark:text-gray-300">
               <StatusDot color={version === $status.node_default ? 'emerald' : 'gray'} size="xs" />
               {version}
-              <span class="text-gray-400 dark:text-gray-500">· {count}</span>
+              <span class="text-gray-500 dark:text-gray-400">· {count}</span>
             </span>
           {/each}
         {/if}
@@ -152,7 +197,7 @@
 
   {#if ($status.tools ?? []).some((t) => t.present)}
     <div class="pt-2 border-t border-gray-100 dark:border-lerd-border">
-      <div class="text-xs font-semibold text-gray-400 dark:text-gray-500 uppercase tracking-wide mb-2">{m.system_tools_title()}</div>
+      <div class="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wide mb-2">{m.system_tools_title()}</div>
       <div class="flex flex-wrap gap-2">
         {#each ($status.tools ?? []).filter((t) => t.present) as tool (tool.name)}
           <span
@@ -162,7 +207,7 @@
             <StatusDot color={tool.update_available ? 'yellow' : tool.installed ? 'green' : 'gray'} size="xs" />
             {tool.name}
             {#if tool.installed}
-              <span class="text-gray-400 dark:text-gray-500">{tool.installed}</span>
+              <span class="text-gray-500 dark:text-gray-400">{tool.installed}</span>
             {/if}
           </span>
         {/each}
@@ -177,3 +222,14 @@
     >{m.dashboard_health_open()}</button>
   {/snippet}
 </DashboardCard>
+
+{#if toolBatch}
+  <ToolsUpdateModal tools={toolBatch} onclose={() => (toolBatch = null)} />
+{/if}
+{#if phpBatch}
+  <PhpUpdateModal versions={phpBatch} onclose={() => (phpBatch = null)} />
+{/if}
+
+{#if nodeBatch}
+  <NodeUpdateModal versions={nodeBatch} onclose={() => (nodeBatch = null)} />
+{/if}

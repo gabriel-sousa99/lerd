@@ -3,7 +3,9 @@
   import DetailButton from '$components/DetailButton.svelte';
   import Dropdown from '$components/Dropdown.svelte';
   import Icon from '$components/Icon.svelte';
+  import LoadingRow from '$components/LoadingRow.svelte';
   import Modal from '$components/Modal.svelte';
+  import Pager from '$components/Pager.svelte';
   import SnapshotSettingsModal from '../../modals/SnapshotSettingsModal.svelte';
   import { tooltip } from '$lib/tooltip';
   import { formatBytes } from '$lib/bytes';
@@ -15,26 +17,41 @@
     deleteSnapshot,
     restoreSnapshot,
     snapshotExportUrl,
+    snapshotExpiryLabel,
     type Snapshot
   } from '$stores/databases';
   import { autoSnapshot, loadAutoSnapshot, nextSnapshotAt } from '$stores/autoSnapshot';
   import type { Service } from '$stores/services';
+  import { keepServiceAwake } from '$stores/dashboard';
   import { onMount } from 'svelte';
   import { m } from '../../paraglide/messages.js';
 
   interface Props {
     svc: Service;
+    // A site to open filtered to, from a link on its page.
+    site?: string;
   }
-  let { svc }: Props = $props();
+  let { svc, site = '' }: Props = $props();
 
   onMount(loadAutoSnapshot);
-  // The snapshots ride along with the engine's databases, so the tab reads the
-  // same listing the Databases tab does rather than fetching its own, and skips
-  // a service that has no databases for the same reason it does.
+  // A link from a site page sets the filter, again on each new link while the
+  // tab stays mounted; the dropdown can still change it in between.
   $effect(() => {
-    if (!svc.is_database) return;
+    siteFilter = site;
+    page = 0;
+  });
+  // Snapshots ride along with the engine's databases listing, which an asleep
+  // engine returns empty, so the tab wakes it and loads only once it is ready.
+  $effect(() => {
+    if (!svc.is_database || !up) return;
     void loadEngine(svc.name);
   });
+  $effect(() => {
+    if (!svc.is_database) return;
+    return keepServiceAwake(svc.name);
+  });
+  const up = $derived(svc.status === 'active' && !svc.idle_suspended);
+  const stopped = $derived(!up && !svc.idle_suspended);
 
   type Row = { snap: Snapshot; database: string; site: string; key: string; at: Date | null };
 
@@ -106,7 +123,9 @@
 
   const siteOptions = $derived([
     { value: '', label: m.snapshots_filterAllSites() },
-    ...[...new Set(rows.map((r) => r.site).filter(Boolean))].sort().map((s) => ({ value: s, label: s }))
+    ...[...new Set([...rows.map((r) => r.site), siteFilter].filter(Boolean))]
+      .sort()
+      .map((s) => ({ value: s, label: s }))
   ]);
   const timeOptions = [
     { value: '', label: m.snapshots_filterAnyTime() },
@@ -123,8 +142,17 @@
     return timeFilter === 'older' ? days > 30 : days <= Number(timeFilter);
   }
 
+  // Sites can share one database, and the Site column names only one of them,
+  // so the filter matches any site that owns the row's database.
+  function ownedBy(row: Row, site: string): boolean {
+    if (row.site === site) return true;
+    return $autoSnapshot.sites.some(
+      (s) => s.service === svc.name && s.database === row.database && s.site === site
+    );
+  }
+
   const filtered = $derived(
-    rows.filter((r) => (!siteFilter || r.site === siteFilter) && withinFilter(r.at))
+    rows.filter((r) => (!siteFilter || ownedBy(r, siteFilter)) && withinFilter(r.at))
   );
   const selectedRows = $derived(filtered.filter((r) => selected.has(r.key)));
 
@@ -170,21 +198,6 @@
 
   function dateLabel(at: Date | null): string {
     return at ? at.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
-  }
-
-  // An automatic snapshot says when retention drops it, and a kept one says it
-  // never will, so the list answers "will this still be here tomorrow" on sight.
-  function expiryLabel(snap: Snapshot): string {
-    if (!snap.auto) return '';
-    if (snap.kept) return m.databases_snapshotKept();
-    if (!snap.expires_at) return m.databases_snapshotAuto();
-    const when = new Date(snap.expires_at).toLocaleString(undefined, {
-      dateStyle: 'medium',
-      timeStyle: 'short'
-    });
-    return snap.estimated
-      ? m.databases_snapshotExpiresAbout({ when })
-      : m.databases_snapshotExpires({ when });
   }
 
   async function toggleKeep(row: Row) {
@@ -258,19 +271,19 @@
          the tab states it rather than offering a second set of controls. -->
     <dl class="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-2 text-xs">
       <div>
-        <dt class="text-gray-400 dark:text-gray-500">{m.snapshots_auto_every()}</dt>
+        <dt class="text-gray-500 dark:text-gray-400">{m.snapshots_auto_every()}</dt>
         <dd class="text-gray-700 dark:text-gray-300">{intervalLabel}</dd>
       </div>
       <div>
-        <dt class="text-gray-400 dark:text-gray-500">{m.snapshots_auto_keep()}</dt>
+        <dt class="text-gray-500 dark:text-gray-400">{m.snapshots_auto_keep()}</dt>
         <dd class="text-gray-700 dark:text-gray-300 tabular-nums">{$autoSnapshot.keep}</dd>
       </div>
       <div>
-        <dt class="text-gray-400 dark:text-gray-500">{m.snapshots_auto_keepFor()}</dt>
+        <dt class="text-gray-500 dark:text-gray-400">{m.snapshots_auto_keepFor()}</dt>
         <dd class="text-gray-700 dark:text-gray-300">{keepForLabel}</dd>
       </div>
       <div>
-        <dt class="text-gray-400 dark:text-gray-500">{m.snapshots_auto_selection()}</dt>
+        <dt class="text-gray-500 dark:text-gray-400">{m.snapshots_auto_selection()}</dt>
         <dd class="text-gray-700 dark:text-gray-300">
           {$autoSnapshot.selection === 'opt_in'
             ? m.snapshots_auto_selectionOptIn()
@@ -295,7 +308,7 @@
         </p>
       {/if}
       <p>{m.snapshots_totalUsage({ count: rows.length, size: formatBytes(totalBytes) })}</p>
-      <p class="basis-full text-gray-400 dark:text-gray-500">{m.snapshots_auto_perDatabaseHint()}</p>
+      <p class="basis-full text-gray-500 dark:text-gray-400">{m.snapshots_auto_perDatabaseHint()}</p>
     </div>
   </SettingsCard>
 
@@ -322,14 +335,18 @@
       <p class="text-xs text-red-500 mb-2">{error}</p>
     {/if}
 
-    {#if rows.length === 0}
-      <p class="text-sm text-gray-400 dark:text-gray-500">{m.databases_noSnapshots()}</p>
+    {#if stopped}
+      <p class="text-sm text-gray-500 dark:text-gray-400">{svc.status === 'offline' ? m.externalDb_serverOffline({ address: svc.external ?? '' }) : m.databases_startHint()}</p>
+    {:else if !up}
+      <LoadingRow />
+    {:else if rows.length === 0}
+      <p class="text-sm text-gray-500 dark:text-gray-400">{m.databases_noSnapshots()}</p>
     {:else if filtered.length === 0}
-      <p class="text-sm text-gray-400 dark:text-gray-500">{m.snapshots_noMatches()}</p>
+      <p class="text-sm text-gray-500 dark:text-gray-400">{m.snapshots_noMatches()}</p>
     {:else}
       <div class="overflow-x-auto">
         <table class="w-full text-left text-sm">
-          <thead class="text-[11px] uppercase tracking-wide text-gray-400 dark:text-gray-500">
+          <thead class="text-[11px] uppercase tracking-wide text-gray-500 dark:text-gray-400">
             <tr class="border-b border-gray-100 dark:border-lerd-border">
               <th class="w-8 py-2 pr-2">
                 <input
@@ -374,7 +391,7 @@
                   {formatBytes(row.snap.size_bytes)}
                 </td>
                 <td class="py-2 pr-3 whitespace-nowrap text-gray-500 dark:text-gray-400">
-                  {expiryLabel(row.snap) || '—'}
+                  {snapshotExpiryLabel(row.snap) || '—'}
                 </td>
                 <td class="py-2">
                   <div class="flex items-center justify-end gap-1">
@@ -393,7 +410,7 @@
                         class="flex items-center justify-center w-7 h-7 rounded-md transition-colors {row.snap
                           .kept
                           ? 'text-lerd-red'
-                          : 'text-gray-400 dark:text-gray-500 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5'}"
+                          : 'text-gray-500 dark:text-gray-400 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5'}"
                       >
                         <Icon name="bookmark" class="w-3.5 h-3.5" />
                       </button>
@@ -402,7 +419,7 @@
                       href={snapshotExportUrl(svc.name, row.database, row.snap.name)}
                       use:tooltip={m.databases_export()}
                       aria-label={m.databases_export()}
-                      class="flex items-center justify-center w-7 h-7 rounded-md text-gray-400 dark:text-gray-500 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
+                      class="flex items-center justify-center w-7 h-7 rounded-md text-gray-500 dark:text-gray-400 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
                     >
                       <Icon name="download" class="w-3.5 h-3.5" />
                     </a>
@@ -412,7 +429,7 @@
                       disabled={Boolean(busy)}
                       use:tooltip={m.databases_restore()}
                       aria-label={m.databases_restore()}
-                      class="flex items-center justify-center w-7 h-7 rounded-md text-gray-400 dark:text-gray-500 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
+                      class="flex items-center justify-center w-7 h-7 rounded-md text-gray-500 dark:text-gray-400 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
                     >
                       <Icon name="refresh" class="w-3.5 h-3.5" />
                     </button>
@@ -422,7 +439,7 @@
                       disabled={Boolean(busy)}
                       use:tooltip={m.databases_delete()}
                       aria-label={m.databases_delete()}
-                      class="flex items-center justify-center w-7 h-7 rounded-md text-gray-400 dark:text-gray-500 hover:text-red-500 hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
+                      class="flex items-center justify-center w-7 h-7 rounded-md text-gray-500 dark:text-gray-400 hover:text-red-500 hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
                     >
                       <Icon name="trash" class="w-3.5 h-3.5" />
                     </button>
@@ -434,39 +451,7 @@
         </table>
       </div>
 
-      {#if filtered.length > PAGE_SIZE}
-        <div class="flex items-center justify-between gap-2 pt-3 text-xs text-gray-500 dark:text-gray-400">
-          <span class="tabular-nums">
-            {m.snapshots_pageRange({
-              from: current * PAGE_SIZE + 1,
-              to: current * PAGE_SIZE + paged.length,
-              total: filtered.length
-            })}
-          </span>
-          <div class="flex items-center gap-1">
-            <button
-              type="button"
-              onclick={() => (page = Math.max(0, current - 1))}
-              disabled={current === 0}
-              use:tooltip={m.snapshots_pagePrev()}
-              aria-label={m.snapshots_pagePrev()}
-              class="flex items-center justify-center w-7 h-7 rounded-md text-gray-400 dark:text-gray-500 enabled:hover:text-gray-700 dark:enabled:hover:text-gray-200 enabled:hover:bg-gray-100 dark:enabled:hover:bg-white/5 disabled:opacity-40 transition-colors"
-            >
-              <Icon name="back" class="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onclick={() => (page = Math.min(maxPage, current + 1))}
-              disabled={current === maxPage}
-              use:tooltip={m.snapshots_pageNext()}
-              aria-label={m.snapshots_pageNext()}
-              class="flex items-center justify-center w-7 h-7 rounded-md text-gray-400 dark:text-gray-500 enabled:hover:text-gray-700 dark:enabled:hover:text-gray-200 enabled:hover:bg-gray-100 dark:enabled:hover:bg-white/5 disabled:opacity-40 transition-colors"
-            >
-              <Icon name="chevron" class="w-3.5 h-3.5 -rotate-90" />
-            </button>
-          </div>
-        </div>
-      {/if}
+      <Pager page={current} total={filtered.length} size={PAGE_SIZE} onchange={(p) => (page = p)} />
     {/if}
   </SettingsCard>
 </div>

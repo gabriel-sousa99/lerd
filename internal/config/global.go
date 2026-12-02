@@ -1,7 +1,9 @@
 package config
 
 import (
+	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -78,11 +80,19 @@ type GlobalConfig struct {
 	// placeholders; if omitted, lerd appends the file. Empty = autodetect a
 	// known GUI editor (code/cursor/phpstorm/subl/zed), then xdg-open/open.
 	Editor string `yaml:"editor,omitempty" mapstructure:"editor"`
+	// WorktreeLocation is where a worktree lerd names the folder for is checked
+	// out: "inside" the site (the default) or as a "sibling" next to it, which
+	// keeps IDEs and search tools from indexing every branch with the parent.
+	WorktreeLocation string `yaml:"worktree_location,omitempty" mapstructure:"worktree_location"`
 	// IDEDataSource keeps a JetBrains project's database connection pointed at
 	// lerd, written only into a project that already has a .idea directory. Set
 	// false to leave every IDE file alone.
 	IDEDataSource *bool `yaml:"ide_data_source,omitempty" mapstructure:"ide_data_source"`
-	PHP           struct {
+	// MultiUser hands lerd's ports between users of one machine: the watcher
+	// releases the stack while another user's desktop is on screen and starts
+	// it again when ours is back. Off by default, Linux only.
+	MultiUser bool `yaml:"multi_user,omitempty" mapstructure:"multi_user"`
+	PHP       struct {
 		DefaultVersion string            `yaml:"default_version" mapstructure:"default_version"`
 		XdebugEnabled  map[string]bool   `yaml:"xdebug_enabled"  mapstructure:"xdebug_enabled"`
 		XdebugMode     map[string]string `yaml:"xdebug_mode,omitempty" mapstructure:"xdebug_mode"`
@@ -103,6 +113,13 @@ type GlobalConfig struct {
 		// every FPM image's runtime stage, for CLI tools and runtime libraries
 		// users want in the container; re-applied on rebuild.
 		Packages []string `yaml:"packages,omitempty" mapstructure:"packages"`
+		// ODBCDrivers registers vendor ODBC drivers (lerd php:odbc) in the
+		// odbcinst.ini every PHP container mounts. The images ship unixODBC and
+		// the odbc extensions; the licensed driver files stay on the host.
+		ODBCDrivers []ODBCDriver `yaml:"odbc_drivers,omitempty" mapstructure:"odbc_drivers"`
+		// TrustHostCA copies the root CAs the host added locally (a company CA,
+		// say) into every PHP image lerd builds (lerd php:trust-host-ca). Off by default.
+		TrustHostCA bool `yaml:"trust_host_ca,omitempty" mapstructure:"trust_host_ca"`
 		// Realised records what each version's image actually loaded, verified
 		// after its build. The declared set above is what the user asked for; not
 		// every version can honour all of it (mongodb needs 8.1+, the 7.4/8.0
@@ -133,16 +150,25 @@ type GlobalConfig struct {
 		// historical shim-presence behaviour, while an explicit false survives
 		// updates that would otherwise re-add the shims a `node:unmanage` removed.
 		Managed *bool `yaml:"managed,omitempty" mapstructure:"managed"`
-		// Manager selects the Node version manager lerd drives: "fnm" (the
-		// bundled default) or "nvm" (a user-installed nvm). Empty means fnm so
-		// configs predating the field keep working unchanged.
+		// Manager selects the Node version manager lerd drives: "mise"
+		// (the default), or an "nvm" or "fnm" already on the host.
+		// Read it through NodeManager, which resolves an empty one.
 		Manager string `yaml:"manager,omitempty" mapstructure:"manager"`
 		// NvmDir is the nvm install directory when Manager is "nvm". Persisted
 		// at install/switch time so daemons (lerd-ui, watcher) find nvm even
 		// though systemd/launchd never load the user's shell rc that exports
 		// $NVM_DIR. Empty means fall back to $NVM_DIR or ~/.nvm.
 		NvmDir string `yaml:"nvm_dir,omitempty" mapstructure:"nvm_dir"`
+		// FnmBin and FnmDir are where the user's own fnm and its versions live,
+		// recorded from a terminal so daemons without its shell rc agree with it.
+		FnmBin string `yaml:"fnm_bin,omitempty" mapstructure:"fnm_bin"`
+		FnmDir string `yaml:"fnm_dir,omitempty" mapstructure:"fnm_dir"`
 	} `yaml:"node" mapstructure:"node"`
+	MCP struct {
+		// GlobalDeclined records a "no" to install's global MCP question, or a
+		// mcp:disable-global, so install and update stop asking.
+		GlobalDeclined bool `yaml:"global_declined,omitempty" mapstructure:"global_declined"`
+	} `yaml:"mcp" mapstructure:"mcp"`
 	Share struct {
 		// DefaultTool is the tunnel tool "lerd share" uses when no flag is
 		// given: ngrok | cloudflare | expose | serveo | localhost-run.
@@ -182,6 +208,9 @@ type GlobalConfig struct {
 		// overridable per project via .lerd.yaml request_timeout. Zero falls
 		// back to nginx's own 60s default; read it via RequestTimeoutSeconds.
 		RequestTimeout int `yaml:"request_timeout,omitempty" mapstructure:"request_timeout"`
+		// Runtime keeps nginx in the lerd-nginx container when set to "container";
+		// otherwise it runs on the host beside native PHP. Read it via NginxRuntimeMode.
+		Runtime string `yaml:"runtime,omitempty" mapstructure:"runtime"`
 	} `yaml:"nginx" mapstructure:"nginx"`
 	DNS struct {
 		// Enabled=false skips lerd-dns, mkcert CA, sudoers, and resolver
@@ -278,6 +307,20 @@ type GlobalConfig struct {
 		// Empty = the default theme. The light/dark mode stays per browser,
 		// since that follows the room someone is sitting in.
 		Theme string `yaml:"theme,omitempty" mapstructure:"theme"`
+
+		// Setup is where the dashboard's first-run checklist stands: empty until
+		// a dashboard first opens on an install with no sites, "active" while it
+		// runs, "done" once finished or dismissed. It lives here so the browser,
+		// the desktop app and every other window share one answer.
+		Setup string `yaml:"setup,omitempty" mapstructure:"setup"`
+
+		// StreamingEnabled opts into streaming mode: the private workspace
+		// controls, and the watcher turning it on during a screen share.
+		// Toggled via `lerd streaming enable/disable`.
+		StreamingEnabled bool `yaml:"streaming_enabled,omitempty" mapstructure:"streaming_enabled"`
+		// StreamingMode hides private workspaces and their sites from the web
+		// UI and the TUI. Toggled via `lerd streaming on/off`.
+		StreamingMode bool `yaml:"streaming_mode,omitempty" mapstructure:"streaming_mode"`
 	} `yaml:"ui,omitempty" mapstructure:"ui"`
 	Workers struct {
 		// ExecMode controls how framework workers (queue, schedule, horizon,
@@ -313,15 +356,22 @@ type GlobalConfig struct {
 		// false — without the bridge, dump() behaves exactly as Symfony
 		// ships it.
 		Passthrough bool `yaml:"passthrough,omitempty" mapstructure:"passthrough"`
+		// Buffer is how many events lerd-ui keeps in memory for the Debug
+		// window, at about 4.5 KB each. Zero means DefaultDumpsBuffer; read it
+		// through DumpsBuffer().
+		Buffer int `yaml:"buffer,omitempty" mapstructure:"buffer"`
 	} `yaml:"dumps,omitempty" mapstructure:"dumps"`
 	Devtools struct {
-		// Workers includes long-running queue/scheduler worker queries in
-		// capture. Off by default because their constant polling floods the
-		// buffer; toggled from the dashboard "Show worker queries" checkbox.
+		// Workers shows long-running queue/scheduler worker events in the
+		// Debug views. They are always captured; this only hides them, off by
+		// default because their constant polling buries everything else.
 		// The collector's enable state is shared with the debug bridge: one
 		// sentinel (enabled.flag) and one config flag (Dumps.Enabled) arm both,
 		// so there is no separate devtools enable toggle.
 		Workers bool `yaml:"workers,omitempty" mapstructure:"workers"`
+		// Tests records events from PHPUnit/Pest runs. Off by default because
+		// one suite fills the whole buffer; toggled from "Show test runs".
+		Tests bool `yaml:"tests,omitempty" mapstructure:"tests"`
 	} `yaml:"devtools,omitempty" mapstructure:"devtools"`
 	Profiler struct {
 		// Enabled toggles the SPX profiler globally. When on, nginx injects
@@ -344,8 +394,20 @@ type GlobalConfig struct {
 		// reads category filtering from here. Absent keys use the built-in
 		// default (everything on except the noisy dump kind).
 		Kinds map[string]bool `yaml:"kinds,omitempty" mapstructure:"kinds"`
+		// Plugins holds the user's answer to each plugin asking to send
+		// notifications. Kept here rather than in the plugin's folder, which the
+		// plugin can write; an absent name has not been asked yet.
+		Plugins map[string]bool `yaml:"plugins,omitempty" mapstructure:"plugins"`
 	} `yaml:"notifications,omitempty" mapstructure:"notifications"`
-	Tray struct {
+	// PluginPermissions holds the user's answer to each permission a plugin
+	// asks for beyond notifications, by plugin and permission; an absent entry
+	// has not been asked yet.
+	PluginPermissions map[string]map[string]bool `yaml:"plugin_permissions,omitempty" mapstructure:"plugin_permissions"`
+	// PluginPermissionScopes records what each answer covered, such as the
+	// schedules a plugin asked to run, so an update that asks for more is asked
+	// again rather than inheriting the answer.
+	PluginPermissionScopes map[string]map[string]string `yaml:"plugin_permission_scopes,omitempty" mapstructure:"plugin_permission_scopes"`
+	Tray                   struct {
 		// HighContrastIcon swaps the running tray icon for a single green glyph
 		// that reads on any panel, instead of the light/dark swap that guesses
 		// wrong on mixed themes like KDE Breeze Twilight. Off by default so the
@@ -378,17 +440,22 @@ type GlobalConfig struct {
 		SkipConfirmation bool `yaml:"skip_confirmation,omitempty" mapstructure:"skip_confirmation"`
 	} `yaml:"host_commands,omitempty" mapstructure:"host_commands"`
 	IdleSuspend struct {
-		// Enabled turns on activity-driven worker suspension: when a site sees
-		// no activity for Timeout, its suspendable workers (queue, horizon, ...)
-		// are gracefully stopped and resumed on the next request. Off by default
-		// so a quiet dev box reclaims worker memory only once the user opts in.
-		// Idle-suspend is a single global policy, not configured per site.
-		Enabled bool `yaml:"enabled,omitempty" mapstructure:"enabled"`
+		// Enabled stops a site's workers after Timeout idle and resumes them on
+		// the next request. On by default; not omitempty, so off persists as an
+		// explicit false instead of reading back as the default.
+		Enabled bool `yaml:"enabled" mapstructure:"enabled"`
 		// Timeout is how long a site must be idle before its workers suspend, as
 		// a Go duration string ("30m"). Empty or unparseable falls back to
 		// DefaultIdleSuspendTimeout; read it via IdleSuspendTimeout.
 		Timeout string `yaml:"timeout,omitempty" mapstructure:"timeout"`
-	} `yaml:"idle_suspend,omitempty" mapstructure:"idle_suspend"`
+		// Services extends idle-suspend to service containers: a service stops
+		// once every site using it has been idle past Timeout, and wakes on the
+		// next request. Off by default; only read while Enabled is on.
+		Services bool `yaml:"services,omitempty" mapstructure:"services"`
+		// ServicesDeclined records that Services was turned off by hand, so the
+		// dashboard never suggests it again.
+		ServicesDeclined bool `yaml:"services_declined,omitempty" mapstructure:"services_declined"`
+	} `yaml:"idle_suspend" mapstructure:"idle_suspend"`
 	AutoSnapshot struct {
 		// Enabled turns on scheduled database snapshots: every AutoSnapshotEvery,
 		// each covered site's database is dumped through the same machinery
@@ -441,6 +508,12 @@ func (c *GlobalConfig) AutoCleanupEnabled() bool {
 // DefaultIdleSuspendTimeout is how long a site stays idle before its
 // suspendable workers are stopped, when no explicit timeout is configured.
 const DefaultIdleSuspendTimeout = 30 * time.Minute
+
+// SetIdleServices records a choice about sleeping services.
+func (c *GlobalConfig) SetIdleServices(on bool) {
+	c.IdleSuspend.Services = on
+	c.IdleSuspend.ServicesDeclined = !on
+}
 
 // IdleSuspendTimeout returns the effective global idle timeout, falling back to
 // DefaultIdleSuspendTimeout when unset, unparseable, or non-positive.
@@ -530,6 +603,7 @@ func defaultConfig() *GlobalConfig {
 	// The schedule ships on, and opt-in keeps it from dumping anything until a
 	// database is asked for.
 	cfg.AutoSnapshot.Enabled = true
+	cfg.IdleSuspend.Enabled = true
 
 	home, _ := os.UserHomeDir()
 	cfg.ParkedDirectories = []string{home + "/Lerd"}
@@ -959,6 +1033,21 @@ func cloneGlobalConfig(in *GlobalConfig) *GlobalConfig {
 			out.Services[k] = cp
 		}
 	}
+	// Both are written by toggles while requests read the cached copy.
+	out.Notifications.Kinds = maps.Clone(in.Notifications.Kinds)
+	out.Notifications.Plugins = maps.Clone(in.Notifications.Plugins)
+	if in.PluginPermissions != nil {
+		out.PluginPermissions = make(map[string]map[string]bool, len(in.PluginPermissions))
+		for name, perms := range in.PluginPermissions {
+			out.PluginPermissions[name] = maps.Clone(perms)
+		}
+	}
+	if in.PluginPermissionScopes != nil {
+		out.PluginPermissionScopes = make(map[string]map[string]string, len(in.PluginPermissionScopes))
+		for name, scopes := range in.PluginPermissionScopes {
+			out.PluginPermissionScopes[name] = maps.Clone(scopes)
+		}
+	}
 	if in.Workspaces != nil {
 		out.Workspaces = make([]Workspace, len(in.Workspaces))
 		for i, w := range in.Workspaces {
@@ -1222,15 +1311,24 @@ func (c *GlobalConfig) SetDumpsEnabled(enabled bool) {
 	c.Dumps.Enabled = enabled
 }
 
-// IsDevtoolsWorkers reports whether queue/scheduler worker queries are captured.
+// IsDevtoolsWorkers reports whether queue/scheduler worker events are shown.
 func (c *GlobalConfig) IsDevtoolsWorkers() bool {
 	return c.Devtools.Workers
 }
 
-// SetDevtoolsWorkers flips worker-query capture. Persist via SaveGlobal and run
-// devtoolsops.SetWorkers to touch the runtime sentinel.
+// SetDevtoolsWorkers flips whether worker events are shown. Persist via SaveGlobal.
 func (c *GlobalConfig) SetDevtoolsWorkers(enabled bool) {
 	c.Devtools.Workers = enabled
+}
+
+// IsDevtoolsTests reports whether events from test runs are recorded.
+func (c *GlobalConfig) IsDevtoolsTests() bool {
+	return c.Devtools.Tests
+}
+
+// SetDevtoolsTests flips test-run recording. Persist via SaveGlobal.
+func (c *GlobalConfig) SetDevtoolsTests(enabled bool) {
+	c.Devtools.Tests = enabled
 }
 
 // IsProfilerEnabled reports whether the SPX profiler is globally armed.
@@ -1250,6 +1348,28 @@ func (c *GlobalConfig) IsDumpsPassthrough() bool {
 // effect (PHP reads ini directives at FPM startup, not per request).
 func (c *GlobalConfig) SetDumpsPassthrough(enabled bool) {
 	c.Dumps.Passthrough = enabled
+}
+
+// The Debug window's event buffer at about 4.5 KB an event: 5,000 is some
+// 22 MB, and the bounds run from 3,000 (13 MB) to 20,000 (90 MB).
+const (
+	DefaultDumpsBuffer = 5000
+	MinDumpsBuffer     = 3000
+	MaxDumpsBuffer     = 20000
+)
+
+// DumpsBuffer is how many events lerd-ui keeps for the Debug window.
+func (c *GlobalConfig) DumpsBuffer() int {
+	if c.Dumps.Buffer <= 0 {
+		return DefaultDumpsBuffer
+	}
+	return min(max(c.Dumps.Buffer, MinDumpsBuffer), MaxDumpsBuffer)
+}
+
+// SetDumpsBuffer stores the buffer size, pulled into range. Persist via
+// SaveGlobal; a running lerd-ui resizes when told to.
+func (c *GlobalConfig) SetDumpsBuffer(n int) {
+	c.Dumps.Buffer = min(max(n, MinDumpsBuffer), MaxDumpsBuffer)
 }
 
 // IsNotificationsEnabled reports whether the global notifier is allowed
@@ -1286,10 +1406,63 @@ func (c *GlobalConfig) SetNotificationTarget(target string) {
 	c.Notifications.Target = target
 }
 
+// PluginNotifications reports what the user answered when the plugin asked to
+// send notifications, and whether they have been asked at all.
+func (c *GlobalConfig) PluginNotifications(name string) (allowed, asked bool) {
+	allowed, asked = c.Notifications.Plugins[name]
+	return allowed, asked
+}
+
+// SetPluginNotifications records the user's answer. Persist via SaveGlobal.
+func (c *GlobalConfig) SetPluginNotifications(name string, allowed bool) {
+	if c.Notifications.Plugins == nil {
+		c.Notifications.Plugins = map[string]bool{}
+	}
+	c.Notifications.Plugins[name] = allowed
+}
+
+// ForgetPluginNotifications drops the answer, so a reinstall asks again.
+func (c *GlobalConfig) ForgetPluginNotifications(name string) {
+	delete(c.Notifications.Plugins, name)
+}
+
+// PluginPermission reports what the user answered when the plugin asked for
+// perm, what that answer covered, and whether they have been asked at all.
+func (c *GlobalConfig) PluginPermission(name, perm string) (allowed bool, scope string, asked bool) {
+	allowed, asked = c.PluginPermissions[name][perm]
+	return allowed, c.PluginPermissionScopes[name][perm], asked
+}
+
+// SetPluginPermission records the user's answer and what it covered. Persist
+// via SaveGlobal.
+func (c *GlobalConfig) SetPluginPermission(name, perm string, allowed bool, scope string) {
+	if c.PluginPermissions == nil {
+		c.PluginPermissions = map[string]map[string]bool{}
+	}
+	if c.PluginPermissions[name] == nil {
+		c.PluginPermissions[name] = map[string]bool{}
+	}
+	c.PluginPermissions[name][perm] = allowed
+	if c.PluginPermissionScopes == nil {
+		c.PluginPermissionScopes = map[string]map[string]string{}
+	}
+	if c.PluginPermissionScopes[name] == nil {
+		c.PluginPermissionScopes[name] = map[string]string{}
+	}
+	c.PluginPermissionScopes[name][perm] = scope
+}
+
+// ForgetPluginPermissions drops every answer for the plugin, so a reinstall
+// asks again.
+func (c *GlobalConfig) ForgetPluginPermissions(name string) {
+	delete(c.PluginPermissions, name)
+	delete(c.PluginPermissionScopes, name)
+}
+
 // NotifyKinds is the canonical set of notification categories, mirroring the
 // web UI's ALL_KINDS, in display order.
 var NotifyKinds = []string{
-	"mail", "worker_failed", "job_failed", "op_done", "snapshot", "update_available", "nplusone", "slow_route", "dump",
+	"mail", "message", "worker_failed", "plugin_failed", "plugin_message", "job_failed", "op_done", "snapshot", "update_available", "nplusone", "slow_route", "dump",
 }
 
 // nativeKindDefault is the built-in on/off for a category the user has not set.
@@ -1375,17 +1548,21 @@ func (c *GlobalConfig) SetNodeManaged(managed bool) {
 	c.Node.Managed = &managed
 }
 
-// NodeManager returns the configured Node version manager, defaulting to "fnm"
-// when unset so configs predating the field keep the bundled behaviour.
+// NodeManager returns the Node version manager lerd drives, defaulting to mise.
+// A config predating the field was driving lerd's own fnm, so it stays on it
+// while that binary is there.
 func (c *GlobalConfig) NodeManager() string {
 	if c.Node.Manager == "" {
-		return "fnm"
+		if _, err := os.Stat(filepath.Join(BinDir(), "fnm")); err == nil {
+			return "fnm"
+		}
+		return "mise"
 	}
 	return c.Node.Manager
 }
 
-// SetNodeManager records which Node version manager lerd drives ("fnm" or
-// "nvm"). Persist via SaveGlobal.
+// SetNodeManager records which Node version manager lerd drives ("mise", "fnm"
+// or "nvm"). Persist via SaveGlobal.
 func (c *GlobalConfig) SetNodeManager(manager string) {
 	c.Node.Manager = manager
 }
@@ -1396,7 +1573,7 @@ func (c *GlobalConfig) NodeNvmDir() string {
 }
 
 // SetNodeNvmDir records where nvm lives so daemons agree with the CLI. Pass
-// empty to clear (fnm switch, or fall back to $NVM_DIR / ~/.nvm).
+// empty to clear (any other manager, or fall back to $NVM_DIR / ~/.nvm).
 func (c *GlobalConfig) SetNodeNvmDir(dir string) {
 	c.Node.NvmDir = dir
 }

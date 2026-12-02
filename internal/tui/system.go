@@ -2,7 +2,6 @@ package tui
 
 import (
 	"fmt"
-	"runtime"
 	"strings"
 	"time"
 
@@ -11,6 +10,7 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/dns"
 	lerdNode "github.com/gabriel-sousa99/lerd/internal/node"
 	phpPkg "github.com/gabriel-sousa99/lerd/internal/php"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	lerdSystemd "github.com/gabriel-sousa99/lerd/internal/systemd"
 	lerdUpdate "github.com/gabriel-sousa99/lerd/internal/update"
 )
@@ -161,7 +161,7 @@ func (m *Model) systemRows() []systemRow {
 	}
 
 	// Worker mode (macOS only — on Linux every worker is exec-mode under systemd)
-	if runtime.GOOS == "darwin" {
+	if platform.Current.WorkerModes {
 		header("Worker mode")
 		containerMode := cfg != nil && cfg.WorkerExecMode() == config.WorkerExecModeContainer
 		label := "Container mode (one container per worker)"
@@ -308,10 +308,6 @@ func systemContentLinesWithCursor(m *Model, focused bool, innerW int) ([]string,
 	out := make([]string, 0, len(rows)+4)
 	cursorLine := 0
 	add := func(s string) { out = append(out, padToWidth(clipLine(s, innerW), innerW)) }
-
-	add(sectionStyle.Render("System"))
-	add(dimStyle.Render("  press Y or esc to return to site detail"))
-	add("")
 
 	for i, row := range rows {
 		switch row.kind {

@@ -1,6 +1,13 @@
-# Laravel walkthrough
+---
+title: "Laravel on Linux without Docker: local setup with Lerd"
+description: "Set up Laravel locally on Linux without Docker, on Ubuntu, Fedora, Arch or Omarchy: a .test domain with HTTPS, the right PHP version, MySQL or PostgreSQL, a queue worker and the scheduler."
+---
 
-End-to-end: from `lerd install` to a Laravel app running on `https://myapp.test` with a database, queue worker, and scheduler.
+# Laravel on Linux without Docker: local setup with Lerd
+
+To run Laravel locally on Linux without Docker, install Lerd, create or clone the app, and run `lerd link`: the project is served at `https://myapp.test` on the PHP version its `composer.json` asks for, with MySQL or PostgreSQL, a queue worker and the scheduler. Lerd runs on rootless Podman, so there is no Docker daemon and no `sudo` after install. The steps are the same on Ubuntu, Debian, Fedora, Arch and [Omarchy](/getting-started/omarchy), and on macOS.
+
+This walkthrough goes end to end, from `lerd install` to a Laravel app with a database, queue worker and scheduler.
 
 ::: info Prerequisites
 You've already run `lerd install` once on this machine. If not, see [Installation](installation.md).
@@ -36,7 +43,7 @@ git clone git@github.com:you/myapp.git
 
 :::
 
-The `laravel new` installer walks you through starter kit, auth, and database choices interactively. `lerd new` is the framework-agnostic alternative: it runs the bare `composer create-project` so you skip the installer's prompts.
+The `laravel new` installer walks you through starter kit, auth, and database choices interactively. `lerd new` is the framework-agnostic alternative: it runs the bare `composer create-project` so you skip the installer's prompts, or, with a [starter](/usage/frameworks#starters), begins from the React, Vue or Livewire starter kit or from a Laravel app with Filament installed (`lerd new myapp --framework=laravel --starter=filament`).
 
 ---
 
@@ -47,7 +54,7 @@ cd myapp
 lerd link
 ```
 
-`lerd link` registers `myapp` and assigns it `http://myapp.test` automatically. No `/etc/hosts` edits, DNS is handled by the lerd dnsmasq container.
+`lerd link` registers `myapp` and assigns it `http://myapp.test` automatically. No `/etc/hosts` edits, DNS is handled by lerd's built-in DNS server.
 
 ::: info Already parked?
 If `~/Lerd` was registered with `lerd park ~/Lerd` earlier, every subdirectory under it is auto-linked. You can skip `lerd link` entirely.
@@ -145,10 +152,10 @@ You should see `myapp` listed as `active`, the configured services running, and 
 
 | Command | What it did |
 |---|---|
-| `lerd link` | Registered `myapp.test` with nginx + dnsmasq |
+| `lerd link` | Registered `myapp.test` with nginx + lerd-dns |
 | `lerd init` | Wrote `.lerd.yaml` with PHP 8.5, Node 22, MySQL, Redis, Mailpit, queue, schedule |
 | `lerd env` (via setup) | Injected `DB_HOST=lerd-mysql`, `REDIS_HOST=lerd-redis`, `MAIL_HOST=lerd-mailpit` into `.env` |
-| `lerd db:create` (via env) | Created `myapp` and `myapp_testing` databases |
+| `lerd db:create` (via env) | Created the `myapp` database, and `myapp_testing` too if `phpunit.xml` runs the tests on MySQL rather than SQLite |
 | `lerd secure` (via setup) | Issued an mkcert cert, switched the vhost to HTTPS, set `APP_URL=https://myapp.test` |
 | `lerd worker start queue/schedule` (via setup) | Launched `lerd-queue-myapp` and `lerd-schedule-myapp` systemd units |
 
@@ -181,8 +188,11 @@ Worker mode needs `composer require laravel/octane` in the project. FrankenPHP i
 ## Next steps
 
 - [Frameworks & Workers](../usage/frameworks.md): add Horizon, Pulse, or other custom workers
+- [Framework commands](../usage/framework-commands.md): cache clears, migrations and login links from the dashboard or `lerd run`
 - [Database](../usage/database.md): `lerd db:import`, `lerd db:shell`, switching engines
 - [Services](../usage/services.md): start Meilisearch, RustFS (S3), Postgres, custom services
 - [Browser Testing](../usage/browser-testing.md): run Laravel Dusk with Selenium, no local Chrome needed
 - [HTTPS](../features/https.md): wildcard certs for git worktrees
 - [AI Integration (MCP)](../features/mcp.md): drive lerd from Claude Code, Cursor, etc.
+- [NativePHP](./nativephp.md): build a desktop or mobile app from the same Laravel project
+- [PhpStorm plugin](../features/phpstorm-plugin.md): the site's logs, workers and queries inside the IDE

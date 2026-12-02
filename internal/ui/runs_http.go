@@ -3,6 +3,8 @@ package ui
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/gabriel-sousa99/lerd/internal/config"
+	"github.com/gabriel-sousa99/lerd/internal/siteops"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +20,7 @@ type RunRequest struct {
 	Name             string   `json:"name,omitempty"`
 	Framework        string   `json:"framework,omitempty"`
 	FrameworkVersion string   `json:"framework_version,omitempty"`
+	Starter          string   `json:"starter,omitempty"`
 	Steps            []string `json:"steps,omitempty"`
 }
 
@@ -40,7 +43,7 @@ func runProjectName(name string) bool {
 	if strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, "-") {
 		return false
 	}
-	return name == filepath.Clean(name)
+	return name == filepath.Clean(name) && siteops.CheckProjectName(name) == nil
 }
 
 // runArgv turns a request into the command lerd-ui runs, the directory to run
@@ -67,6 +70,12 @@ func runArgv(self string, req RunRequest) (argv []string, dir, label string, err
 			argv = append(argv, "--framework="+req.Framework)
 			if req.FrameworkVersion != "" {
 				argv = append(argv, "--framework-version="+req.FrameworkVersion)
+			}
+			if req.Starter != "" {
+				if !config.ValidStarterName(req.Starter) {
+					return nil, "", "", fmt.Errorf("invalid starter: %q", req.Starter)
+				}
+				argv = append(argv, "--starter="+req.Starter)
 			}
 		}
 		return argv, dir, target, nil
@@ -162,15 +171,10 @@ func handleRunStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	flusher, ok := w.(http.Flusher)
+	flusher, ok := openEventStream(w)
 	if !ok {
-		http.Error(w, "streaming not supported", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
 
 	from := 0
 	for {

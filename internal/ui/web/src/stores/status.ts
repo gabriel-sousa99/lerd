@@ -1,5 +1,5 @@
 import { writable, derived } from 'svelte/store';
-import { apiFetch, apiJson, decodeJSONResult } from '$lib/api';
+import { apiFetch, decodeJSONResult, sharedJson } from '$lib/api';
 import { wsMessage } from '$lib/ws';
 import { version } from './version';
 
@@ -19,19 +19,24 @@ export interface PHPStatus {
 
 export interface StatusResponse {
   dns: { ok: boolean; status?: 'ok' | 'degraded' | 'down'; vpn?: boolean; enabled: boolean; tld: string };
-  nginx: { running: boolean };
+  // update_available: lerd-nginx runs an older image than its tag now serves.
+  nginx: { running: boolean; update_available?: boolean };
   php_fpms: PHPStatus[];
   php_default: string;
   node_default: string;
   node_managed_by_lerd: boolean;
-  // Active Node version manager lerd drives: 'fnm' (bundled) or 'nvm' (user's).
-  node_manager: 'fnm' | 'nvm';
+  // Active Node version manager lerd drives.
+  node_manager: 'mise' | 'fnm' | 'nvm';
   // True when a user-installed nvm is present (so the nvm switch can be offered).
   nvm_available: boolean;
+  // True only where the retired fnm is still installed; nobody else is offered it.
+  fnm_available?: boolean;
   bun_available: boolean;
   bun_version: string;
   using_system_bun: boolean;
   watcher_running: boolean;
+  // Set by a `lerd stop` from any surface, cleared by the next start.
+  stopped?: boolean;
   frankenphp_php_versions: string[];
   // Supported PHP versions upstream has not released yet, labelled as such
   // wherever a version is offered.
@@ -39,10 +44,14 @@ export interface StatusResponse {
   home: string;
   // Workspace names in display order, empty ones included.
   workspaces?: string[];
+  streaming_enabled?: boolean;
+  streaming_mode?: boolean;
+  private_workspaces?: string[];
   // Identifier of the lerd-ui process that answered. A change means the server
   // restarted, so the page is reloaded onto the assets it now serves.
   instance?: string;
-  // Managed host binaries (composer, fnm, mkcert) against their pinned versions.
+  // Managed host binaries against their pinned versions, plus the Node manager
+  // lerd drives when the user installed it (external: shown, never updated).
   tools?: ToolStatus[];
 }
 
@@ -52,6 +61,7 @@ export interface ToolStatus {
   pinned: string;
   present: boolean;
   update_available: boolean;
+  external?: boolean;
 }
 
 const empty: StatusResponse = {
@@ -61,7 +71,7 @@ const empty: StatusResponse = {
   php_default: '',
   node_default: '',
   node_managed_by_lerd: true,
-  node_manager: 'fnm',
+  node_manager: 'mise',
   nvm_available: false,
   bun_available: false,
   bun_version: '',
@@ -79,7 +89,7 @@ export const statusLoaded = writable<boolean>(false);
 
 export async function loadStatus() {
   try {
-    applyStatus(await apiJson<StatusResponse>('/api/status'));
+    applyStatus(await sharedJson<StatusResponse>('/api/status'));
   } catch {
     /* keep previous */
   }
@@ -109,7 +119,8 @@ const reloadPage = () => {
 export function applyStatus(data: unknown, reload: () => void = reloadPage) {
   if (!data || typeof data !== 'object') return;
   const next = data as StatusResponse;
-  status.set({ ...empty, ...next });
+  // Older servers encode an empty version list as null, and every view reads it as an array.
+  status.set({ ...empty, ...next, php_fpms: next.php_fpms ?? [] });
   statusLoaded.set(true);
   noteInstance(next.instance, reload);
 }
@@ -130,6 +141,17 @@ export function dnsState(s: StatusResponse): DnsState {
   return s.dns.status ?? (s.dns.ok ? 'ok' : 'down');
 }
 
+// Only a genuine lerd-dns outage counts. "degraded" means the system resolver
+// is bypassed (typically a VPN), which lerd recovers from on its own.
+export const coreDown = derived([status, statusLoaded], ([$s, $loaded]): string[] => {
+  if (!$loaded) return [];
+  const issues: string[] = [];
+  if ($s.dns?.enabled !== false && dnsState($s) === 'down') issues.push('DNS');
+  if (!$s.nginx.running) issues.push('Nginx');
+  if (!$s.watcher_running) issues.push('Watcher');
+  return issues;
+});
+
 export type LerdStatusColor = 'green' | 'yellow' | 'red' | 'gray';
 
 export const lerdStatusColor = derived([status, statusLoaded, version], ([$s, $loaded, $v]): LerdStatusColor => {
@@ -141,12 +163,31 @@ export const lerdStatusColor = derived([status, statusLoaded, version], ([$s, $l
 });
 
 export const allCoreRunning = derived(status, ($s): boolean => {
-  return Boolean(
-    dnsState($s) !== 'down' &&
-      $s.nginx.running &&
-      ($s.php_fpms || []).every((f) => f.running)
-  );
+  // PHP versions are left out: lerd itself stops one no site uses, and a start
+  // would not bring it back, so counting it made lerd look down forever.
+  return Boolean(dnsState($s) !== 'down' && $s.nginx.running);
 });
+
+// updateNginx pulls the web server image and restarts nginx onto it when it
+// moved. updated is false when nginx already ran the newest image.
+export async function updateNginx(): Promise<{ ok: boolean; updated?: boolean; error?: string }> {
+  try {
+    const res = await apiFetch('/api/nginx/update', { method: 'POST' });
+    return await decodeJSONResult<{ ok: boolean; updated?: boolean; error?: string }>(res);
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+// checkNginxUpdate asks the registry again with the cache bypassed.
+export async function checkNginxUpdate(): Promise<{ ok: boolean; update_available?: boolean }> {
+  try {
+    const res = await apiFetch('/api/nginx/check', { method: 'POST' });
+    return await decodeJSONResult<{ ok: boolean; update_available?: boolean }>(res);
+  } catch {
+    return { ok: false };
+  }
+}
 
 // updateTool applies one managed host tool's pinned version. One tool per call:
 // a download whose checksum does not match is refused deliberately, and the card
@@ -158,6 +199,29 @@ export async function updateTool(name: string): Promise<{ ok: boolean; error?: s
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
+}
+
+export interface ToolUpdateResult {
+  name: string;
+  ok: boolean;
+  error?: string;
+}
+
+// updateTools applies each tool in turn, so a refused checksum costs that tool
+// alone and the rest still land. The caller has already confirmed the batch.
+export async function updateTools(
+  names: string[],
+  onresult?: (result: ToolUpdateResult) => void,
+  onstart?: (name: string) => void
+): Promise<ToolUpdateResult[]> {
+  const results: ToolUpdateResult[] = [];
+  for (const name of names) {
+    onstart?.(name);
+    const result = { name, ...(await updateTool(name)) };
+    results.push(result);
+    onresult?.(result);
+  }
+  return results;
 }
 
 // checkToolUpdates re-reads the published pins with the 24h cache bypassed.

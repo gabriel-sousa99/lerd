@@ -33,7 +33,9 @@ var upgradeSkipCommands = map[string]bool{
 	"watch":         true,
 	"tray":          true,
 	"mcp":           true,
+	"lsp":           true,
 	"dns-forwarder": true,
+	"port-forward":  true,
 
 	// Shims written by addShellShims.
 	"php":         true,

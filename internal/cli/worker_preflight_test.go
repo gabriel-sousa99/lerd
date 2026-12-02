@@ -65,3 +65,58 @@ func TestWorkerStartPreflight_noUsableNodeIsActionable(t *testing.T) {
 		t.Errorf("non-Node command should pass: %v", err)
 	}
 }
+
+// A restart policy from a newer store reaches the unit's Restart= line, where
+// systemd ignores what it cannot parse and silently falls back to Restart=no:
+// the worker starts, then never comes back from its first crash. Refuse the
+// value instead, the way an unknown env format is refused.
+func TestValidateWorkerUnitFields_RejectsUnknownRestart(t *testing.T) {
+	err := validateWorkerUnitFields("lerd-queue-mysite", map[string]string{"restart": "never"})
+	if err == nil {
+		t.Fatal("expected an unknown restart policy to be refused")
+	}
+	if !strings.Contains(err.Error(), "never") {
+		t.Errorf("error should name the offending value, got %q", err)
+	}
+	for _, ok := range []string{"", "always", "on-failure", "on-abnormal", "no"} {
+		if err := validateWorkerUnitFields("lerd-queue-mysite", map[string]string{"restart": ok}); err != nil {
+			t.Errorf("restart %q should be accepted: %v", ok, err)
+		}
+	}
+}
+
+// Horizon only reads Redis queues. On a site queueing to the database it would
+// run and process nothing, so it stands down there and the queue worker it
+// normally replaces is started instead.
+func TestWorkerStartPreflight_horizonFollowsTheQueueConnection(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "composer.json"), []byte(`{"require": {"laravel/horizon": "^5.0"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	onRedis := &config.FrameworkRule{Composer: "laravel/horizon", WhenEnv: "QUEUE_CONNECTION=redis"}
+	horizon := config.FrameworkWorker{Command: "php artisan horizon", Check: onRedis}
+	queue := config.FrameworkWorker{Command: "php artisan queue:work", ExcludeCheck: onRedis}
+
+	writeEnv := func(conn string) {
+		if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("QUEUE_CONNECTION="+conn+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeEnv("database")
+	err := workerStartPreflight(dir, "horizon", horizon)
+	if err == nil || !strings.Contains(err.Error(), "with QUEUE_CONNECTION=redis") {
+		t.Errorf("horizon on database should be refused naming the connection, got %v", err)
+	}
+	if err := workerStartPreflight(dir, "queue", queue); err != nil {
+		t.Errorf("queue on database should start, got %v", err)
+	}
+
+	writeEnv("redis")
+	if err := workerStartPreflight(dir, "horizon", horizon); err != nil {
+		t.Errorf("horizon on redis should start, got %v", err)
+	}
+	if err := workerStartPreflight(dir, "queue", queue); err == nil {
+		t.Error("queue on redis should stay superseded by horizon")
+	}
+}

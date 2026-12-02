@@ -2,8 +2,10 @@ package git
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -14,10 +16,11 @@ import (
 
 // Worktree represents a git worktree checkout for a registered site.
 type Worktree struct {
-	Name   string // subdirectory name under .git/worktrees/
-	Branch string // sanitized branch (subdomain-safe)
-	Path   string // absolute path to checkout dir
-	Domain string // "<sanitized-branch>.<siteDomain>"
+	Name      string // subdirectory name under .git/worktrees/
+	Branch    string // sanitized branch (subdomain-safe)
+	GitBranch string // the branch as git names it, slashes and full length kept
+	Path      string // absolute path to checkout dir
+	Domain    string // "<sanitized-branch>.<siteDomain>"
 }
 
 // MainBranch returns the current branch of the main repo checkout at sitePath,
@@ -82,10 +85,11 @@ func DetectWorktrees(sitePath, siteDomain string) ([]Worktree, error) {
 
 		sanitized := SanitizeBranch(branch)
 		result = append(result, Worktree{
-			Name:   name,
-			Branch: sanitized,
-			Path:   path,
-			Domain: sanitized + "." + siteDomain,
+			Name:      name,
+			Branch:    sanitized,
+			GitBranch: branch,
+			Path:      path,
+			Domain:    sanitized + "." + siteDomain,
 		})
 	}
 	return result, nil
@@ -104,13 +108,9 @@ func ServableWorktrees(sitePath, siteDomain string) ([]Worktree, error) {
 	return FilterReservedWorktrees(wts), nil
 }
 
-// FilterReservedWorktrees drops any worktree whose domain is owned by a
-// registered group secondary (a site whose primary domain is <label>.<main>).
-// Such a subdomain is carved out of the main's space and served by the
-// secondary's own exact-match vhost; letting the main also emit a worktree
-// vhost for it would collide on the same conf file and server_name. Callers
-// pass the worktrees freshly detected for the main site; the reserved set is
-// read from the site registry (cheap, cached).
+// FilterReservedWorktrees drops any worktree whose domain a group secondary or
+// a worker subdomain of the main site already serves, since its vhost would
+// collide with theirs on the same server_name.
 func FilterReservedWorktrees(wts []Worktree) []Worktree {
 	if len(wts) == 0 {
 		return wts
@@ -124,6 +124,13 @@ func FilterReservedWorktrees(wts []Worktree) []Worktree {
 		if s.Group != "" && s.GroupSubdomain != "" {
 			reserved[s.PrimaryDomain()] = true
 		}
+		// Only the site these worktrees belong to can claim their subdomains,
+		// so its definition is the only one worth loading.
+		if hasDomainUnder(wts, s.PrimaryDomain()) {
+			for _, h := range config.WorkerSubdomainHosts(s) {
+				reserved[h] = true
+			}
+		}
 	}
 	if len(reserved) == 0 {
 		return wts
@@ -136,6 +143,15 @@ func FilterReservedWorktrees(wts []Worktree) []Worktree {
 		out = append(out, wt)
 	}
 	return out
+}
+
+func hasDomainUnder(wts []Worktree, primary string) bool {
+	for _, wt := range wts {
+		if strings.HasSuffix(wt.Domain, "."+primary) {
+			return true
+		}
+	}
+	return false
 }
 
 // readBranch reads the branch name from .git/worktrees/<name>/HEAD.
@@ -333,22 +349,17 @@ func EnsureWorktreeEnv(mainRepoPath, worktreePath, worktreeDomain string, secure
 		scheme = "https"
 	}
 
-	// Resolve the env file, its format and url_key through the framework
-	// definition, the same resolver the Env tab, doctor and env wiring use.
-	envFile, urlKey, format := ".env", "APP_URL", "dotenv"
+	envFile, format, fw, ok := worktreeEnvTarget(mainRepoPath)
+	if !ok {
+		return
+	}
+	urlKey := "APP_URL"
 	var worktreeURLKeys []string
-	if fwName, ok := config.DetectFrameworkForDir(mainRepoPath); ok {
-		if fw, ok := config.GetFrameworkForDir(fwName, mainRepoPath); ok {
-			file, f := fw.Env.ResolveWrite(mainRepoPath)
-			if !filepath.IsLocal(file) {
-				return
-			}
-			envFile, format = file, f
-			if k := fw.Env.URLKey; k != "" {
-				urlKey = k
-			}
-			worktreeURLKeys = fw.Env.WorktreeURLKeys
+	if fw != nil {
+		if k := fw.Env.URLKey; k != "" {
+			urlKey = k
 		}
+		worktreeURLKeys = fw.Env.WorktreeURLKeys
 	}
 
 	worktreeEnv := filepath.Join(worktreePath, envFile)
@@ -380,35 +391,23 @@ func EnsureWorktreeEnv(mainRepoPath, worktreePath, worktreeDomain string, secure
 	if format == "dotenv" {
 		cfg, _ := config.LoadProjectConfig(mainRepoPath)
 		if cfg != nil && len(cfg.EnvOverrides) > 0 {
-			// {{site}}: legacy DB-safe slug of the FULL worktree domain, e.g.
-			// feat_a_acme_test. Kept for backward compatibility — new templates
-			// should prefer {{branch}} or {{parent}} which match user intent.
-			// {{branch}}: first segment of the worktree domain, e.g. "feat-a".
-			// {{parent}}: parent site name slug (DB-safe), e.g. "acme".
-			site := config.SiteSlug(worktreeDomain)
-			branch := worktreeDomain
-			if i := strings.IndexByte(worktreeDomain, '.'); i > 0 {
-				branch = worktreeDomain[:i]
-			}
-			parent := ""
-			if s, err := config.FindSiteByPath(mainRepoPath); err == nil && s != nil {
-				parent = config.SiteSlug(s.Name)
-			}
-			// When the user opted into an isolated worktree DB, DB_DATABASE is
-			// owned by SetWorktreeDBIsolated and any env_overrides template for
-			// the same key would clobber it on the next watcher tick.
+			tmpl := worktreeTemplate(mainRepoPath, worktreeDomain, scheme)
+			// An isolated worktree's database key belongs to SetWorktreeDBIsolated,
+			// and a template for it would clobber it on the next watcher tick.
 			dbIsolated := config.WorktreeDBIsolated(worktreePath)
+			binding := config.DBEnvBindingFor(mainRepoPath)
 			for k, v := range cfg.EnvOverrides {
-				if dbIsolated && k == "DB_DATABASE" {
+				if dbIsolated && (k == "DB_DATABASE" || k == binding.NameKey || k == binding.URLKey) {
 					continue
 				}
-				v = strings.ReplaceAll(v, "{{domain}}", worktreeDomain)
-				v = strings.ReplaceAll(v, "{{scheme}}", scheme)
-				v = strings.ReplaceAll(v, "{{site}}", site)
-				v = strings.ReplaceAll(v, "{{branch}}", branch)
-				v = strings.ReplaceAll(v, "{{parent}}", parent)
-				updates[k] = v
+				updates[k] = tmpl.Replace(v)
 			}
+		}
+	}
+
+	for k, v := range committedDefaultConnection(mainRepoPath, worktreePath, envFile, format) {
+		if _, chosen := updates[k]; !chosen {
+			updates[k] = v
 		}
 	}
 
@@ -416,6 +415,105 @@ func EnsureWorktreeEnv(mainRepoPath, worktreePath, worktreeDomain string, secure
 		return
 	}
 	_ = envfile.ApplyUpdatesIn(worktreeEnv, format, updates)
+}
+
+// worktreeEnvTarget resolves the env file and format a worktree writes, through
+// the framework definition the Env tab, doctor and env wiring use too. ok is
+// false for a file outside the checkout.
+func worktreeEnvTarget(mainRepoPath string) (envFile, format string, fw *config.Framework, ok bool) {
+	envFile, format = ".env", "dotenv"
+	if fwName, found := config.DetectFrameworkForDir(mainRepoPath); found {
+		if f, found := config.GetFrameworkForDir(fwName, mainRepoPath); found {
+			file, ff := f.Env.ResolveWrite(mainRepoPath)
+			if !filepath.IsLocal(file) {
+				return "", "", nil, false
+			}
+			envFile, format, fw = file, ff, f
+		}
+	}
+	return envFile, format, fw, true
+}
+
+// worktreeTemplate expands the worktree placeholders. {{site}} is the legacy
+// slug of the full domain (feat_a_acme_test), {{branch}} the domain's first
+// label (feat-a) and {{parent}} the parent site's slug (acme).
+func worktreeTemplate(mainRepoPath, worktreeDomain, scheme string) *strings.Replacer {
+	branch := worktreeDomain
+	if i := strings.IndexByte(worktreeDomain, '.'); i > 0 {
+		branch = worktreeDomain[:i]
+	}
+	parent := ""
+	if s, err := config.FindSiteByPath(mainRepoPath); err == nil && s != nil {
+		parent = config.SiteSlug(s.Name)
+	}
+	return strings.NewReplacer(
+		"{{domain}}", worktreeDomain,
+		"{{scheme}}", scheme,
+		"{{site}}", config.SiteSlug(worktreeDomain),
+		"{{branch}}", branch,
+		"{{parent}}", parent,
+	)
+}
+
+// ApplyWorktreeWorkerEnv writes a framework's worktree worker_env into the
+// worktree's env file before a worker it names starts there, so the worker
+// stops sharing the parent's queue. Keys the project's env_overrides set win.
+func ApplyWorktreeWorkerEnv(mainRepoPath, worktreePath, worktreeDomain string, secured bool, env map[string]string) error {
+	envFile, format, _, ok := worktreeEnvTarget(mainRepoPath)
+	if !ok {
+		return nil
+	}
+	if format != envfile.FormatDotenv {
+		return fmt.Errorf("worktree worker_env needs a dotenv env file, %s is %s", envFile, format)
+	}
+	scheme := "http"
+	if secured {
+		scheme = "https"
+	}
+	tmpl := worktreeTemplate(mainRepoPath, worktreeDomain, scheme)
+	cfg, _ := config.LoadProjectConfig(mainRepoPath)
+	updates := map[string]string{}
+	for k, v := range env {
+		if cfg != nil {
+			if _, own := cfg.EnvOverrides[k]; own {
+				continue
+			}
+		}
+		resolved := tmpl.Replace(v)
+		if i := strings.Index(resolved, "{{"); i >= 0 {
+			end := strings.Index(resolved[i:], "}}")
+			if end < 0 {
+				end = len(resolved) - i - 2
+			}
+			return fmt.Errorf("worktree worker_env %s uses %s, a placeholder this lerd does not know; update lerd", k, resolved[i:i+end+2])
+		}
+		updates[k] = resolved
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	return envfile.ApplyUpdatesIn(filepath.Join(worktreePath, envFile), format, updates)
+}
+
+// committedDefaultConnection is the parent's connection for a worktree whose file
+// is tracked and untouched, as Yii's config/db.php is: it holds the app's default,
+// not a choice, and cannot reach the parent's database. A hand edit stays.
+func committedDefaultConnection(mainRepoPath, worktreePath, envFile, format string) map[string]string {
+	key, parent := config.DBURLFor(mainRepoPath)
+	if key == "" || parent == "" {
+		return nil
+	}
+	mine := envfile.Reader(filepath.Join(worktreePath, envFile), format)(key)
+	if mine == "" || config.SameDBURLHost(mine, parent) {
+		return nil
+	}
+	if exec.Command("git", "-C", worktreePath, "ls-files", "--error-unmatch", envFile).Run() != nil {
+		return nil
+	}
+	if exec.Command("git", "-C", worktreePath, "diff", "--quiet", "HEAD", "--", envFile).Run() != nil {
+		return nil
+	}
+	return config.DBURLConnection(mainRepoPath)
 }
 
 func copyFile(src, dst string) error {

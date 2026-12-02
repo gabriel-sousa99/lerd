@@ -225,6 +225,74 @@ func TestWriteHostWorkerUnitFile_unmanagedNodeBakesResolvedDir(t *testing.T) {
 	}
 }
 
+// A Rust host-proxy site runs `cargo run`, which rustup installs into
+// ~/.cargo/bin, a dir the unit's fixed PATH would otherwise miss.
+func TestWriteHostWorkerUnitFile_rustAddsCargoBin(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	t.Setenv("XDG_DATA_HOME", tmp)
+	home := filepath.Join(tmp, "home")
+	t.Setenv("HOME", home)
+	// An empty PATH keeps a bun or node on the test host out of the unit's PATH.
+	t.Setenv("PATH", t.TempDir())
+	cargoBin := filepath.Join(home, ".cargo", "bin")
+	writeFiles(t, home, ".cargo/bin/cargo")
+	sitePath := t.TempDir()
+	writeFiles(t, sitePath, "Cargo.toml")
+
+	if _, err := writeWorkerUnitFile(
+		"lerd-app-rusty", "App", "rusty",
+		sitePath, "", "cargo run",
+		"always", "", "", "", true,
+	); err != nil {
+		t.Fatalf("writeWorkerUnitFile (host): %v", err)
+	}
+
+	data, err := os.ReadFile(filepath.Join(tmp, "systemd", "user", "lerd-app-rusty.service"))
+	if err != nil {
+		t.Fatalf("read unit: %v", err)
+	}
+	if unit := string(data); !strings.Contains(unit, "Environment=PATH="+config.BinDir()+":"+cargoBin+":") {
+		t.Errorf("unit PATH must carry ~/.cargo/bin right after lerd's shims; got:\n%s", unit)
+	}
+}
+
+// mise and asdf shim dirs hold a shim for every tool they manage, php included,
+// so they must not get ahead of lerd's shims for a site that also has, say, a
+// requirements.txt. Go's installer dirs go last, as go.dev says to add them.
+func TestWriteHostWorkerUnitFile_toolDirsFollowLerdShims(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	t.Setenv("XDG_DATA_HOME", tmp)
+	home := filepath.Join(tmp, "home")
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", t.TempDir())
+	writeFiles(t, home, ".local/share/mise/shims/php", "go/bin/air")
+	sitePath := t.TempDir()
+	writeFiles(t, sitePath, "requirements.txt", "go.mod")
+
+	if _, err := writeWorkerUnitFile(
+		"lerd-app-mixed", "App", "mixed",
+		sitePath, "", "go run .",
+		"always", "", "", "", true,
+	); err != nil {
+		t.Fatalf("writeWorkerUnitFile (host): %v", err)
+	}
+
+	data, err := os.ReadFile(filepath.Join(tmp, "systemd", "user", "lerd-app-mixed.service"))
+	if err != nil {
+		t.Fatalf("read unit: %v", err)
+	}
+	unit := string(data)
+	mise := filepath.Join(home, ".local", "share", "mise", "shims")
+	if !strings.Contains(unit, "Environment=PATH="+config.BinDir()+":"+mise+":") {
+		t.Errorf("mise shims must follow lerd's shims; got:\n%s", unit)
+	}
+	if !strings.Contains(unit, ":/usr/bin:/bin:") || !strings.Contains(unit, ":"+filepath.Join(home, "go", "bin")+"\n") {
+		t.Errorf("~/go/bin must come after the system dirs; got:\n%s", unit)
+	}
+}
+
 // With Node unmanaged, no bun, and nothing resolvable anywhere, writing the
 // unit must fail instead of producing a unit that crash-loops on
 // `npm: command not found` — issue #1143.
@@ -291,6 +359,7 @@ func TestWriteHostWorkerUnitFile_nonNodeRunsDirectly(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", tmp)
 	t.Setenv("XDG_DATA_HOME", tmp)
+	t.Setenv("HOME", filepath.Join(tmp, "home"))
 
 	binDir := filepath.Join(tmp, "lerd", "bin")
 	os.MkdirAll(binDir, 0755)
@@ -515,5 +584,84 @@ func TestWorkerStartForSite_worktreeUnitNaming(t *testing.T) {
 			names = append(names, e.Name())
 		}
 		t.Errorf("expected per-worktree unit name lerd-vite-mysite-<dir>, got: %v", names)
+	}
+}
+
+// systemd expands $VAR and %-specifiers inside ExecStart before sh sees the
+// line, so the nvm prelude's ${__lerd_nb%/node} arrived empty.
+func TestWriteHostWorkerUnitFile_escapesSystemdExpansion(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	t.Setenv("XDG_DATA_HOME", tmp)
+
+	if _, err := writeHostWorkerUnitFile(
+		"lerd-echo-mysite", "Echo", "mysite", t.TempDir(),
+		`b="${__lerd_nb%/node}"; echo $b 100%`, "on-failure", "", "",
+	); err != nil {
+		t.Fatalf("writeHostWorkerUnitFile: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(tmp, "systemd", "user", "lerd-echo-mysite.service"))
+	if err != nil {
+		t.Fatalf("read unit: %v", err)
+	}
+	want := `ExecStart=/bin/sh -c 'b="$${__lerd_nb%%/node}"; echo $$b 100%%'`
+	if !strings.Contains(string(data), want) {
+		t.Errorf("want %s in unit, got:\n%s", want, data)
+	}
+}
+
+// A dev server's unit writes its generated config back before every start, so a
+// restart after npm ci deleted it does not fail; a unit for anything else does not.
+func TestWriteHostWorkerUnitFile_restoresDevServerFilesBeforeStart(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	t.Setenv("XDG_DATA_HOME", tmp)
+	read := func(unit string) string {
+		data, err := os.ReadFile(filepath.Join(tmp, "systemd", "user", unit+".service"))
+		if err != nil {
+			t.Fatalf("read unit: %v", err)
+		}
+		return string(data)
+	}
+
+	vite := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(vite, "node_modules", "vite"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeHostWorkerUnitFile("lerd-vite-mysite", "Vite", "mysite", vite, "true", "on-failure", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if unit := read("lerd-vite-mysite"); !strings.Contains(unit, "ExecStartPre=-") || !strings.Contains(unit, "dev-server-files") {
+		t.Errorf("dev server unit does not restore its files before starting:\n%s", unit)
+	}
+
+	if _, err := writeHostWorkerUnitFile("lerd-app-mysite", "App", "mysite", t.TempDir(), "true", "on-failure", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if unit := read("lerd-app-mysite"); strings.Contains(unit, "ExecStartPre") {
+		t.Errorf("a unit with no dev server got a pre-start step:\n%s", unit)
+	}
+}
+
+// A dev server stopped while npm is still starting it can miss the SIGTERM, and
+// systemd's default would then hold every stop, sleep or restart for 90s.
+func TestWriteHostWorkerUnitFile_capsTheStopWait(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	t.Setenv("XDG_DATA_HOME", tmp)
+
+	if _, err := writeWorkerUnitFile(
+		"lerd-vite-mysite", "Vite", "mysite",
+		t.TempDir(), "8.4", "npm run dev",
+		"on-failure", "", "lerd-php84-fpm", "", true,
+	); err != nil {
+		t.Fatalf("writeWorkerUnitFile (host): %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(tmp, "systemd", "user", "lerd-vite-mysite.service"))
+	if err != nil {
+		t.Fatalf("read unit: %v", err)
+	}
+	if !strings.Contains(string(data), "\nTimeoutStopSec=10\n") {
+		t.Errorf("host worker unit must cap its stop at 10s, got:\n%s", data)
 	}
 }

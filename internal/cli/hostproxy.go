@@ -7,9 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gabriel-sousa99/lerd/internal/certs"
 	"github.com/gabriel-sousa99/lerd/internal/config"
@@ -18,9 +18,10 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/freeport"
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
 	"github.com/gabriel-sousa99/lerd/internal/linker"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/siteops"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 func init() {
@@ -32,8 +33,8 @@ func init() {
 		if proxy == nil {
 			return nil
 		}
-		port := WorktreeHostPort(proxy.Port, wtPath, hostProxyPortEnvKey(proxy))
-		return nginx.GenerateWorktreeHostProxyVhostFor(wtDomain, wtPath, site.PrimaryDomain(), port, proxy.SSL, secured)
+		port := WorktreeHostPort(site.Name, proxy.Port, wtPath, hostProxyPortEnvKey(proxy))
+		return webserver.ApplyHostProxyWorktree(wtDomain, wtPath, site.PrimaryDomain(), port, proxy.SSL, secured)
 	}
 }
 
@@ -43,7 +44,7 @@ func init() {
 // main. No-op on macOS, where the upstream is the gvproxy-resolved
 // host.containers.internal hostname rather than a literal IP.
 func RegenerateHostProxyVhostsOnGatewayChange() {
-	if runtime.GOOS == "darwin" {
+	if platform.Current.UsesMachineVM {
 		return
 	}
 	reg, err := config.LoadSites()
@@ -52,36 +53,132 @@ func RegenerateHostProxyVhostsOnGatewayChange() {
 	}
 	regenerated := false
 	for i := range reg.Sites {
-		s := reg.Sites[i]
-		if !s.IsHostProxy() {
+		if reg.Sites[i].IsHostProxy() && repointHostProxySite(reg.Sites[i]) {
+			regenerated = true
+		}
+	}
+	if regenerated {
+		_ = hostProxyNginxReload()
+	}
+}
+
+// hostProxyNginxReload is the nginx reload the gateway passes use, a seam for tests.
+var hostProxyNginxReload = webserver.Reload
+
+// RepointStaleHostProxySites repoints each host-proxy site whose vhost or running
+// dev server is on another address than the hosts file, which lerd start and link
+// can move without the watcher noticing. Reports whether any site moved.
+func RepointStaleHostProxySites() bool {
+	gateway := hostGatewayBindIP()
+	if platform.Current.UsesMachineVM || gateway == "" {
+		return false
+	}
+	reg, err := config.LoadSites()
+	if err != nil {
+		return false
+	}
+	bind := hostProxyBindAddr()
+	moved := false
+	for _, s := range reg.Sites {
+		if !s.IsHostProxy() || s.Paused || s.Ignored {
 			continue
 		}
-		if err := siteops.RegenerateSiteVhost(&s, s.PrimaryDomain()); err != nil {
-			feedback.Warn("regenerating host-proxy vhost for %s: %v", s.Name, err)
-			continue
+		if (vhostOffGateway(s, gateway) || devServerOffGateway(s, bind)) && repointHostProxySite(s) {
+			moved = true
 		}
-		proxy := parentProxyConfig(s)
-		if proxy != nil {
-			if w, ok := hostProxyWorker(proxy); ok {
-				rebindHostProxyDevServer(proxy, s.Name, s.Path, w)
-			}
+	}
+	if moved {
+		_ = hostProxyNginxReload()
+	}
+	return moved
+}
+
+// proxyPassIP matches the IPv4 address a host-proxy vhost proxies to. Waking
+// and paused pages proxy to no host address, so they never match.
+var proxyPassIP = regexp.MustCompile(`proxy_pass\s+https?://([0-9.]+):\d+;`)
+
+// vhostOffGateway reports whether the site's vhost proxies to an address other
+// than gateway, reading only the file nginx serves.
+func vhostOffGateway(s config.Site, gateway string) bool {
+	data, err := os.ReadFile(filepath.Join(config.NginxConfD(), s.PrimaryDomain()+".conf"))
+	if err != nil {
+		return false
+	}
+	for _, m := range proxyPassIP.FindAllStringSubmatch(string(data), -1) {
+		if m[1] != gateway {
+			return true
 		}
-		if wts, wErr := gitpkg.ServableWorktrees(s.Path, s.PrimaryDomain()); wErr == nil {
-			for _, wt := range wts {
-				_ = certs.RegenerateHostProxyWorktreeVhost(s, wt.Path, wt.Domain, s.Secured)
-				if proxy != nil {
-					port := WorktreeHostPort(proxy.Port, wt.Path, hostProxyPortEnvKey(proxy))
-					if w, ok := hostProxyWorkerForPort(proxy, port); ok {
-						rebindHostProxyDevServer(proxy, s.Name, wt.Path, w)
-					}
+	}
+	return false
+}
+
+// devServerOffGateway reports whether the site's running dev server is bound to
+// another address than bind and may be rebound. The unit file is read first, so
+// a server already on bind costs no status call.
+func devServerOffGateway(s config.Site, bind string) bool {
+	proxy := parentProxyConfig(s)
+	if proxy == nil || !hostProxyShouldBind(proxy) {
+		return false
+	}
+	unit := hostProxyWorkerUnit(s.Name)
+	data, err := os.ReadFile(filepath.Join(config.SystemdUserDir(), unit+".service"))
+	if err != nil {
+		return false
+	}
+	key := regexp.MustCompile(`(?:^|[\s'"])` + regexp.QuoteMeta(hostProxyHostEnvKey(proxy)) + `=([^\s'"]+)`)
+	m := key.FindStringSubmatch(string(data))
+	if m == nil || m[1] == bind || !isServiceActiveOrRestarting(unit) {
+		return false
+	}
+	return gatewayRebindProxy(s) != nil
+}
+
+// repointHostProxySite regenerates a host-proxy site's vhosts, its worktrees'
+// included, and rebinds its running dev servers when their command is the one
+// approved at link. Reports whether the vhost was regenerated.
+func repointHostProxySite(s config.Site) bool {
+	if err := siteops.RegenerateSiteVhost(&s, s.PrimaryDomain()); err != nil {
+		feedback.Warn("regenerating host-proxy vhost for %s: %v", s.Name, err)
+		return false
+	}
+	proxy := gatewayRebindProxy(s)
+	if proxy != nil {
+		if w, ok := hostProxyWorker(proxy); ok {
+			rebindHostProxyDevServer(proxy, s.Name, s.Path, w)
+		}
+	}
+	if wts, wErr := gitpkg.ServableWorktrees(s.Path, s.PrimaryDomain()); wErr == nil {
+		for _, wt := range wts {
+			_ = certs.RegenerateHostProxyWorktreeVhost(s, wt.Path, wt.Domain, s.Secured)
+			if proxy != nil {
+				port := WorktreeHostPort(s.Name, proxy.Port, wt.Path, hostProxyPortEnvKey(proxy))
+				if w, ok := hostProxyWorkerForPort(proxy, port); ok {
+					rebindHostProxyDevServer(proxy, s.Name, wt.Path, w)
 				}
 			}
 		}
-		regenerated = true
 	}
-	if regenerated {
-		_ = nginx.Reload()
+	return true
+}
+
+// unapprovedRebindWarned remembers the changed command each site was last warned
+// about, so a watcher pass every tick says it once rather than every 30 seconds.
+var unapprovedRebindWarned sync.Map
+
+// gatewayRebindProxy returns the proxy config a gateway rebind may restart the
+// site's dev servers with, or nil when the unattended start gate refuses it.
+func gatewayRebindProxy(s config.Site) *config.ProxyConfig {
+	proxy := parentProxyConfig(s)
+	if proxy == nil {
+		return nil
 	}
+	if err := gateHostProxyAutostart(s, proxy.Command); err != nil {
+		if prev, seen := unapprovedRebindWarned.Swap(s.Name, proxy.Command); !seen || prev != proxy.Command {
+			feedback.Warn("dev server for %s not rebound: %v", s.Name, err)
+		}
+		return nil
+	}
+	return proxy
 }
 
 // rebindHostProxyDevServer rewrites a host-proxy dev server's unit with the
@@ -175,7 +272,7 @@ var hostIPIsLocal = isLocalInterfaceIP
 // fallback), an unknown gateway, or macOS (gvproxy) all fall back to 0.0.0.0,
 // which always binds. Env-only: pure Vite reads --host, not this var.
 func hostProxyBindAddr() string {
-	if runtime.GOOS == "darwin" {
+	if platform.Current.UsesMachineVM {
 		return "0.0.0.0"
 	}
 	if ip := hostGatewayBindIP(); ip != "" && hostIPIsLocal(ip) {
@@ -216,14 +313,64 @@ func buildHostProxyCommandPort(proxy *config.ProxyConfig, port int) string {
 	if proxy.Command == "" {
 		return ""
 	}
+	key := hostProxyPortEnvKey(proxy)
+	command := substitutePortReferences(proxy.Command, key, port)
 	if !hostProxyShouldBind(proxy) {
-		return fmt.Sprintf("env %s=%d %s",
-			hostProxyPortEnvKey(proxy), port, proxy.Command)
+		return fmt.Sprintf("env %s=%d %s", key, port, command)
 	}
 	return fmt.Sprintf("env %s=%d %s=%s %s",
-		hostProxyPortEnvKey(proxy), port,
+		key, port,
 		hostProxyHostEnvKey(proxy), hostProxyBindAddr(),
-		proxy.Command)
+		command)
+}
+
+// substitutePortReferences writes the port into $KEY, ${KEY} and ${KEY:-default}
+// references, because a wrapping shell expands them before `env` sets KEY, so a
+// worktree would otherwise get the parent's default port.
+func substitutePortReferences(command, key string, port int) string {
+	var out strings.Builder
+	for i := 0; i < len(command); {
+		if n := portReferenceLen(command[i:], key); n > 0 {
+			out.WriteString(strconv.Itoa(port))
+			i += n
+			continue
+		}
+		out.WriteByte(command[i])
+		i++
+	}
+	return out.String()
+}
+
+// portReferenceLen returns the length of the KEY reference s starts with, 0 if
+// none. A ${KEY:-default} is matched to its balanced closing brace, so a nested
+// default such as ${PORT:-${DEV_PORT:-5173}} is replaced whole.
+func portReferenceLen(s, key string) int {
+	if rest, ok := strings.CutPrefix(s, "$"+key); ok {
+		if rest == "" || !isShellNameChar(rest[0]) {
+			return len(s) - len(rest)
+		}
+		return 0
+	}
+	rest, ok := strings.CutPrefix(s, "${"+key)
+	if !ok || !(strings.HasPrefix(rest, "}") || strings.HasPrefix(rest, "-") || strings.HasPrefix(rest, ":-")) {
+		return 0
+	}
+	depth := 1
+	for j := len(s) - len(rest); j < len(s); j++ {
+		switch s[j] {
+		case '{':
+			depth++
+		case '}':
+			if depth--; depth == 0 {
+				return j + 1
+			}
+		}
+	}
+	return 0
+}
+
+func isShellNameChar(c byte) bool {
+	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 func buildHostProxyCommand(proxy *config.ProxyConfig) string {
@@ -345,41 +492,41 @@ func isNodeProject(dir string) bool {
 	return false
 }
 
+// hostToolDirs returns the toolDirs and fallbackDirs present on this machine for
+// every runtime whose manifest sitePath has, absolute ones under root. Host workers
+// run with a fixed PATH, so a toolchain outside it would otherwise not resolve.
+func hostToolDirs(sitePath, home, root string) (dirs, fallback []string) {
+	seen := map[string]bool{}
+	present := func(list []string) []string {
+		var out []string
+		for _, d := range list {
+			if filepath.IsAbs(d) {
+				d = filepath.Join(root, d)
+			} else {
+				d = filepath.Join(home, d)
+			}
+			if !seen[d] && fileExists(d) {
+				seen[d] = true
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+	for i := range knownRuntimes {
+		if knownRuntimes[i].presentIn(sitePath) {
+			dirs = append(dirs, present(knownRuntimes[i].toolDirs)...)
+			fallback = append(fallback, present(knownRuntimes[i].fallbackDirs)...)
+		}
+	}
+	return dirs, fallback
+}
+
 // reservedHostPorts returns host ports already claimed by other host-proxy
 // sites in the registry, so two sites never get assigned the same port even
 // when the other site's dev server isn't currently running. exceptSite is
 // skipped so re-running init on a site keeps its own port.
 func reservedHostPorts(exceptSite string) map[int]bool {
-	out := map[int]bool{}
-	exceptPort := 0
-	if reg, err := config.LoadSites(); err == nil {
-		for _, s := range reg.Sites {
-			if s.Name == exceptSite {
-				exceptPort = s.HostPort
-				continue
-			}
-			if s.HostPort != 0 {
-				out[s.HostPort] = true
-			}
-			// Also reserve ports already assigned to this site's host-proxy
-			// worktrees (persisted in each worktree's .env): a stopped worktree
-			// dev server owns its port, which neither the registry HostPort nor a
-			// bind-probe reveals, so two worktrees could otherwise collide.
-			if s.IsHostProxy() {
-				if proxy := parentProxyConfig(s); proxy != nil {
-					key := hostProxyPortEnvKey(proxy)
-					wts, _ := gitpkg.ServableWorktrees(s.Path, s.PrimaryDomain())
-					for _, wt := range wts {
-						if v := envfile.ReadKey(filepath.Join(wt.Path, ".env"), key); v != "" {
-							if p, _ := strconv.Atoi(v); p > 0 {
-								out[p] = true
-							}
-						}
-					}
-				}
-			}
-		}
-	}
+	out, exceptPort := siteHostPorts(exceptSite)
 	// Reserve host ports lerd services publish (e.g. gotenberg on 3000) even when
 	// the container is stopped: a stopped service still owns its published port
 	// and would collide the moment it starts, which a bind probe can't foresee.
@@ -393,6 +540,42 @@ func reservedHostPorts(exceptSite string) map[int]bool {
 		delete(out, exceptPort)
 	}
 	return out
+}
+
+// siteHostPorts returns the dev-server ports the registered sites hold, whether
+// or not they run, and exceptSite's own main port apart. A stopped worktree's
+// port is in the registry or its .env, which a bind probe cannot see.
+func siteHostPorts(exceptSite string) (ports map[int]bool, exceptPort int) {
+	ports = map[int]bool{}
+	reg, err := config.LoadSites()
+	if err != nil {
+		return ports, 0
+	}
+	for _, s := range reg.Sites {
+		if s.Name == exceptSite {
+			exceptPort = s.HostPort
+		}
+		for _, p := range s.HeldHostPorts() {
+			if s.Name != exceptSite || p != s.HostPort {
+				ports[p] = true
+			}
+		}
+		if !s.IsHostProxy() {
+			continue
+		}
+		proxy := parentProxyConfig(s)
+		if proxy == nil {
+			continue
+		}
+		key := hostProxyPortEnvKey(proxy)
+		wts, _ := gitpkg.ServableWorktrees(s.Path, s.PrimaryDomain())
+		for _, wt := range wts {
+			if p, _ := strconv.Atoi(envfile.ReadKey(filepath.Join(wt.Path, ".env"), key)); p > 0 {
+				ports[p] = true
+			}
+		}
+	}
+	return ports, exceptPort
 }
 
 // lerdServiceHostPorts returns every host port a lerd service may publish:
@@ -422,17 +605,20 @@ func allocateHostPort(start int, exceptSite string) int {
 }
 
 // WorktreeHostPort returns the dev-server port for a host-proxy site's worktree:
-// the value persisted in the worktree's .env if present, otherwise a freshly
-// allocated free port (best-effort persisted so it stays stable). A worktree is
-// reached by its domain, so a floating port until a .env exists is harmless.
-func WorktreeHostPort(parentPort int, wtPath, portEnvKey string) int {
+// the value persisted in the worktree's .env if present, otherwise one recorded
+// on the parent site, so it stays stable and no two worktrees share it.
+func WorktreeHostPort(siteName string, parentPort int, wtPath, portEnvKey string) int {
 	envPath := filepath.Join(wtPath, ".env")
 	if v := envfile.ReadKey(envPath, portEnvKey); v != "" {
 		if n, _ := strconv.Atoi(v); n > 0 {
 			return n
 		}
 	}
-	port := allocateHostPort(parentPort+1, "")
+	pick := func() int { return allocateHostPort(parentPort+1, "") }
+	port, err := config.ClaimWorktreeHostPort(siteName, filepath.Base(wtPath), pick)
+	if err != nil {
+		port = pick()
+	}
 	if _, err := os.Stat(envPath); err == nil {
 		_ = envfile.ApplyUpdates(envPath, map[string]string{portEnvKey: strconv.Itoa(port)})
 	}
@@ -445,7 +631,7 @@ func WorktreeHostPort(parentPort int, wtPath, portEnvKey string) int {
 // worktree checkout usually can't see it).
 func parentProxyConfig(site config.Site) *config.ProxyConfig {
 	if proj, err := config.LoadProjectConfig(site.Path); err == nil && proj.Proxy != nil {
-		return proj.Proxy
+		return liveProxy(site, proj.Proxy)
 	}
 	if site.HostCommand == "" && site.HostPort == 0 {
 		return nil
@@ -473,8 +659,8 @@ func GenerateHostProxyWorktreeVhost(site config.Site, wtPath, wtDomain string) e
 	if proxy == nil {
 		return fmt.Errorf("parent site %s has no proxy config to mirror", site.Name)
 	}
-	port := WorktreeHostPort(proxy.Port, wtPath, hostProxyPortEnvKey(proxy))
-	return nginx.GenerateWorktreeHostProxyVhostFor(wtDomain, wtPath, site.PrimaryDomain(), port, proxy.SSL, site.Secured)
+	port := WorktreeHostPort(site.Name, proxy.Port, wtPath, hostProxyPortEnvKey(proxy))
+	return webserver.ApplyHostProxyWorktree(wtDomain, wtPath, site.PrimaryDomain(), port, proxy.SSL, site.Secured)
 }
 
 // StartHostProxyWorktreeServer supervises the parent's dev command from the
@@ -484,7 +670,7 @@ func StartHostProxyWorktreeServer(site config.Site, wtPath string) error {
 	if proxy == nil {
 		return fmt.Errorf("parent site %s has no proxy config to mirror", site.Name)
 	}
-	port := WorktreeHostPort(proxy.Port, wtPath, hostProxyPortEnvKey(proxy))
+	port := WorktreeHostPort(site.Name, proxy.Port, wtPath, hostProxyPortEnvKey(proxy))
 	w, ok := hostProxyWorkerForPort(proxy, port)
 	if !ok {
 		return nil
@@ -502,17 +688,38 @@ func StartHostProxyWorktreeServer(site config.Site, wtPath string) error {
 // host-mode worker (launchd/fnm on macOS), reusing the standard worker
 // machinery for auto-restart, logs, and health. No-op in proxy-only mode.
 func startHostProxyWorker(site config.Site, proxy *config.ProxyConfig) {
-	w, ok := hostProxyWorker(proxy)
-	if !ok {
-		return
-	}
-	if err := gateHostProxyAutostart(site, proxy.Command); err != nil {
+	if err := launchHostProxy(&site, proxy); err != nil {
 		feedback.Warn("dev server not started: %v", err)
-		return
 	}
-	if err := WorkerStartForSite(site.Name, site.Path, "", hostProxyWorkerName, w, false); err != nil {
-		feedback.Warn("starting dev server: %v", err)
+}
+
+// launchHostProxy starts the dev server and reports why it could not.
+func launchHostProxy(site *config.Site, proxy *config.ProxyConfig) error {
+	l, err := prepareHostProxyStart(site, proxy)
+	if err != nil || l == nil {
+		return err
 	}
+	if err := podman.DaemonReloadIfNeeded(l.reload); err != nil {
+		feedback.Warn("daemon-reload: %v", err)
+	}
+	return launchWorker(l, false)
+}
+
+// prepareHostProxyStart writes the dev server's unit without reloading or
+// starting it; nil when the proxy runs no command.
+func prepareHostProxyStart(site *config.Site, proxy *config.ProxyConfig) (*workerLaunch, error) {
+	if proxy.Command == "" {
+		return nil, nil
+	}
+	if err := gateHostProxyAutostart(*site, proxy.Command); err != nil {
+		return nil, err
+	}
+	settleDevServerPort(site, proxy)
+	w, ok := hostProxyWorker(liveProxy(*site, proxy))
+	if !ok {
+		return nil, nil
+	}
+	return prepareWorkerStart(site.Name, site.Path, "", hostProxyWorkerName, w)
 }
 
 // gateHostProxyAutostart authorises auto-(re)starting a host-proxy dev command

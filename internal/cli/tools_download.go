@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
 	"github.com/gabriel-sousa99/lerd/internal/imagepull"
 	"github.com/gabriel-sousa99/lerd/internal/nativephp"
+	nodeDet "github.com/gabriel-sousa99/lerd/internal/node"
 	"github.com/gabriel-sousa99/lerd/internal/tools"
 )
 
@@ -41,24 +43,79 @@ func (p *pinnedTools) downloadCtx(ctx context.Context, name, dest string, mode o
 		return "", err
 	}
 	digest := p.m.Digest(name, runtime.GOOS, runtime.GOARCH)
-	if err := download.Verified(ctx, url, dest, mode, digest, w); err != nil {
+	err = verifiedDownload(ctx, url, dest, mode, digest, w)
+	// A build republished under the same version changes its digest while the
+	// cached pins keep the old one for up to a day; fresh pins settle which is right.
+	if errors.Is(err, download.ErrChecksumMismatch) {
+		fresh := refreshPins(ctx)
+		if freshDigest := fresh.Digest(name, runtime.GOOS, runtime.GOARCH); freshDigest != "" && freshDigest != digest {
+			p.m = fresh
+			return p.downloadCtx(ctx, name, dest, mode, w)
+		}
+	}
+	if err != nil {
 		return "", err
 	}
 	return p.m.Tools[name].Version, nil
 }
 
-// ensureFnmBinary installs fnm into BinDir when it is missing. Called from
-// downloadBinaries on a normal (fnm) install, and on demand when switching
-// back to fnm with `lerd node:manager fnm` after an nvm-only setup.
-func ensureFnmBinary(w io.Writer) error {
-	if _, err := os.Stat(filepath.Join(config.BinDir(), "fnm")); err == nil {
+// Seams so the pin refresh on a checksum mismatch can be tested offline.
+var (
+	verifiedDownload = download.Verified
+	refreshPins      = tools.Refresh
+)
+
+// ensureMiseBinary installs mise into its own canonical location when the host
+// has none. A mise the user already manages is left alone: lerd drives whatever
+// it finds, so it never ends up fighting a second copy.
+func ensureMiseBinary(w io.Writer) error {
+	if nodeDet.ManagerByName("mise").Available() {
 		return nil
 	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("mise install: %w", err)
+	}
 	var pins pinnedTools
-	return installFnm(&pins, w)
+	return installMise(&pins, home, w)
 }
 
-// installFnm downloads and extracts the pinned fnm, overwriting any existing
+// installMise downloads the pinned mise tarball and extracts the single binary
+// it carries at mise/bin/mise into ~/.local/bin.
+func installMise(pins *pinnedTools, home string, w io.Writer) error {
+	dest := filepath.Join(home, ".local", "bin", "mise")
+	if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+		return fmt.Errorf("mise install: %w", err)
+	}
+	tarball := dest + ".tar.gz"
+	v, err := pins.download("mise", tarball, 0644, w)
+	if err != nil {
+		return fmt.Errorf("mise download: %w", err)
+	}
+	defer os.Remove(tarball)
+	extract := exec.Command("tar", "xzf", tarball, "-C", filepath.Dir(dest), "--strip-components=2", "mise/bin/mise")
+	extract.Stdout = w
+	extract.Stderr = w
+	if err := extract.Run(); err != nil {
+		return fmt.Errorf("mise extract: %w", err)
+	}
+	os.Chmod(dest, 0755) //nolint:errcheck
+	// The stamp is also what marks this mise as lerd's to update later.
+	_ = tools.WriteStamp("mise", v)
+	return nil
+}
+
+// removeFnmBinary drops lerd's own fnm once another manager drives Node. The
+// copy in BinDir is lerd's, so it goes rather than lingering as a tool nothing
+// runs. fnm is retired, so there is no way back to it from here.
+func removeFnmBinary() {
+	fnm := filepath.Join(config.BinDir(), "fnm")
+	os.Remove(fnm)              //nolint:errcheck
+	os.Remove(fnm + ".version") //nolint:errcheck
+}
+
+// installFnm updates an fnm that is still installed: it downloads and extracts
+// the pinned one, overwriting the existing
 // binary, and stamps the installed version.
 func installFnm(pins *pinnedTools, w io.Writer) error {
 	binDir := config.BinDir()

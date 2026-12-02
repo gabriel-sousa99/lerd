@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,15 +17,14 @@ import (
 	"strings"
 
 	"github.com/gabriel-sousa99/lerd/internal/agentenv"
-	"github.com/gabriel-sousa99/lerd/internal/certs"
 	"github.com/gabriel-sousa99/lerd/internal/composer"
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/dns"
 	"github.com/gabriel-sousa99/lerd/internal/envfile"
 	"github.com/gabriel-sousa99/lerd/internal/envpass"
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
+	"github.com/gabriel-sousa99/lerd/internal/grouping"
 	"github.com/gabriel-sousa99/lerd/internal/logsource"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
 	lerdNode "github.com/gabriel-sousa99/lerd/internal/node"
 	phpDet "github.com/gabriel-sousa99/lerd/internal/php"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
@@ -36,11 +36,16 @@ import (
 	lerdSystemd "github.com/gabriel-sousa99/lerd/internal/systemd"
 	"github.com/gabriel-sousa99/lerd/internal/tools"
 	"github.com/gabriel-sousa99/lerd/internal/version"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 	"github.com/gabriel-sousa99/lerd/internal/workerheal"
 	"github.com/gabriel-sousa99/lerd/internal/xdebugops"
 )
 
 const protocolVersion = "2024-11-05"
+
+// serverInstructions is sent on initialize because clients load tool schemas
+// lazily; without it an assistant sees bare tool names and falls back to raw git.
+const serverInstructions = "This project runs on lerd. Prefer lerd's tools over the raw commands they wrap: create and remove git worktrees with the `worktree` tool, never `git worktree add` or `git worktree remove`, because add also installs dependencies, builds assets, issues the branch domain and cert and sets up the database. For a new branch off another ref pass branch plus base, never both in git_args. Leave db unset unless the user chose one: add compares the new branch's migrations with the parent checkout's (the branch the site's own folder has checked out) and picks the database itself, with a `Database:` line in setup_output saying why. If that line is missing, the framework declares no migrations folder, so compare them yourself and never assume: extra migrations on the new branch mean `clone-main` and then run them; migrations only the parent has mean the branch is behind, so suggest merging or use `empty`, which add migrates; the same set means `share`. Around a git switch or pull in a site's folder, keep the database in step with the code. Before it, take a `db` `snapshot`, and when worktrees share this database and it is about to change (new migrations or a restore), give them their own copy with `worktree` `db_isolate` with `source` main (its default is an empty database). After it, compare the two branches' migrations. If `db` `snapshots` lists one whose git_branch is the new branch, offer to `restore` it. Either way run composer when composer.lock changed through `exec`, then its new migrations. Migrations only the old branch had mean the database is ahead of the code: say so and offer the snapshot, never fix it silently. After loading a site's pages in a browser (Playwright, Pest browser, a browser MCP), a clean page is not proof: turn on `diag` `browser_toggle` for the site before the run so its JavaScript errors are recorded too, then read each response's X-Lerd-Rid header (sent while `diag` `dumps_toggle` is on) and check it with `request` `lenses`, treating any issues it lists, N+1 and slow queries, exceptions, error logs, as unfinished work. Then read `diag` `browser_events` for the site, which also holds errors from single-page navigations that carry no request id. Run tests with the `test` tool and console commands and composer through `exec`, and manage services and workers through `service` and `worker`. Call `site` with action list first to find the site. For PHP code questions (where a class, method or function is defined, who calls it, what implements an interface, what type a value has) use an LSP tool before grep: `lerd lsp` is lerd's PHP language server: it follows Eloquent statics, scopes, relations and inheritance, and lists only real calls where grep lists every method of the same name. Calls through a facade come from references on the facade's `@method` docblock line, not on the method behind it, and calls on untyped properties such as Pest's `$this->x` are missed, so finish a callers question with a grep. In Claude Code it comes from the `lerd-php` plugin as the `LSP` tool, which is often deferred, so load it first. Grep stays right for macros, strings, config and non-PHP files, or when no LSP tool exists. When the user wants lerd to do something it does not, build them a plugin: read `plugin` `guide` first and follow it."
 
 // knownServices returns the default-preset names. Wrapper so the existing
 // MCP call sites (`for _, s := range knownServices`) keep compiling.
@@ -142,11 +147,13 @@ func Serve() error {
 	defer restore()
 
 	enc := json.NewEncoder(stdout)
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 1024*1024), 1024*1024) // 1 MB — handle large artisan output
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sessionCtx = ctx
+	lines, scanErr := readRequests(os.Stdin, cancel)
 
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
+	for raw := range lines {
+		line := bytes.TrimSpace(raw)
 		if len(line) == 0 {
 			continue
 		}
@@ -165,7 +172,15 @@ func Serve() error {
 			continue
 		}
 
+		// A client that cancelled is no longer waiting for an answer.
+		id := string(*req.ID)
+		if !calls.begin(id) {
+			continue
+		}
 		result, rpcErr := dispatch(&req)
+		if calls.end(id) {
+			continue
+		}
 		resp := rpcResponse{JSONRPC: "2.0", ID: req.ID}
 		if rpcErr != nil {
 			resp.Error = rpcErr
@@ -174,7 +189,70 @@ func Serve() error {
 		}
 		_ = enc.Encode(resp)
 	}
-	return scanner.Err()
+	return *scanErr
+}
+
+// sessionCtx ends when the client closes stdin, so a call still running then,
+// an artisan command that never returns, is stopped rather than keeping the
+// server and what it started in the container alive.
+var sessionCtx = context.Background()
+
+// maxQueued caps what a client may send while a call runs; past it the session
+// is cancelled, the call with it, and nothing more is served.
+const maxQueued = 256
+
+// readRequests reads stdin on its own and queues what it reads, so requests sent
+// while a call runs never hold it back from seeing a closed session; cancel runs
+// at EOF or on overflow. The error is set once lines closes.
+func readRequests(r io.Reader, cancel func()) (<-chan []byte, *error) {
+	in := make(chan []byte)
+	lines := make(chan []byte)
+	var scanErr error
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 1024*1024), 1024*1024) // 1 MB — handle large artisan output
+	go func() {
+		defer close(in)
+		defer cancel()
+		for scanner.Scan() {
+			noteCancelled(scanner.Bytes())
+			in <- append([]byte(nil), scanner.Bytes()...)
+		}
+		scanErr = scanner.Err()
+	}()
+	go func() {
+		defer close(lines)
+		src := in
+		var queue [][]byte
+		// Past the cap the rest is read and dropped, so EOF still closes lines
+		// after the scan error is set.
+		overflowed := false
+		for src != nil || len(queue) > 0 {
+			var out chan []byte
+			var head []byte
+			if len(queue) > 0 {
+				out, head = lines, queue[0]
+			}
+			select {
+			case l, ok := <-src:
+				if !ok {
+					src = nil
+					continue
+				}
+				if overflowed {
+					continue
+				}
+				queue = append(queue, l)
+				if len(queue) > maxQueued {
+					fmt.Fprintf(os.Stderr, "lerd mcp: over %d requests queued behind a running call, ending the session\n", maxQueued)
+					cancel()
+					overflowed, queue = true, nil
+				}
+			case out <- head:
+				queue = queue[1:]
+			}
+		}
+	}()
+	return lines, &scanErr
 }
 
 // guardStdout repoints os.Stdout at os.Stderr and returns the prior stdout (for
@@ -194,9 +272,10 @@ func dispatch(req *rpcRequest) (any, *rpcError) {
 			"protocolVersion": protocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]any{"name": "lerd", "version": version.Version},
+			"instructions":    serverInstructions,
 		}, nil
 	case "tools/list":
-		return map[string]any{"tools": toolList()}, nil
+		return map[string]any{"tools": allTools()}, nil
 	case "tools/call":
 		return handleToolCall(req.Params)
 	default:
@@ -253,6 +332,20 @@ func stripANSI(s string) string {
 	return logsource.StripANSI(s)
 }
 
+// requireSite reads the required "site" argument and finds that site, or
+// returns the tool error to answer with instead.
+func requireSite(args map[string]any) (string, *config.Site, any) {
+	siteName := strArg(args, "site")
+	if siteName == "" {
+		return "", nil, toolErr("site is required")
+	}
+	site, err := config.FindSite(siteName)
+	if err != nil {
+		return "", nil, toolErr("site not found: " + siteName)
+	}
+	return siteName, site, nil
+}
+
 func strArg(args map[string]any, key string) string {
 	if v, ok := args[key]; ok {
 		if s, ok := v.(string); ok {
@@ -307,6 +400,11 @@ func isKnownService(name string) bool { return config.IsDefaultPreset(name) }
 // never prompts: it starts an installed-but-stopped container, or returns a
 // tool-error body (install hint / start failure) for the caller to hand back to
 // the client. Returns nil when the container is already running or just started.
+// wakeSiteServicesMCP wakes what a project's code is about to reach: the
+// activity ping every call sends wakes it too, but in the background, and the
+// command would race it.
+var wakeSiteServicesMCP = serviceops.WakeSiteServices
+
 func ensureFPMStartedMCP(phpVersion, short, container string) map[string]any {
 	err := phpDet.StartFPM(phpVersion, container)
 	if err == nil {
@@ -328,39 +426,18 @@ func execArtisan(args map[string]any) (any, *rpcError) {
 		return toolErr("args is required and must be a non-empty array"), nil
 	}
 
-	phpVersion, err := phpDet.VersionForDir(projectPath)
-	if err != nil {
-		return toolErr(err.Error()), nil
-	}
-
-	short := strings.ReplaceAll(phpVersion, ".", "")
-	container := phpDet.FPMContainerForDir(projectPath, phpVersion)
-	if errBody := ensureFPMStartedMCP(phpVersion, short, container); errBody != nil {
-		return errBody, nil
-	}
-
 	consoleCmd, err := config.GetConsoleCommand(projectPath)
 	if err != nil {
 		return toolErr(err.Error()), nil
 	}
-
-	// No -it flags — non-interactive, output captured to buffer.
-	cmdArgs := []string{"exec", "-w", projectPath}
-	for _, e := range agentenv.MCPInject(os.Environ()) {
-		cmdArgs = append(cmdArgs, "--env", e)
+	out, errBody, err := runProjectPHP(projectPath, append([]string{consoleCmd}, artisanArgs...))
+	if errBody != nil {
+		return errBody, nil
 	}
-	cmdArgs = append(cmdArgs, envpass.Args(projectPath, os.Environ())...)
-	cmdArgs = append(cmdArgs, container, "php", consoleCmd)
-	cmdArgs = append(cmdArgs, artisanArgs...)
-
-	var out bytes.Buffer
-	cmd := podman.Cmd(cmdArgs...)
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if err := cmd.Run(); err != nil {
-		return toolErr(fmt.Sprintf("artisan failed (%v):\n%s", err, stripANSI(out.String()))), nil
+	if err != nil {
+		return toolErr(fmt.Sprintf("artisan failed (%v):\n%s", err, out)), nil
 	}
-	return toolOK(stripANSI(strings.TrimSpace(out.String()))), nil
+	return toolOK(out), nil
 }
 
 func execSites() (any, *rpcError) {
@@ -385,6 +462,7 @@ func execSites() (any, *rpcError) {
 		CustomContainer bool           `json:"custom_container,omitempty"`
 		ContainerPort   int            `json:"container_port,omitempty"`
 		ContainerSSL    bool           `json:"container_ssl,omitempty"`
+		BuildFailed     bool           `json:"container_build_failed,omitempty"`
 		Workers         []workerStatus `json:"workers,omitempty"`
 	}
 
@@ -438,6 +516,7 @@ func execSites() (any, *rpcError) {
 			CustomContainer: e.ContainerPort > 0,
 			ContainerPort:   e.ContainerPort,
 			ContainerSSL:    e.ContainerSSL,
+			BuildFailed:     e.ContainerBuildFailed,
 			Workers:         workers,
 		})
 	}
@@ -452,6 +531,10 @@ func execServiceStart(args map[string]any) (any, *rpcError) {
 	name := strArg(args, "name")
 	if name == "" {
 		return toolErr("name is required"), nil
+	}
+	pending, _ := serviceops.ActionDownload(name, "start", "")
+	if gate := downloadGate(args, pending, "Starting "+name); gate != nil {
+		return gate, nil
 	}
 	if err := serviceops.StartService(name); err != nil {
 		return toolErr("starting " + name + ": " + err.Error()), nil
@@ -561,18 +644,11 @@ func execSiteNginxReset(args map[string]any) (any, *rpcError) {
 }
 
 func execReverbStart(args map[string]any) (any, *rpcError) {
-	siteName := strArg(args, "site")
-	if siteName == "" {
-		return toolErr("site is required"), nil
+	siteName, site, errResp := requireSite(args)
+	if errResp != nil {
+		return errResp, nil
 	}
-	site, err := config.FindSite(siteName)
-	if err != nil {
-		return toolErr("site not found: " + siteName), nil
-	}
-	phpVersion := site.PHPVersion
-	if detected, err := phpDet.DetectVersion(site.Path); err == nil && detected != "" {
-		phpVersion = detected
-	}
+	phpVersion := phpDet.SiteVersion(site.Path, site.PHPVersion)
 	// A custom-FPM site runs its own image, so the unit binds to and execs into
 	// the per-site container rather than the shared one it is never served by.
 	fpmUnit := podman.FPMContainerName(*site, phpVersion)
@@ -624,23 +700,16 @@ func execReverbStop(args map[string]any) (any, *rpcError) {
 }
 
 func execHorizonStart(args map[string]any) (any, *rpcError) {
-	siteName := strArg(args, "site")
-	if siteName == "" {
-		return toolErr("site is required"), nil
-	}
-	site, err := config.FindSite(siteName)
-	if err != nil {
-		return toolErr("site not found: " + siteName), nil
+	siteName, site, errResp := requireSite(args)
+	if errResp != nil {
+		return errResp, nil
 	}
 	// Check composer.json for laravel/horizon
 	composerData, readErr := os.ReadFile(filepath.Join(site.Path, "composer.json"))
 	if readErr != nil || !strings.Contains(string(composerData), `"laravel/horizon"`) {
 		return toolErr("laravel/horizon is not installed in " + siteName), nil
 	}
-	phpVersion := site.PHPVersion
-	if detected, err := phpDet.DetectVersion(site.Path); err == nil && detected != "" {
-		phpVersion = detected
-	}
+	phpVersion := phpDet.SiteVersion(site.Path, site.PHPVersion)
 	// A custom-FPM site runs its own image, so the unit binds to and execs into
 	// the per-site container rather than the shared one it is never served by.
 	fpmUnit := podman.FPMContainerName(*site, phpVersion)
@@ -692,18 +761,11 @@ func execHorizonStop(args map[string]any) (any, *rpcError) {
 }
 
 func execScheduleStart(args map[string]any) (any, *rpcError) {
-	siteName := strArg(args, "site")
-	if siteName == "" {
-		return toolErr("site is required"), nil
+	siteName, site, errResp := requireSite(args)
+	if errResp != nil {
+		return errResp, nil
 	}
-	site, err := config.FindSite(siteName)
-	if err != nil {
-		return toolErr("site not found: " + siteName), nil
-	}
-	phpVersion := site.PHPVersion
-	if detected, err := phpDet.DetectVersion(site.Path); err == nil && detected != "" {
-		phpVersion = detected
-	}
+	phpVersion := phpDet.SiteVersion(site.Path, site.PHPVersion)
 	// A custom-FPM site runs its own image, so the unit binds to and execs into
 	// the per-site container rather than the shared one it is never served by.
 	fpmUnit := podman.FPMContainerName(*site, phpVersion)
@@ -755,13 +817,9 @@ func execScheduleStop(args map[string]any) (any, *rpcError) {
 }
 
 func execStripeListen(args map[string]any) (any, *rpcError) {
-	siteName := strArg(args, "site")
-	if siteName == "" {
-		return toolErr("site is required"), nil
-	}
-	site, err := config.FindSite(siteName)
-	if err != nil {
-		return toolErr("site not found: " + siteName), nil
+	siteName, site, errResp := requireSite(args)
+	if errResp != nil {
+		return errResp, nil
 	}
 	apiKey := strArg(args, "api_key")
 	if apiKey != "" && strings.ContainsAny(apiKey, " \t\r\n") {
@@ -770,12 +828,12 @@ func execStripeListen(args map[string]any) (any, *rpcError) {
 		// or a systemd directive, the same vector the webhook path guards.
 		return toolErr("invalid api_key: must not contain whitespace"), nil
 	}
+	auth := config.StripeAuth{APIKey: apiKey}
 	if apiKey == "" {
-		_, apiKey = config.ResolveStripeSecret(site.Path)
-	}
-	if apiKey == "" {
-		return toolErr("Stripe API key required: pass api_key or set one of " +
-			strings.Join(config.StripeSecretEnvCandidates, ", ") + " in the site's .env"), nil
+		var err error
+		if auth, err = config.ResolveStripeAuth(site.Path); err != nil {
+			return toolErr(err.Error() + "; pass api_key or set project_name with stripe_config"), nil
+		}
 	}
 	webhookPath := strArg(args, "webhook_path")
 	if webhookPath == "" {
@@ -796,21 +854,7 @@ func execStripeListen(args map[string]any) (any, *rpcError) {
 	}
 	forwardTo := scheme + "://" + site.PrimaryDomain() + webhookPath
 	unitName := "lerd-stripe-" + siteName
-	containerName := unitName
-
-	unit := fmt.Sprintf(`[Unit]
-Description=Lerd Stripe Listener (%s)
-After=network.target
-
-[Service]
-Type=simple
-Restart=on-failure
-RestartSec=5
-ExecStart=%s run --rm --replace --name %s --network host docker.io/stripe/stripe-cli:latest listen --api-key %s --forward-to %s --skip-verify
-
-[Install]
-WantedBy=default.target
-`, siteName, podman.PodmanBin(), containerName, apiKey, forwardTo)
+	unit := podman.StripeListenUnit(siteName, auth, forwardTo)
 
 	if err := lerdSystemd.WriteService(unitName, unit); err != nil {
 		return toolErr("writing service unit: " + err.Error()), nil
@@ -842,25 +886,39 @@ func execStripeListenStop(args map[string]any) (any, *rpcError) {
 }
 
 func execStripeConfig(args map[string]any) (any, *rpcError) {
-	siteName := strArg(args, "site")
-	if siteName == "" {
-		return toolErr("site is required"), nil
-	}
-	site, err := config.FindSite(siteName)
-	if err != nil {
-		return toolErr("site not found: " + siteName), nil
+	siteName, site, errResp := requireSite(args)
+	if errResp != nil {
+		return errResp, nil
 	}
 	webhookPath := strArg(args, "webhook_path")
 	secretEnvKey := strArg(args, "secret_env_key")
+	// Presence, not value: an empty project_name clears it.
+	_, hasProject := args["project_name"]
 
 	// No fields: report current settings instead of writing.
-	if webhookPath == "" && secretEnvKey == "" {
+	if webhookPath == "" && secretEnvKey == "" && !hasProject {
 		key, _ := config.ResolveStripeSecret(site.Path)
 		if key == "" {
 			key = "(none found; looked for " + strings.Join(config.StripeSecretEnvCandidates, ", ") + ")"
 		}
-		return toolOK(fmt.Sprintf("Stripe config for %s\nWebhook path: %s\nSecret env key: %s",
-			siteName, config.StripeWebhookPath(site.Path), key)), nil
+		project := config.StripeProjectName(site.Path)
+		if project == "" {
+			project = "(none, the .env key is used)"
+		}
+		return toolOK(fmt.Sprintf("Stripe config for %s\nWebhook path: %s\nSecret env key: %s\nCLI project: %s",
+			siteName, config.StripeWebhookPath(site.Path), key, project)), nil
+	}
+
+	if err := config.ValidateStripeSettings(webhookPath, strArg(args, "project_name")); err != nil {
+		return toolErr(err.Error()), nil
+	}
+	if hasProject {
+		if err := gitpkg.ExcludeLocalOverride(site.Path); err != nil {
+			return toolErr("excluding " + config.LocalOverrideFile + " from git: " + err.Error()), nil
+		}
+		if err := config.SetProjectStripeProjectName(site.Path, strArg(args, "project_name")); err != nil {
+			return toolErr("saving stripe config: " + err.Error()), nil
+		}
 	}
 
 	if err := config.SetProjectStripe(site.Path, webhookPath, secretEnvKey); err != nil {
@@ -880,11 +938,15 @@ func execStripeConfig(args map[string]any) (any, *rpcError) {
 // so an assistant and the CLI are on the same version of it, and forwards the
 // host variables an external environment provider asked lerd to pass on.
 func composerExecArgs(container, workdir string, env, composerArgs []string) []string {
-	args := []string{"exec", "-w", workdir, "--env", composer.ProcessTimeoutEnv()}
-	for _, e := range env {
+	args := []string{"exec", "-w", workdir,
+		"--env", "HOME=" + os.Getenv("HOME"),
+		"--env", "COMPOSER_HOME=" + composer.HomeDir(),
+	}
+	for _, e := range append(composer.Env(workdir), env...) {
 		args = append(args, "--env", e)
 	}
 	args = append(args, envpass.Args(workdir, os.Environ())...)
+	args = append(args, phpDet.SiteEnvArgs(workdir)...)
 	args = append(args, container, "php", composer.PharPath())
 	return append(args, composerArgs...)
 }
@@ -904,10 +966,21 @@ func execComposer(args map[string]any) (any, *rpcError) {
 		return toolErr(err.Error()), nil
 	}
 
+	if nativeRuntime() {
+		var out bytes.Buffer
+		if err := runOnHost(projectPath, append([]string{"php", composer.PharPath()}, composerArgs...), &out, composer.Env(projectPath)...); err != nil {
+			return toolErr(fmt.Sprintf("composer failed (%v):\n%s", err, stripANSI(out.String()))), nil
+		}
+		return toolOK(stripANSI(strings.TrimSpace(out.String()))), nil
+	}
+
 	short := strings.ReplaceAll(phpVersion, ".", "")
 	container := phpDet.FPMContainerForDir(projectPath, phpVersion)
 	if errBody := ensureFPMStartedMCP(phpVersion, short, container); errBody != nil {
 		return errBody, nil
+	}
+	if err := wakeSiteServicesMCP(projectPath); err != nil {
+		return toolErr(err.Error()), nil
 	}
 
 	cmdArgs := composerExecArgs(container, projectPath, agentenv.MCPInject(os.Environ()), composerArgs)
@@ -916,7 +989,7 @@ func execComposer(args map[string]any) (any, *rpcError) {
 	cmd := podman.Cmd(cmdArgs...)
 	cmd.Stdout = &out
 	cmd.Stderr = &out
-	if err := cmd.Run(); err != nil {
+	if err := runCall(cmd, container); err != nil {
 		return toolErr(fmt.Sprintf("composer failed (%v):\n%s", err, stripANSI(out.String()))), nil
 	}
 	return toolOK(stripANSI(strings.TrimSpace(out.String()))), nil
@@ -969,33 +1042,56 @@ func execVendorRun(args map[string]any) (any, *rpcError) {
 	}
 	binArgs := strSliceArg(args, "args")
 
+	out, errBody, err := runProjectPHP(projectPath, append([]string{"vendor/bin/" + bin}, binArgs...))
+	if errBody != nil {
+		return errBody, nil
+	}
+	if err != nil {
+		return toolErr(fmt.Sprintf("vendor/bin/%s failed (%v):\n%s", bin, err, out)), nil
+	}
+	return toolOK(out), nil
+}
+
+// runProjectPHP runs php with argv where the project's PHP runs, returning its
+// output. errBody is the tool error to answer with when it could not start.
+func runProjectPHP(projectPath string, argv []string) (text string, errBody any, runErr error) {
 	phpVersion, err := phpDet.VersionForDir(projectPath)
 	if err != nil {
-		return toolErr(err.Error()), nil
+		return "", toolErr(err.Error()), nil
+	}
+	var out bytes.Buffer
+	if nativeRuntime() {
+		err := runOnHost(projectPath, append([]string{"php"}, argv...), &out)
+		return stripANSI(strings.TrimSpace(out.String())), nil, err
 	}
 
 	short := strings.ReplaceAll(phpVersion, ".", "")
 	container := phpDet.FPMContainerForDir(projectPath, phpVersion)
-	if errBody := ensureFPMStartedMCP(phpVersion, short, container); errBody != nil {
-		return errBody, nil
+	if body := ensureFPMStartedMCP(phpVersion, short, container); body != nil {
+		return "", body, nil
+	}
+	if err := wakeSiteServicesMCP(projectPath); err != nil {
+		return "", toolErr(err.Error()), nil
 	}
 
-	cmdArgs := []string{"exec", "-w", projectPath}
-	for _, e := range agentenv.MCPInject(os.Environ()) {
-		cmdArgs = append(cmdArgs, "--env", e)
-	}
-	cmdArgs = append(cmdArgs, envpass.Args(projectPath, os.Environ())...)
-	cmdArgs = append(cmdArgs, container, "php", "vendor/bin/"+bin)
-	cmdArgs = append(cmdArgs, binArgs...)
-
-	var out bytes.Buffer
-	cmd := podman.Cmd(cmdArgs...)
+	cmd := podman.Cmd(projectPHPArgs(container, projectPath, argv)...)
 	cmd.Stdout = &out
 	cmd.Stderr = &out
-	if err := cmd.Run(); err != nil {
-		return toolErr(fmt.Sprintf("vendor/bin/%s failed (%v):\n%s", bin, err, stripANSI(out.String()))), nil
+	err = runCall(cmd, container)
+	return stripANSI(strings.TrimSpace(out.String())), nil, err
+}
+
+// projectPHPArgs is the podman exec that runs php with argv in container.
+func projectPHPArgs(container, projectPath string, argv []string) []string {
+	args := []string{"exec", "-w", projectPath}
+	for _, e := range agentenv.MCPInject(os.Environ()) {
+		args = append(args, "--env", e)
 	}
-	return toolOK(stripANSI(strings.TrimSpace(out.String()))), nil
+	args = append(args, envpass.Args(projectPath, os.Environ())...)
+	args = append(args, phpDet.SiteEnvArgs(projectPath)...)
+	args = append(args, container, "php")
+	args = append(args, config.CLIIniArgsForDir(projectPath)...)
+	return append(args, argv...)
 }
 
 func execNodeInstall(args map[string]any) (any, *rpcError) {
@@ -1104,7 +1200,7 @@ func execStatus() (any, *rpcError) {
 	var r result
 	r.DNS.TLD = tld
 	r.DNS.OK, _ = dns.Check(tld)
-	r.Nginx.Running, _ = podman.ContainerRunning("lerd-nginx")
+	r.Nginx.Running = webserver.Running()
 	r.Watcher.Running = exec.Command("systemctl", "--user", "is-active", "--quiet", "lerd-watcher").Run() == nil
 
 	versions, _ := phpDet.ListInstalled()
@@ -1114,9 +1210,6 @@ func execStatus() (any, *rpcError) {
 		r.PHPFPMs = append(r.PHPFPMs, phpStatus{Version: v, Running: running})
 	}
 	for _, s := range tools.StatusAll(context.Background()) {
-		if s.Name == "fnm" && cfg != nil && cfg.NodeManager() == "nvm" {
-			continue
-		}
 		if s.UpdateAvailable {
 			r.ToolsHint = "a tool differs from its pinned version; the user can apply it with `lerd tools:update` (CLI-only)"
 		}
@@ -1491,6 +1584,7 @@ func execServiceAdd(args map[string]any) (any, *rpcError) {
 	if err := config.SaveCustomService(svc); err != nil {
 		return toolErr("saving service config: " + err.Error()), nil
 	}
+	_ = config.SetServiceRemoved(svc.Name, false)
 
 	if err := serviceops.EnsureCustomServiceQuadlet(svc); err != nil {
 		return toolErr("writing quadlet: " + err.Error()), nil
@@ -1711,12 +1805,14 @@ type presetVersionEntry struct {
 // starts after mysql but administers mariadb too).
 type presetEntry struct {
 	Name           string               `json:"name"`
+	Label          string               `json:"label,omitempty"`
 	Description    string               `json:"description,omitempty"`
 	Image          string               `json:"image,omitempty"`
 	Category       string               `json:"category,omitempty"`
 	Icon           string               `json:"icon,omitempty"`
 	Dashboard      string               `json:"dashboard,omitempty"`
 	AdminFor       []string             `json:"admin_for,omitempty"`
+	SuggestFor     []string             `json:"suggest_for,omitempty"`
 	DependsOn      []string             `json:"depends_on,omitempty"`
 	Installed      bool                 `json:"installed"`
 	DefaultVersion string               `json:"default_version,omitempty"`
@@ -1726,12 +1822,14 @@ type presetEntry struct {
 func newPresetEntry(p config.PresetMeta) presetEntry {
 	return presetEntry{
 		Name:           p.Name,
+		Label:          p.Label,
 		Description:    p.Description,
 		Image:          p.Image,
 		Category:       p.Category,
 		Icon:           p.Icon,
 		Dashboard:      p.Dashboard,
 		AdminFor:       p.AdminFor,
+		SuggestFor:     p.SuggestFor,
 		DependsOn:      p.DependsOn,
 		DefaultVersion: p.DefaultVersion,
 	}
@@ -2353,19 +2451,9 @@ func execSiteDomainAdd(args map[string]any) (any, *rpcError) {
 
 	_ = config.SyncProjectDomains(site.Path, site.Domains, cfg.DNS.TLD)
 
-	if err := siteops.RegenerateSiteVhost(site, oldPrimary); err != nil {
+	// Worktrees and group secondaries too: their URLs hang off the primary.
+	if _, err := grouping.ApplyDomainChange(site, oldPrimary); err != nil {
 		return toolErr("regenerating vhost: " + err.Error()), nil
-	}
-
-	if site.Secured {
-		_ = certs.ReissueCertForWorktree(*site)
-	}
-
-	_ = podman.WriteContainerHosts()
-	_ = nginx.Reload()
-
-	if site.PrimaryDomain() != oldPrimary {
-		_ = siteops.SyncSiteEnv(*site)
 	}
 
 	return toolOK(fmt.Sprintf("Added domain %s to site %s", fullDomain, site.Name)), nil
@@ -2415,19 +2503,9 @@ func execSiteDomainRemove(args map[string]any) (any, *rpcError) {
 
 	_ = config.ReplaceProjectDomain(site.Path, site.Domains, fullDomain, cfg.DNS.TLD)
 
-	if err := siteops.RegenerateSiteVhost(site, oldPrimary); err != nil {
+	// Worktrees and group secondaries too: their URLs hang off the primary.
+	if _, err := grouping.ApplyDomainChange(site, oldPrimary); err != nil {
 		return toolErr("regenerating vhost: " + err.Error()), nil
-	}
-
-	if site.Secured {
-		_ = certs.ReissueCertForWorktree(*site)
-	}
-
-	_ = podman.WriteContainerHosts()
-	_ = nginx.Reload()
-
-	if site.PrimaryDomain() != oldPrimary {
-		_ = siteops.SyncSiteEnv(*site)
 	}
 
 	return toolOK(fmt.Sprintf("Removed domain %s from site %s", fullDomain, site.Name)), nil
@@ -2588,6 +2666,9 @@ func execDBExport(args map[string]any) (any, *rpcError) {
 }
 
 type mcpDBEnv struct {
+	// service is set when the project chose an external server, whose host names
+	// no lerd service.
+	service    string
 	connection string
 	host       string
 	database   string
@@ -2600,11 +2681,14 @@ type mcpDBEnv struct {
 // mysql-5-7), with the connection's canonical family service as the fallback.
 func mcpDBService(env *mcpDBEnv) string {
 	if env != nil {
+		if env.service != "" {
+			return env.service
+		}
 		if s := strings.TrimPrefix(env.host, "lerd-"); s != env.host && s != "" {
 			return s
 		}
 		switch strings.ToLower(env.connection) {
-		case "pgsql", "postgres":
+		case "pgsql", "postgres", "postgresql":
 			return "postgres"
 		}
 	}
@@ -2631,7 +2715,14 @@ func readDBEnv(projectPath string) (*mcpDBEnv, error) {
 	if conn == "" {
 		return nil, fmt.Errorf("DB_CONNECTION not set in .env")
 	}
+	service := ""
+	if svc := config.ExternalDBServiceFor(projectPath); svc != nil {
+		service = svc.Name
+	} else if err := refuseExternalDB(projectPath, conn); err != nil {
+		return nil, err
+	}
 	return &mcpDBEnv{
+		service:    service,
 		connection: conn,
 		host:       vals["DB_HOST"],
 		database:   vals["DB_DATABASE"],
@@ -2973,13 +3064,9 @@ func resolveWorkerCwd(site *config.Site, branch string) (string, map[string]any)
 }
 
 func execCommandsList(args map[string]any) (any, *rpcError) {
-	siteName := strArg(args, "site")
-	if siteName == "" {
-		return toolErr("site is required"), nil
-	}
-	site, err := config.FindSite(siteName)
-	if err != nil {
-		return toolErr("site not found: " + siteName), nil
+	_, site, errResp := requireSite(args)
+	if errResp != nil {
+		return errResp, nil
 	}
 	proj, _ := config.LoadProjectConfig(site.Path)
 	var fw *config.Framework
@@ -3069,8 +3156,11 @@ func execCommandsRun(args map[string]any) (any, *rpcError) {
 	cmd := exec.Command("sh", "-c", target.Command)
 	cmd.Dir = cwd
 	cmd.Env = hostCommandEnv()
-	out, runErr := cmd.CombinedOutput()
-	body := string(out)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	runErr := runCall(cmd, "")
+	body := out.String()
 	if runErr != nil {
 		if ee, ok := runErr.(*exec.ExitError); ok {
 			return toolErr(fmt.Sprintf("exit %d:\n%s", ee.ExitCode(), body)), nil
@@ -3745,6 +3835,9 @@ func execProjectNew(args map[string]any) (any, *rpcError) {
 		if frameworkVersion != "" {
 			return toolErr("version needs a framework to apply it to — pass framework alongside it"), nil
 		}
+		if strArg(args, "starter") != "" {
+			return toolErr("starter needs a framework to apply it to — pass framework alongside it"), nil
+		}
 		frameworkName = "laravel"
 	}
 	extraArgs := strSliceArg(args, "args")
@@ -3759,20 +3852,42 @@ func execProjectNew(args map[string]any) (any, *rpcError) {
 	if frameworkVersion != "" && fw.Version != frameworkVersion {
 		return toolErr(fmt.Sprintf("framework %q does not publish major %q (the store serves %q) — use framework_list to see the majors it publishes", frameworkName, frameworkVersion, fw.Version)), nil
 	}
-	if fw.Create == "" {
+	var starter *config.Starter
+	if name := strArg(args, "starter"); name != "" {
+		s, err := store.NewClient().ResolveStarter(frameworkName, fw.Version, name)
+		if err != nil {
+			return toolErr(err.Error()), nil
+		}
+		starter = s
+	}
+	create := fw.ScaffoldCommand()
+	if starter != nil && starter.Create != "" {
+		create = starter.Create
+	}
+	if create == "" {
 		return toolErr(fmt.Sprintf("framework %q has no create command — add a 'create' field to its YAML definition", frameworkName)), nil
 	}
 
-	parts := strings.Fields(fw.Create)
-	parts = append(parts, projectPath)
+	parts := strings.Fields(create)
+	// Run from the parent by name, as lerd new does: not every scaffold takes an
+	// absolute path.
+	parts = append(parts, filepath.Base(projectPath))
 	parts = append(parts, extraArgs...)
 
 	var out bytes.Buffer
 	cmd := exec.Command(parts[0], parts[1:]...)
+	cmd.Dir = filepath.Dir(projectPath)
+	cmd.Env = append(os.Environ(), composer.MemoryLimitEnv(fw)...)
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if err := cmd.Run(); err != nil {
 		return toolErr(fmt.Sprintf("scaffold command failed (%v):\n%s", err, stripANSI(out.String()))), nil
+	}
+	if starter != nil && len(starter.Require) > 0 {
+		out.WriteString("\n\n--- composer require ---\n")
+		if err := runProjectComposer(projectPath, starter.RequireArgs(projectPath), &out); err != nil {
+			return toolErr(fmt.Sprintf("scaffold succeeded but requiring the %s starter's packages failed: %v\n%s", starter.Label, err, stripANSI(out.String()))), nil
+		}
 	}
 
 	// Framework create commands use --no-install --no-plugins --no-scripts so
@@ -3797,18 +3912,25 @@ func runComposerInstallIfNeeded(projectPath string, out *bytes.Buffer) error {
 	if _, err := os.Stat(filepath.Join(projectPath, "vendor")); err == nil {
 		return nil
 	}
+	out.WriteString("\n\n--- composer install ---\n")
+	return runProjectComposer(projectPath, []string{"install", "--no-interaction"}, out)
+}
 
+// runProjectComposer runs composer with args in the PHP the project at
+// projectPath resolves to, appending its output to out.
+func runProjectComposer(projectPath string, args []string, out *bytes.Buffer) error {
 	phpVersion, err := phpDet.VersionForDir(projectPath)
 	if err != nil || phpVersion == "" {
 		return fmt.Errorf("could not determine PHP version: %w", err)
 	}
+	if nativeRuntime() {
+		return runOnHost(projectPath, append([]string{"php", composer.PharPath()}, args...), out, composer.Env(projectPath)...)
+	}
 	container := phpDet.FPMContainerForDir(projectPath, phpVersion)
-
-	out.WriteString("\n\n--- composer install ---\n")
-	cmd := podman.Cmd(composerExecArgs(container, projectPath, nil, []string{"install", "--no-interaction"})...)
+	cmd := podman.Cmd(composerExecArgs(container, projectPath, nil, args)...)
 	cmd.Stdout = out
 	cmd.Stderr = out
-	return cmd.Run()
+	return runCall(cmd, container)
 }
 
 // execSetup runs every Default: true entry in the site framework's Setup list
@@ -3841,14 +3963,23 @@ func execSetup(args map[string]any) (any, *rpcError) {
 	if phpErr != nil || phpVersion == "" {
 		return toolErr("could not determine PHP version"), nil
 	}
+	native := nativeRuntime()
 	container := phpDet.FPMContainerForDir(projectPath, phpVersion)
-	if errBody := ensureFPMStartedMCP(phpVersion, strings.ReplaceAll(phpVersion, ".", ""), container); errBody != nil {
-		return errBody, nil
+	if !native {
+		if errBody := ensureFPMStartedMCP(phpVersion, strings.ReplaceAll(phpVersion, ".", ""), container); errBody != nil {
+			return errBody, nil
+		}
+	}
+	if err := wakeSiteServicesMCP(projectPath); err != nil {
+		return toolErr(err.Error()), nil
 	}
 
 	var out bytes.Buffer
 	ran, skipped, failed := 0, 0, 0
 	for _, step := range fw.Setup {
+		if calls.context().Err() != nil {
+			return toolErr("setup cancelled:\n" + stripANSI(strings.TrimSpace(out.String()))), nil
+		}
 		if !step.Default {
 			skipped++
 			continue
@@ -3862,11 +3993,16 @@ func execSetup(args map[string]any) (any, *rpcError) {
 			continue
 		}
 		fmt.Fprintf(&out, "\n--- %s ---\n", step.Label)
-		cmdArgs := append([]string{"exec", "-i", "-w", projectPath, container}, parts...)
-		cmd := podman.Cmd(cmdArgs...)
-		cmd.Stdout = &out
-		cmd.Stderr = &out
-		if err := cmd.Run(); err != nil {
+		var runErr error
+		if native {
+			runErr = runOnHost(projectPath, parts, &out)
+		} else {
+			cmd := podman.Cmd(append([]string{"exec", "-i", "-w", projectPath, container}, parts...)...)
+			cmd.Stdout = &out
+			cmd.Stderr = &out
+			runErr = runCall(cmd, container)
+		}
+		if err := runErr; err != nil {
 			fmt.Fprintf(&out, "[WARN] %s failed: %v\n", step.Label, err)
 			failed++
 			continue
@@ -3900,25 +4036,35 @@ func execSitePHP(args map[string]any) (any, *rpcError) {
 		return toolErr(err.Error()), nil
 	}
 
-	msg := fmt.Sprintf("PHP version for %s set to %s.", siteName, res.Version)
 	// The image gap is the whole reason a version switch loses an extension, so
 	// it is reported before the runtime-specific tail.
-	switch {
-	case res.NotInstalled:
-		msg += fmt.Sprintf(" PHP %s has no image yet — run php_rebuild(version: \"%s\") to build it.", res.Version, res.Version)
-	case res.Stale:
-		msg += fmt.Sprintf(" Its image predates your custom extensions and packages — run php_rebuild(version: \"%s\") to bring it up to date.", res.Version)
-	case len(res.Missing) > 0:
-		msg += fmt.Sprintf(" It cannot load: %s. They did not build on this version, and a rebuild will not change that.",
-			strings.Join(res.Missing, ", "))
-	}
+	msg := fmt.Sprintf("PHP version for %s set to %s.", siteName, res.Version) + sitePHPGapNote(res)
 	if res.Demoted {
 		return toolOK(msg + " FrankenPHP has no image for it, so the site was switched to FPM."), nil
 	}
 	if site.IsFrankenPHP() {
 		return toolOK(msg + " (FrankenPHP image updated)"), nil
 	}
+	if res.Native {
+		return toolOK(msg), nil
+	}
 	return toolOK(msg + fmt.Sprintf(" The FPM container for PHP %s must be running — use service_start(name: \"php%s\") if it isn't.", res.Version, res.Version)), nil
+}
+
+// sitePHPGapNote says what the version switched to is missing, if anything.
+func sitePHPGapNote(res siteops.PHPVersionResult) string {
+	switch {
+	case res.NotInstalled && res.Native:
+		return fmt.Sprintf(" PHP %s has no native build yet; run `lerd isolate %s` in the site's directory to fetch it.", res.Version, res.Version)
+	case res.NotInstalled:
+		return fmt.Sprintf(" PHP %s has no image yet — run php_rebuild(version: \"%s\") to build it.", res.Version, res.Version)
+	case res.Stale:
+		return fmt.Sprintf(" Its image predates your custom extensions and packages — run php_rebuild(version: \"%s\") to bring it up to date.", res.Version)
+	case len(res.Missing) > 0:
+		return fmt.Sprintf(" It cannot load: %s. They did not build on this version, and a rebuild will not change that.",
+			strings.Join(res.Missing, ", "))
+	}
+	return ""
 }
 
 func execSiteNode(args map[string]any) (any, *rpcError) {
@@ -3952,10 +4098,20 @@ func execSiteNode(args map[string]any) (any, *rpcError) {
 		return toolOK(out), nil
 	}
 
+	if owns, err := config.LocalOverrideOwns(site.Path, "node_version"); err != nil {
+		return toolErr(err.Error()), nil
+	} else if owns {
+		return toolErr(config.LocalOverrideRefusal("node_version").Error()), nil
+	}
+
 	// Write .node-version pin file in the project.
 	nodeVersionFile := filepath.Join(site.Path, ".node-version")
 	if err := os.WriteFile(nodeVersionFile, []byte(version+"\n"), 0644); err != nil {
 		return toolErr("writing .node-version: " + err.Error()), nil
+	}
+	// .lerd.yaml node_version outranks .node-version in detection.
+	if err := config.SetProjectNodeVersion(site.Path, version); err != nil {
+		return toolErr("updating .lerd.yaml: " + err.Error()), nil
 	}
 
 	// Install the version via the active manager (non-fatal if already installed
@@ -4026,6 +4182,7 @@ func execSiteRuntime(args map[string]any) (any, *rpcError) {
 	if site.IsHostProxy() {
 		return toolErr("host-proxy sites run your dev command on the host, not a PHP runtime"), nil
 	}
+	wasNative := site.IsNative()
 
 	if runtime == "fpm" {
 		if !site.IsFrankenPHP() {
@@ -4040,17 +4197,11 @@ func execSiteRuntime(args map[string]any) (any, *rpcError) {
 			return toolErr("updating site: " + err.Error()), nil
 		}
 		_ = config.SetProjectRuntime(site.Path, "", false)
-		if site.Secured {
-			if err := nginx.GenerateSSLVhost(*site, site.PHPVersion); err != nil {
-				return toolErr("regenerating SSL vhost: " + err.Error()), nil
-			}
-			if err := nginx.InstallSSLVhost(site.PrimaryDomain()); err != nil {
-				return toolErr("installing SSL vhost: " + err.Error()), nil
-			}
-		} else if err := nginx.GenerateVhost(*site, site.PHPVersion); err != nil {
+		siteops.SyncEnvAfterRuntimeSwitch(site, wasNative)
+		if err := webserver.ApplySite(*site); err != nil {
 			return toolErr("regenerating vhost: " + err.Error()), nil
 		}
-		_ = nginx.Reload()
+		_ = webserver.Reload()
 		return toolOK(fmt.Sprintf("%s: runtime set to fpm", siteName)), nil
 	}
 
@@ -4058,14 +4209,17 @@ func execSiteRuntime(args map[string]any) (any, *rpcError) {
 	// guard the build normalizes the version up (e.g. 8.1 -> 8.5) and silently
 	// runs a different PHP than the site reports. Mirror the `lerd runtime` guard.
 	if reason := config.FrankenPHPUnavailableReason(site.PHPVersion); reason != "" {
-		if config.IsPrereleasePHPVersion(site.PHPVersion) {
-			return toolErr(reason + " — this site runs on FPM until it ships."), nil
+		if config.FrankenPHPTooNew(site.PHPVersion) {
+			return toolErr(reason + " — this site runs on FPM until it does."), nil
 		}
 		return toolErr(reason + " — bump it first."), nil
 	}
 
 	site.Runtime = "frankenphp"
 	site.RuntimeWorker = worker
+	if err := webserver.RefuseContainerSite(*site); err != nil {
+		return toolErr(err.Error()), nil
+	}
 	if err := config.AddSite(*site); err != nil {
 		return toolErr("updating site: " + err.Error()), nil
 	}
@@ -4073,6 +4227,7 @@ func execSiteRuntime(args map[string]any) (any, *rpcError) {
 	if err := siteops.FinishFrankenPHPLink(*site); err != nil {
 		return toolErr("linking FrankenPHP site: " + err.Error()), nil
 	}
+	siteops.SyncEnvAfterRuntimeSwitch(site, wasNative)
 	label := "frankenphp"
 	if worker {
 		label = "frankenphp (worker mode)"
@@ -4226,12 +4381,7 @@ func mcpSnapshotTarget(args map[string]any) (serviceops.SnapshotTarget, error) {
 	if err != nil || env == nil {
 		return serviceops.SnapshotTarget{}, fmt.Errorf("no .lerd.yaml db block or .env found in %s — pass a service argument", projectPath)
 	}
-	service := "mysql"
-	switch strings.ToLower(env.connection) {
-	case "pgsql", "postgres", "postgresql":
-		service = "postgres"
-	}
-	return build(service, env.database), nil
+	return build(mcpDBService(env), env.database), nil
 }
 
 func execDBSnapshot(args map[string]any) (any, *rpcError) {
@@ -4245,7 +4395,7 @@ func execDBSnapshot(args map[string]any) (any, *rpcError) {
 	if !target.AllDatabases && target.Database == "" {
 		return toolErr("database is required — pass database, or all_databases:true"), nil
 	}
-	snap, err := serviceops.CreateSnapshot(target, strArg(args, "name"), serviceops.SnapshotMeta{}, nil)
+	snap, err := serviceops.CreateSnapshot(target, strArg(args, "name"), snapshotMetaFor(resolvedPath(args)), nil)
 	if err != nil {
 		return toolErr(err.Error()), nil
 	}
@@ -4254,6 +4404,22 @@ func execDBSnapshot(args map[string]any) (any, *rpcError) {
 		scope = "all databases"
 	}
 	return toolOK(fmt.Sprintf("Created snapshot %q for %s (%d bytes) on %s", snap.Name, scope, snap.SizeBytes, snap.Service)), nil
+}
+
+// snapshotMetaFor names the site and branch checked out at path, as the CLI
+// does, so snapshots lists which branch's schema a copy holds.
+func snapshotMetaFor(path string) serviceops.SnapshotMeta {
+	if path == "" {
+		return serviceops.SnapshotMeta{}
+	}
+	meta := serviceops.SnapshotMeta{}
+	if site, err := config.FindSiteByPath(path); err == nil {
+		meta.Site = site.Name
+	}
+	if out, err := gitpkg.Output(path, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+		meta.GitBranch = strings.TrimSpace(out)
+	}
+	return meta
 }
 
 func execDBSnapshots(args map[string]any) (any, *rpcError) {
@@ -4353,7 +4519,7 @@ func execDBCreate(args map[string]any) (any, *rpcError) {
 
 	svc := mcpDBService(env)
 	var results []string
-	for _, name := range []string{dbName, dbName + "_testing"} {
+	for _, name := range config.DatabasesToCreate(projectPath, dbName, nil) {
 		created, err := serviceops.CreateDatabase(svc, name)
 		if err != nil {
 			return toolErr(fmt.Sprintf("creating %q: %v", name, err)), nil
@@ -4365,6 +4531,22 @@ func execDBCreate(args map[string]any) (any, *rpcError) {
 		}
 	}
 	return toolOK(strings.Join(results, "\n")), nil
+}
+
+// refuseExternalDB stops a tool that runs in lerd's container when the site's
+// database is on a server lerd does not run, which that tool cannot reach.
+func refuseExternalDB(projectPath, connection string) error {
+	if !config.IsServerDBDriver(connection) {
+		return nil
+	}
+	service := "mysql"
+	if strings.HasPrefix(strings.ToLower(connection), "p") {
+		service = "postgres"
+	}
+	if host, external := config.ExternalDBHost(projectPath, service); external {
+		return fmt.Errorf("this project's database is on %s, which lerd does not run, so lerd's database tools cannot reach it", host)
+	}
+	return nil
 }
 
 // readDBEnvLenient reads DB connection info from .env without requiring DB_DATABASE.
@@ -4384,7 +4566,14 @@ func readDBEnvLenient(projectPath string) (*mcpDBEnv, error) {
 		k, v, _ := strings.Cut(line, "=")
 		vals[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"'`)
 	}
+	service := ""
+	if svc := config.ExternalDBServiceFor(projectPath); svc != nil {
+		service = svc.Name
+	} else if err := refuseExternalDB(projectPath, vals["DB_CONNECTION"]); err != nil {
+		return nil, err
+	}
 	return &mcpDBEnv{
+		service:    service,
 		connection: vals["DB_CONNECTION"],
 		host:       vals["DB_HOST"],
 		database:   vals["DB_DATABASE"],

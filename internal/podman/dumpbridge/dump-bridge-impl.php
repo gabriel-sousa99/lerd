@@ -1,5 +1,5 @@
 <?php
-// /usr/local/etc/lerd/dump-bridge-impl.php
+// /usr/local/etc/lerd/dump-bridge.php
 //
 // Always-mounted auto_prepend_file. The runtime sentinel
 // `/usr/local/etc/lerd/enabled.flag` controls whether this file installs
@@ -7,9 +7,9 @@
 // helpers stay in charge. Flipping the bridge on or off is a single
 // touch/rm of that file — no FPM restart, no worker cascade.
 //
-// Transport (socket send, request context, ids, source frame) is shared with
-// the lerd_devtools collector so there is one implementation, not two: this
-// file only owns the dump()/dd() override and rendering the variable to text.
+// Transport (socket send, request context, ids, source frame) and the rendering
+// of a variable to text are shared with the lerd_devtools collector so there is
+// one implementation, not two: this file only owns the dump()/dd() override.
 //
 // This file must never throw, never block, and never emit output. It is an
 // auto_prepend_file for every PHP lerd builds, down to the 7.2 legacy tier, so
@@ -17,6 +17,85 @@
 // `mixed`/`never` hints, no `match`, no arrow functions, no nullsafe.
 
 namespace {
+    // Already ran as the prepend, as on the profiler's own requests.
+    if (\function_exists('Lerd\\DumpBridge\\emit')) {
+        return;
+    }
+    // env_provider output for this site (see `env_provider` in .lerd.yaml),
+    // kept on tmpfs by lerd so secrets never touch disk. Loaded before any
+    // framework boots; a variable the process already has is left alone.
+    // $_SERVER first: under FPM it is the per-request fastcgi param nginx sets
+    // for the vhost, never state a reused worker carries over.
+    $lerdSite = isset($_SERVER['LERD_SITE']) ? $_SERVER['LERD_SITE'] : \getenv('LERD_SITE');
+    if (\is_string($lerdSite) && $lerdSite !== '' && \preg_replace('/[A-Za-z0-9._-]/', '', $lerdSite) === '' && \strpos($lerdSite, '..') === false) {
+        $lerdEnvDir = \get_cfg_var('lerd.provided_env_dir');
+        if (!\is_string($lerdEnvDir) || $lerdEnvDir === '') {
+            $lerdEnvDir = '/run/lerd/env';
+        }
+        // Most sites have no provided env. Checking first keeps even a suppressed
+        // warning out of error_get_last(), which Slim and ExpressionEngine report.
+        $lerdEnvFile = $lerdEnvDir.'/'.$lerdSite.'.env';
+        $lerdEnv = \is_file($lerdEnvFile) ? @\file_get_contents($lerdEnvFile) : false;
+        if (\is_string($lerdEnv)) {
+            // The file names the directories it belongs to; a script outside
+            // them gets nothing, so a wrong LERD_SITE cannot leak another site's.
+            $lerdScript = isset($_SERVER['SCRIPT_FILENAME']) ? @\realpath($_SERVER['SCRIPT_FILENAME']) : false;
+            // lerd's own CLI tools (its wp-cli phar) sit outside every project,
+            // so for those, and no other script, the cwd stands in.
+            $lerdCwd = \PHP_SAPI === 'cli' ? @\realpath(\getcwd()) : false;
+            $lerdInRoot = false;
+            $lerdIsTool = false;
+            $lerdAllowed = false;
+            // The header lerd writes comes first; such lines further down are
+            // provider output and widen nothing.
+            \preg_match('/\A(?:#lerd-(?:root|tools)=[^\r\n]*\r?\n)*/', $lerdEnv, $lerdHead);
+            foreach (\preg_split('/\r?\n/', $lerdHead[0]) as $lerdLine) {
+                $root = \rtrim((string) \substr($lerdLine, (int) \strpos($lerdLine, '=') + 1), '/');
+                if (\strpos($lerdLine, '#lerd-tools=') === 0) {
+                    if ($root !== '' && \is_string($lerdScript) && \strpos($lerdScript, $root.'/') === 0) {
+                        $lerdIsTool = true;
+                    }
+                    continue;
+                }
+                if ($root !== '' && \is_string($lerdScript) && \strpos($lerdScript, $root.'/') === 0) {
+                    $lerdAllowed = true;
+                }
+                if ($root !== '' && \is_string($lerdCwd) && \strpos($lerdCwd.'/', $root.'/') === 0) {
+                    $lerdInRoot = true;
+                }
+            }
+            $lerdAllowed = $lerdAllowed || ($lerdIsTool && $lerdInRoot);
+            // Quoted values may span lines (PEM keys); unquoted ones end at
+            // the line and drop a ` # comment`.
+            $lerdPairs = array();
+            \preg_match_all('/^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*("(?:[^"\\\\]|\\\\.)*"|\'[^\']*\'|[^\r\n]*)/m', $lerdEnv, $lerdMatches, \PREG_SET_ORDER);
+            foreach ($lerdMatches as $lerdMatch) {
+                $v = $lerdMatch[2];
+                $q = $v === '' ? '' : $v[0];
+                if ($q === '"' && \strlen($v) > 1 && \substr($v, -1) === '"') {
+                    $v = \strtr(\substr($v, 1, -1), array('\\n' => "\n", '\\"' => '"', '\\\\' => '\\'));
+                } elseif ($q === "'" && \strlen($v) > 1 && \substr($v, -1) === "'") {
+                    $v = \substr($v, 1, -1);
+                } else {
+                    $v = \trim(\preg_replace('/(?:^|[ \t]+)#.*$/', '', $v));
+                }
+                $lerdPairs[$lerdMatch[1]] = $v;
+            }
+            if ($lerdAllowed) {
+                foreach ($lerdPairs as $k => $v) {
+                    if (\getenv($k) !== false || isset($_SERVER[$k])) {
+                        continue;
+                    }
+                    \putenv($k.'='.$v);
+                    $_ENV[$k] = $v;
+                    $_SERVER[$k] = $v;
+                }
+            }
+        }
+        unset($lerdEnvDir, $lerdEnv, $lerdScript, $lerdCwd, $lerdInRoot, $lerdIsTool, $lerdAllowed, $lerdHead, $lerdPairs, $lerdMatches, $lerdMatch, $lerdLine, $root, $k, $v, $q);
+    }
+    unset($lerdSite);
+
     // Where the bridge's own assets live. The container mounts them at a fixed
     // path; a PHP running on the host has no such directory, so the location is
     // read from the ini and only falls back to the container path. get_cfg_var
@@ -40,14 +119,34 @@ namespace {
     if (!\function_exists('Lerd\\Collector\\send')) {
         return;
     }
+    // While capture is on, the response names the request its events were
+    // grouped under, so nginx's access log and the browser can link to it.
+    if (\PHP_SAPI !== 'cli' && \defined('LERD_DEVTOOLS_RID')) {
+        if (!\headers_sent()) {
+            \header('X-Lerd-Rid: '.\LERD_DEVTOOLS_RID);
+        }
+        \register_shutdown_function('Lerd\\Collector\\request_end');
+        // The id goes on the SPX profile too, linking the request to its flame
+        // graph. SPX segfaults FPM when this is called on a request it is not
+        // profiling, so only when its cookie and key say it is.
+        $lerdSpxKey = \ini_get('spx.http_key');
+        if (\function_exists('spx_profiler_full_report_set_custom_metadata_str')
+            && isset($_COOKIE['SPX_ENABLED'], $_COOKIE['SPX_KEY'])
+            && $_COOKIE['SPX_ENABLED'] === '1'
+            && \is_string($lerdSpxKey) && $lerdSpxKey !== '' && $_COOKIE['SPX_KEY'] === $lerdSpxKey
+            && (!isset($_COOKIE['SPX_REPORT']) || $_COOKIE['SPX_REPORT'] === 'full')
+            && (!isset($_COOKIE['SPX_AUTO_START']) || $_COOKIE['SPX_AUTO_START'] !== '0')) {
+            \spx_profiler_full_report_set_custom_metadata_str('lerd-rid:'.\LERD_DEVTOOLS_RID);
+        }
+        unset($lerdSpxKey);
+    }
 }
 
 namespace Lerd\DumpBridge {
-    if (defined(__NAMESPACE__.'\\LOADED')) {
-        return;
-    }
-    const LOADED = 1;
-
+    // Declared inside a block so PHP binds them at runtime: the profiler names
+    // this file as its script on top of the prepend, and a second compile-time
+    // declaration fatals before any guard could return.
+    if (!\function_exists(__NAMESPACE__.'\\emit')) {
     // passthrough_enabled reports whether the dashboard capture should ALSO
     // emit the dump to the response via Symfony's stock VarDumper handler.
     // Default false (capture-only) — same behaviour as Herd's dumps window;
@@ -63,41 +162,13 @@ namespace Lerd\DumpBridge {
         return is_string($cfg) && ($cfg === '1' || strcasecmp($cfg, 'true') === 0);
     }
 
-    // emit renders one variable to text and ships it on the shared collector
-    // transport. The dump envelope (top-level label + text) differs from the
-    // structured kinds, so it's built here rather than via the collector's
-    // emit(); everything else (id, ts, context, source frame, socket) is reused.
+    // emit ships one variable as a dump event. Rendering and transport both
+    // live in the collector, so a dump() and a ray() land as the same text on
+    // the same socket; this file only owns which calls get captured.
     function emit($var, ?string $label = null): void
     {
-        try {
-            if (!class_exists(\Symfony\Component\VarDumper\Cloner\VarCloner::class, true)
-                || !class_exists(\Symfony\Component\VarDumper\Dumper\CliDumper::class, true)) {
-                $text = is_scalar($var) ? (string) $var : print_r($var, true);
-            } else {
-                $cloner = new \Symfony\Component\VarDumper\Cloner\VarCloner();
-                $maxItems = (int) (getenv('LERD_DUMP_MAX_ITEMS') ?: 2500);
-                $cloner->setMaxItems($maxItems > 0 ? $maxItems : 2500);
-                $cloner->setMaxString(4096);
-                $data = $cloner->cloneVar($var);
-                $dumper = new \Symfony\Component\VarDumper\Dumper\CliDumper();
-                $dumper->setColors(false);
-                $rendered = $dumper->dump($data, true);
-                $text = is_string($rendered) ? $rendered : '';
-            }
-            $bt = \Lerd\Collector\backtrace();
-            \Lerd\Collector\send([
-                'v'     => 1,
-                'id'    => \Lerd\Collector\new_id(),
-                'ts'    => \Lerd\Collector\ts(),
-                'kind'  => 'dump',
-                'ctx'   => \Lerd\Collector\context(),
-                'src'   => $bt['src'],
-                'label' => $label,
-                'text'  => $text,
-            ]);
-        } catch (\Throwable $_) {
-            // never throw out of a debug bridge
-        }
+        \Lerd\Collector\send_dump($var, $label);
+    }
     }
 }
 

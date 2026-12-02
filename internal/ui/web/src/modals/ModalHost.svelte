@@ -1,12 +1,17 @@
 <script lang="ts">
   import { modal } from '$stores/modals';
   import DomainModal from './DomainModal.svelte';
+  import BrowserLogsModal from './BrowserLogsModal.svelte';
   import GroupModal from './GroupModal.svelte';
   import SiteWizardModal from './SiteWizardModal.svelte';
   import PresetModal from './PresetModal.svelte';
+  import ExternalDbModal from './ExternalDbModal.svelte';
   import RemoteControlModal from './RemoteControlModal.svelte';
   import LANProgressModal from './LANProgressModal.svelte';
   import AddWorktreeModal from './AddWorktreeModal.svelte';
+  import SwitchBranchModal from './SwitchBranchModal.svelte';
+  import PullModal from './PullModal.svelte';
+  import GitDiffModal from './GitDiffModal.svelte';
   import RemoveWorktreeModal from './RemoveWorktreeModal.svelte';
   import ProxyAddModal from './ProxyAddModal.svelte';
   import AddPhpModal from './AddPhpModal.svelte';
@@ -30,7 +35,10 @@
   import ConfirmTuningRestoreModal from './ConfirmTuningRestoreModal.svelte';
   import ConfirmTuningResetModal from './ConfirmTuningResetModal.svelte';
   import ConfirmSiteUnlinkModal from './ConfirmSiteUnlinkModal.svelte';
+  import ConfirmSiteServiceRemoveModal from './ConfirmSiteServiceRemoveModal.svelte';
   import ConfirmServiceInstallModal from './ConfirmServiceInstallModal.svelte';
+  import SiteServiceAddModal from './SiteServiceAddModal.svelte';
+  import SiteServiceLinkModal from './SiteServiceLinkModal.svelte';
   import ChangelogModal from './ChangelogModal.svelte';
   import ErrorModal from './ErrorModal.svelte';
   import ConfirmDownloadModal from './ConfirmDownloadModal.svelte';
@@ -38,18 +46,28 @@
 
 {#if $modal.kind === 'domain' && $modal.site}
   <DomainModal site={$modal.site} />
+{:else if $modal.kind === 'browserLogs' && $modal.browserLogsSite}
+  <BrowserLogsModal site={$modal.browserLogsSite} />
 {:else if $modal.kind === 'group' && $modal.site}
   <GroupModal site={$modal.site} />
 {:else if $modal.kind === 'link'}
   <SiteWizardModal />
 {:else if $modal.kind === 'preset'}
   <PresetModal />
+{:else if $modal.kind === 'externalDb'}
+  <ExternalDbModal />
 {:else if $modal.kind === 'remoteControl'}
   <RemoteControlModal />
 {:else if $modal.kind === 'lanProgress'}
   <LANProgressModal />
 {:else if $modal.kind === 'worktreeAdd' && $modal.site}
   <AddWorktreeModal site={$modal.site} />
+{:else if $modal.kind === 'branchSwitch' && $modal.site}
+  <SwitchBranchModal site={$modal.site} />
+{:else if $modal.kind === 'gitPull' && $modal.pull}
+  <PullModal domain={$modal.pull.domain} branch={$modal.pull.branch} branchLabel={$modal.pull.label} path={$modal.pull.path} onDone={$modal.onSuccess} />
+{:else if $modal.kind === 'gitDiff' && $modal.gitDiff}
+  <GitDiffModal domain={$modal.gitDiff.domain} path={$modal.gitDiff.path} branch={$modal.gitDiff.branch} />
 {:else if $modal.kind === 'worktreeRemove' && $modal.site && $modal.branch}
   <RemoveWorktreeModal site={$modal.site} branch={$modal.branch} />
 {:else if $modal.kind === 'proxyAdd' || $modal.kind === 'proxyEdit'}
@@ -96,6 +114,12 @@
   <ConfirmWorkspaceDeleteModal />
 {:else if $modal.kind === 'siteUnlink' && $modal.siteUnlink}
   <ConfirmSiteUnlinkModal />
+{:else if $modal.kind === 'siteServiceRemove' && $modal.siteServiceRemove}
+  <ConfirmSiteServiceRemoveModal />
+{:else if $modal.kind === 'siteServiceLink' && $modal.siteServiceLink}
+  <SiteServiceLinkModal />
+{:else if $modal.kind === 'siteServiceAdd' && $modal.siteServiceAdd}
+  <SiteServiceAddModal />
 {:else if $modal.kind === 'serviceInstall' && $modal.serviceInstall}
   <ConfirmServiceInstallModal />
 {:else if $modal.kind === 'changelog'}

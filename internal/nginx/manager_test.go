@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"text/template"
 
@@ -815,6 +816,55 @@ func TestInstallSSLVhost_withoutAnExistingConf(t *testing.T) {
 	}
 }
 
+// nginx reloads by globbing conf.d, so the served conf must never be absent,
+// not even between two steps of an install: a reload landing there fails and
+// keeps the old vhost, such as the waking page. A failed install leaves it.
+func TestInstallSSLVhost_neverLeavesTheServedConfMissing(t *testing.T) {
+	confD := setupConfD(t)
+	os.MkdirAll(confD, 0755)
+	os.WriteFile(filepath.Join(confD, "myapp.test.conf"), []byte("http vhost"), 0644)
+
+	if err := InstallSSLVhost("myapp.test"); err == nil {
+		t.Fatal("expected an error with no -ssl.conf to install")
+	}
+	if got := readConf(t, filepath.Join(confD, "myapp.test.conf")); got != "http vhost" {
+		t.Errorf("served conf = %q, want it untouched", got)
+	}
+}
+
+// A vhost rewritten in place can be read half-written by a reload landing
+// mid-write, which fails it and keeps the old vhost; each writer swaps in a
+// whole new file instead.
+func TestSiteVhostWriters_replaceTheFileInOneStep(t *testing.T) {
+	site := config.Site{Name: "myapp", Domains: []string{"myapp.test"}, Path: "/srv/myapp"}
+	for name, write := range map[string]func() error{
+		"writeConfD":     func() error { return writeConfD("myapp.test", []byte("new")) },
+		"writeSiteConf":  func() error { return writeSiteConf("myapp.test.conf", []byte("new")) },
+		"waking landing": func() error { return GenerateWakingVhost(site) },
+		"paused worktree": func() error {
+			return GeneratePausedWorktreeVhost("myapp.test", "myapp.test", "/paused", false)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			confD := setupConfD(t)
+			os.MkdirAll(confD, 0755)
+			path := filepath.Join(confD, "myapp.test.conf")
+			os.WriteFile(path, []byte("old"), 0644)
+			before, _ := os.Stat(path)
+			if err := write(); err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if os.SameFile(before, after) {
+				t.Error("vhost was rewritten in place, want a new file renamed over it")
+			}
+		})
+	}
+}
+
 // ── EnsureDefaultVhost ────────────────────────────────────────────────────────
 
 // ── RepairVhosts ─────────────────────────────────────────────────────────────
@@ -1293,8 +1343,30 @@ func TestWriteFileAtomic_writesContentAndLeavesNoTempBehind(t *testing.T) {
 	if err != nil || string(got) != "server { listen 80; }\n" {
 		t.Fatalf("content mismatch or read err: got=%q err=%v", got, err)
 	}
-	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
-		t.Errorf("expected sibling .tmp to be cleaned up, stat err=%v", err)
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Errorf("expected only the written file in %s, got %d entries", dir, len(entries))
+	}
+}
+
+// The watcher and a CLI command can rewrite one vhost at the same moment; a
+// shared temp name let one rename take the other's file and fail it.
+func TestWriteFileAtomic_concurrentWritersDoNotCollide(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "managed.conf")
+	var wg sync.WaitGroup
+	errs := make(chan error, 200)
+	for i := 0; i < 200; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- WriteFileAtomic(path, []byte("server {}\n"), 0644)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent WriteFileAtomic: %v", err)
+		}
 	}
 }
 
@@ -1448,6 +1520,22 @@ func TestGenerateVhost_includesForwardedFastcgiParams(t *testing.T) {
 	for _, w := range wants {
 		if !strings.Contains(content, w) {
 			t.Errorf("vhost missing %q in:\n%s", w, content)
+		}
+	}
+}
+
+func TestGenerateVhosts_passWhenNginxSentTheRequest(t *testing.T) {
+	confD := setupConfD(t)
+	site := config.Site{Name: "q", Domains: []string{"q.test"}, Path: "/srv/q"}
+	if err := GenerateVhost(site, "8.3"); err != nil {
+		t.Fatalf("GenerateVhost: %v", err)
+	}
+	if err := GenerateSSLVhost(site, "8.3"); err != nil {
+		t.Fatalf("GenerateSSLVhost: %v", err)
+	}
+	for _, f := range []string{"q.test.conf", "q.test-ssl.conf"} {
+		if content := readConf(t, filepath.Join(confD, f)); !strings.Contains(content, "fastcgi_param LERD_NGINX_SENT $msec;") {
+			t.Errorf("%s missing LERD_NGINX_SENT in:\n%s", f, content)
 		}
 	}
 }
@@ -1917,5 +2005,46 @@ func TestGenerateCustomVhost_includesLocationScopedCustomD(t *testing.T) {
 	content := readConf(t, filepath.Join(confD, "nestapp.test.conf"))
 	if !includedInsideLocation(content, "location / {", "include /etc/nginx/custom.d/nestapp.test.location.conf*;") {
 		t.Errorf("expected the location-scope include inside location /, got:\n%s", content)
+	}
+}
+
+// The lerd vhost answers only the paths it names and closes the rest, so a
+// dashboard mounted where its own build expects has to be named there too.
+func TestDashboardMountLocations(t *testing.T) {
+	got := dashboardMountLocations("        proxy_pass http://unix:/run/lerd.sock:$request_uri;")
+	if !strings.Contains(got, "location ^~ /rustfs/console/ {") {
+		t.Errorf("rustfs console not served by the lerd vhost: %q", got)
+	}
+	if !strings.Contains(got, "proxy_pass http://unix:/run/lerd.sock:$request_uri;") {
+		t.Errorf("location carries no proxy_pass: %q", got)
+	}
+}
+
+func TestLerdVhostCarriesDashboardMounts(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("XDG_DATA_HOME", dir)
+	if err := EnsureLerdVhost(); err != nil {
+		t.Fatalf("EnsureLerdVhost: %v", err)
+	}
+	out, err := os.ReadFile(filepath.Join(config.NginxConfD(), "lerd.localhost.conf"))
+	if err != nil {
+		t.Fatalf("reading vhost: %v", err)
+	}
+	if !strings.Contains(string(out), "/rustfs/console/") {
+		t.Error("the generated vhost does not forward the rustfs console")
+	}
+}
+
+// The access feed carries the id PHP sent as X-Lerd-Rid just before the URI,
+// where reqstats.ParseAccessRecord reads it.
+func TestEnsureNginxConfig_logsTheRequestID(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", tmp)
+	if err := EnsureNginxConfig(); err != nil {
+		t.Fatalf("EnsureNginxConfig: %v", err)
+	}
+	if body := readRenderedConf(t, tmp); !strings.Contains(body, "|$request_method|$upstream_http_x_lerd_rid|$request_uri';") {
+		t.Errorf("log_format must carry the request id before the URI, got:\n%s", body)
 	}
 }

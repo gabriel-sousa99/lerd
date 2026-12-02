@@ -1,11 +1,14 @@
 package lifecycle
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
 	phpPkg "github.com/gabriel-sousa99/lerd/internal/php"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/services"
 )
@@ -29,7 +32,7 @@ func FPMContainersWanted() bool {
 
 func CoreUnits() []string {
 	cfg, _ := config.LoadGlobal()
-	units := []string{"lerd-nginx"}
+	units := []string{podman.WebServerUnit}
 	if cfg == nil || cfg.DNS.Enabled {
 		units = append([]string{"lerd-dns"}, units...)
 	}
@@ -38,6 +41,9 @@ func CoreUnits() []string {
 	// teardown the runtime switch performed. nginx still serves every site and
 	// stays either way.
 	if !FPMContainersWanted() {
+		for _, v := range FrankenPHPWorktreeVersions() {
+			units = append(units, podman.FPMUnitName(v))
+		}
 		return units
 	}
 	active := ActivePHPVersions()
@@ -189,6 +195,46 @@ func RegisteredFrameworkWorkerUnits() []string {
 	return out
 }
 
+// RegisteredWorktreeWorkerUnits returns the worker units of every registered
+// site's git worktrees, named lerd-<worker>-<site>-<slug>. No registry list
+// names them, so they are found through each site's worktrees.
+func RegisteredWorktreeWorkerUnits() []string {
+	reg, err := config.LoadSites()
+	if err != nil || reg == nil {
+		return nil
+	}
+	var out []string
+	for _, s := range reg.Sites {
+		if s.Ignored {
+			continue
+		}
+		wts, err := gitpkg.ServableWorktrees(s.Path, s.PrimaryDomain())
+		if err != nil {
+			continue
+		}
+		for _, wt := range wts {
+			out = append(out, WorktreeWorkerUnits(s.Name, filepath.Base(wt.Path))...)
+		}
+	}
+	return out
+}
+
+// WorktreeWorkerUnits returns the worker units of one worktree, identified by
+// its site and the base name of its checkout directory.
+func WorktreeWorkerUnits(siteName, wtBase string) []string {
+	if siteName == "" || wtBase == "" {
+		return nil
+	}
+	suffix := "-" + siteName + "-" + config.WorktreeUnitSlug(wtBase)
+	var out []string
+	for _, u := range services.Mgr.ListServiceUnits("lerd-*" + suffix) {
+		if strings.HasSuffix(u, suffix) {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
 // QuitProcessUnits is the ordered set of host process units `lerd quit` tears
 // down after Stop. Unlike `lerd stop`, quit is a full teardown, so it includes
 // lerd-dns. lerd-watcher precedes lerd-dns because the watcher is the only
@@ -196,6 +242,10 @@ func RegisteredFrameworkWorkerUnits() []string {
 // units the caller must not stop, for a daemon quitting from inside one of them.
 func QuitProcessUnits(skip ...string) []string {
 	units := []string{"lerd-ui", "lerd-watcher", "lerd-tray", "lerd-dns"}
+	// Last: on macOS every unit above runs under it.
+	if platform.Current.WorkerSupervisor {
+		units = append(units, "lerd-supervisor")
+	}
 	return slices.DeleteFunc(units, func(u string) bool { return slices.Contains(skip, u) })
 }
 
@@ -204,6 +254,15 @@ func QuitProcessUnits(skip ...string) []string {
 // it stays up as install-level DNS plumbing (the watcher would restart it).
 func StopUnitSet(skip ...string) []string {
 	units := append(CoreUnits(), AllInstalledServiceUnits()...)
+	// A start skips the FPMs no active site uses; a command can still start one.
+	if FPMContainersWanted() {
+		versions, _ := phpPkg.ListInstalled()
+		for _, v := range versions {
+			if unit := podman.FPMUnitName(v); !slices.Contains(units, unit) {
+				units = append(units, unit)
+			}
+		}
+	}
 	units = append(units, InstalledCustomContainerUnits()...)
 	units = append(units, RegisteredQueueUnits()...)
 	units = append(units, RegisteredStripeUnits()...)
@@ -219,8 +278,34 @@ func StopUnitSet(skip ...string) []string {
 	})
 }
 
+// detectWorktrees is a seam so a test needs no git checkout.
+var detectWorktrees = gitpkg.DetectWorktrees
+
+// FrankenPHPWorktreeVersions lists the PHP versions a FrankenPHP site's worktrees
+// run on. They are served by the shared FPM containers on either runtime, since
+// FrankenPHP serves only the site itself.
+func FrankenPHPWorktreeVersions() []string {
+	reg, err := config.LoadSites()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, s := range reg.Sites {
+		if !s.IsFrankenPHP() || s.Ignored || s.Paused {
+			continue
+		}
+		worktrees, _ := detectWorktrees(s.Path, s.PrimaryDomain())
+		for _, wt := range worktrees {
+			if v := config.WorktreePHPVersion(wt.Path, s.PHPVersion); v != "" && !slices.Contains(out, v) {
+				out = append(out, v)
+			}
+		}
+	}
+	return out
+}
+
 // ActivePHPVersions returns the set of PHP versions actually in use by
-// non-ignored, non-paused sites, using live disk detection (.php-version file)
+// non-ignored, non-paused sites and their worktrees, using live disk detection (.php-version file)
 // with the stored registry value as fallback.
 func ActivePHPVersions() map[string]bool {
 	reg, err := config.LoadSites()
@@ -229,7 +314,7 @@ func ActivePHPVersions() map[string]bool {
 	}
 	active := make(map[string]bool)
 	for _, s := range reg.Sites {
-		if s.Ignored {
+		if s.Ignored || s.Paused {
 			continue
 		}
 		phpMin, phpMax := "", ""
@@ -242,9 +327,15 @@ func ActivePHPVersions() map[string]bool {
 				phpMin, phpMax = fw.PHP.Min, fw.PHP.Max
 			}
 		}
-		v := phpPkg.DetectVersionClamped(s.Path, phpMin, phpMax, s.PHPVersion)
+		v := phpPkg.DetectVersionKeeping(s.Path, phpMin, phpMax, s.PHPVersion)
 		if v != "" {
 			active[v] = true
+		}
+		worktrees, _ := gitpkg.DetectWorktrees(s.Path, s.PrimaryDomain())
+		for _, wt := range worktrees {
+			if wv := config.WorktreePHPVersion(wt.Path, ""); wv != "" {
+				active[wv] = true
+			}
 		}
 	}
 	return active

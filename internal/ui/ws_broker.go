@@ -114,6 +114,46 @@ func (b *wsBroker) broadcastTheme(id string) {
 	b.broadcast(wsMessage{Kinds: []string{"theme"}, Theme: payload})
 }
 
+// broadcastThemeList tells every open dashboard that the set of themes on offer
+// changed, so it refetches the list. It carries no payload: the colours behind
+// an id can change without the id doing so, which is what a desktop theme swap
+// looks like from here, and the list is one request away.
+func (b *wsBroker) broadcastThemeList() {
+	b.broadcast(wsMessage{Kinds: []string{"theme_list"}})
+}
+
+// broadcastPlugins tells every open dashboard the catalog was read again, so
+// its update badge and buttons follow even with notifications switched off.
+func (b *wsBroker) broadcastPlugins() {
+	b.broadcast(wsMessage{Kinds: []string{"plugins"}})
+}
+
+// broadcastSetup tells every open dashboard the first-run checklist moved on.
+// It carries no payload; the state is one settings request away.
+func (b *wsBroker) broadcastSetup() {
+	b.broadcast(wsMessage{Kinds: []string{"setup"}})
+}
+
+// broadcastStreamingOn tells every open dashboard to hide its private sites now,
+// from what it already holds, rather than after the snapshot rebuild that
+// follows. That rebuild is the source of truth; this only closes the gap.
+func (b *wsBroker) broadcastStreamingOn() {
+	b.broadcast(wsMessage{Kinds: []string{"streaming_on"}})
+}
+
+// broadcastNotificationHistory tells every open dashboard the bell's list
+// changed (read, cleared, or a page recorded a failure), so it loads it again.
+func (b *wsBroker) broadcastNotificationHistory() {
+	b.broadcast(wsMessage{Kinds: []string{"notification_history"}})
+}
+
+// broadcastNotifyTarget tells every open dashboard the notification sink may
+// have changed, so it asks again rather than keep raising popups of its own
+// beside a desktop app that now raises them.
+func (b *wsBroker) broadcastNotifyTarget() {
+	b.broadcast(wsMessage{Kinds: []string{"notify_target"}})
+}
+
 func (b *wsBroker) broadcast(msg wsMessage) {
 	b.mu.Lock()
 	var drop []chan wsMessage
@@ -152,18 +192,19 @@ func runSnapshotInvalidator() {
 		for _, k := range evt.Kinds {
 			switch k {
 			case eventbus.KindSites:
-				msg.Sites = snapshots.Sites()
+				msg.Sites = snapshots.sites.fresh()
 				// Worker health rides the same KindSites cycle: it's
 				// derived from the same unit-state cache, and the only
 				// signals that can change it (unit lifecycle ops, the
 				// periodic health-watcher) all publish KindSites.
-				msg.UnhealthyWorkers = snapshots.UnhealthyWorkers()
+				msg.UnhealthyWorkers = snapshots.unhealthy.fresh()
 			case eventbus.KindServices:
-				msg.Services = snapshots.Services()
+				msg.Services = snapshots.services.fresh()
 				notifyOnServiceUpdates(msg.Services)
 			case eventbus.KindStatus:
-				msg.Status = snapshots.Status()
+				msg.Status = snapshots.status.fresh()
 				notifyOnPHPBaseUpdates(msg.Status)
+				notifyOnNginxUpdate(msg.Status)
 				notifyOnToolUpdates(msg.Status)
 			case eventbus.KindDumpsStatus:
 				msg.DumpsStatus = buildDumpsStatusJSON()

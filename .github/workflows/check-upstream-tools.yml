@@ -1,13 +1,16 @@
 name: Check Upstream Tool Releases
 
-# Daily check of the host tools lerd pins (composer, fnm, mkcert). Where the
-# PHP image check auto-rebuilds artifacts, the pins live in tools.yaml, so a
-# stale pin becomes a bump PR; merging it publishes the new pins to every
-# install through the fetched manifest, no binary release needed.
+# Daily check of the host tools lerd pins in tools.yaml. Where the PHP image
+# check auto-rebuilds artifacts, the pins live in tools.yaml, so a stale pin
+# becomes a bump PR; merging it publishes the new pins to every install through
+# the fetched manifest, no binary release needed.
 on:
   schedule:
     - cron: '0 6 * * *'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   check:
@@ -16,41 +19,25 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Pins that carry digests (and sizes) are checked against them on
+      # download, so the script recomputes them for every version it moves.
       - name: Bump pinned tool versions
         env:
           GH_AUTH: ${{ github.token }}
         run: |
-          set -euo pipefail
-          FILE=internal/tools/tools.yaml
-
-          github_api() {
-            curl --fail --silent --show-error --location \
-              --header "Accept: application/vnd.github+json" \
-              --header "Authorization: Bearer $GH_AUTH" \
-              --header "X-GitHub-Api-Version: 2022-11-28" \
-              "$1"
-          }
-
-          FNM=$(github_api https://api.github.com/repos/Schniz/fnm/releases/latest | jq -er '.tag_name')
-          MKCERT=$(github_api https://api.github.com/repos/FiloSottile/mkcert/releases/latest | jq -er '.tag_name')
-          COMPOSER=$(curl -fsSL https://getcomposer.org/versions | jq -er '.stable[0].version')
-
-          for pair in "composer=${COMPOSER}" "fnm=${FNM}" "mkcert=${MKCERT}"; do
-            tool="${pair%%=*}" version="${pair#*=}"
-            yq -i ".tools.${tool}.version = \"${version}\"" "$FILE"
-          done
+          python3 .github/scripts/bump_tool_pins.py
           git diff --stat
 
       - name: Verify the pinned URLs resolve
         run: |
           set -euo pipefail
           FILE=internal/tools/tools.yaml
-          for tool in composer fnm mkcert; do
-            version=$(yq -r ".tools.${tool}.version" "$FILE")
-            url=$(yq -r ".tools.${tool}.url" "$FILE")
-            asset=$(yq -r ".tools.${tool}.assets.\"linux/amd64\" // \"\"" "$FILE")
+          for tool in $(yq -r '.tools | keys | .[]' "$FILE"); do
+            version=$(yq -r ".tools.\"${tool}\".version" "$FILE")
+            url=$(yq -r ".tools.\"${tool}\".url" "$FILE")
+            asset=$(yq -r ".tools.\"${tool}\".assets.\"linux/amd64\" // \"\"" "$FILE")
             asset="${asset//\{version\}/$version}"
             url="${url//\{version\}/$version}"
             url="${url//\{asset\}/$asset}"
@@ -61,13 +48,13 @@ jobs:
       - name: Open bump PR
         id: open_bump_pr
         continue-on-error: true
-        uses: peter-evans/create-pull-request@v6
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
           branch: chore/bump-tool-pins
           commit-message: 'chore: bump pinned host tool versions'
           title: 'chore: bump pinned host tool versions'
-          body: 'Automated bump of the pinned composer, fnm and mkcert versions in internal/tools/tools.yaml to the current upstream releases. The resolved download URLs were verified to exist before this PR was opened. Merging publishes the new pins to every install through the fetched manifest, and the embedded fallback ships with the next release.'
+          body: 'Automated bump of the host tool pins in internal/tools/tools.yaml to the current upstream releases. The resolved download URLs were verified to exist, and the digests and sizes of every bumped pin were recomputed from the downloaded files, before this PR was opened. Merging publishes the new pins to every install through the fetched manifest, and the embedded fallback ships with the next release.'
 
       - name: Warn when PR creation is blocked
         if: steps.open_bump_pr.outcome == 'failure'
-        run: echo "::warning::Automated PR creation is blocked by repository settings. The bump branch was still updated if changes were detected."
+        run: echo "::warning::Automated PR creation is blocked by repository settings."

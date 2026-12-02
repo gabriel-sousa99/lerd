@@ -21,7 +21,20 @@ import (
 func TestMain(m *testing.M) {
 	push.HTTPClient = &http.Client{Transport: discardPushTransport{}}
 	emitDesktopNotification = func(desktopnotify.Request) (uint32, error) { return 0, nil }
-	os.Exit(m.Run())
+	// Nor may a proxied dashboard test ping the developer's own idle watcher.
+	dashPing = func(string) {}
+	serviceKeepAlivePing = func(string) {}
+	wakeHoldPing = func(string) {}
+	// Securing a site generates a CA when none is there, and on macOS the
+	// default CAROOT ignores the XDG vars the tests redirect.
+	caroot, err := os.MkdirTemp("", "lerd-test-caroot-*")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("CAROOT", caroot)
+	code := m.Run()
+	os.RemoveAll(caroot)
+	os.Exit(code)
 }
 
 type discardPushTransport struct{}

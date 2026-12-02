@@ -34,8 +34,14 @@ func LogHint(unit string) string {
 // when neither artifact is on disk.
 func IsContainerUnit(unit string) bool {
 	switch unit {
-	case "lerd-dns", "lerd-watcher", "lerd-ui":
+	case "lerd-dns", "lerd-watcher", "lerd-supervisor", "lerd-ui":
 		return false
+	}
+	if _, err := os.Stat(filepath.Join(config.RunnerUnitDir(), unit+".service")); err == nil {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(config.ContainerUnitDir(), unit+".json")); err == nil {
+		return true
 	}
 	home, _ := os.UserHomeDir()
 	if plist, err := os.ReadFile(filepath.Join(home, "Library", "LaunchAgents", unit+".plist")); err == nil {

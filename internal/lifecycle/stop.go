@@ -6,6 +6,7 @@ import (
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
+	"github.com/gabriel-sousa99/lerd/internal/plugins"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 )
 
@@ -35,6 +36,14 @@ func Stop(runner ParallelRunner, skip ...string) error {
 	// requests through the Podman Machine socket (which can take 5s × N).
 	batchStopFn(units)
 
+	_ = runner(stopJobs(units))
+	plugins.Emit(plugins.EventLerdStopped, nil)
+	return nil
+}
+
+// stopJobs turns units into one stop job each, labelled without the lerd-
+// prefix the way the spinner lists them.
+func stopJobs(units []string) []Job {
 	jobs := make([]Job, len(units))
 	for i, u := range units {
 		unit := u
@@ -44,8 +53,7 @@ func Stop(runner ParallelRunner, skip ...string) error {
 			Run:   func(w io.Writer) error { return stopUnitFn(unit) },
 		}
 	}
-	_ = runner(jobs)
-	return nil
+	return jobs
 }
 
 // Quit is the full teardown behind `lerd quit`: everything Stop covers, then
@@ -57,6 +65,15 @@ func Quit(runner ParallelRunner, beforeMachineStop func(), skip ...string) error
 	if err := Stop(runner, skip...); err != nil {
 		return err
 	}
+	// Stop leaves worktree workers to the watcher, which brings them back on
+	// the next start; quit takes the watcher down too, so it stops them here.
+	// The ssh-agent is left up by Stop so its unlocked keys survive a restart;
+	// quit is the full teardown, so it goes too.
+	quitOnly := RegisteredWorktreeWorkerUnits()
+	if podman.QuadletInstalled(podman.SSHAgentUnit) {
+		quitOnly = append(quitOnly, podman.SSHAgentUnit)
+	}
+	_ = runner(stopJobs(quitOnly))
 	stopProcessUnits(QuitProcessUnits(skip...))
 	if beforeMachineStop != nil {
 		beforeMachineStop()
@@ -80,7 +97,9 @@ func ShutdownForLogout(runner ParallelRunner) error {
 		return err
 	}
 	stopPodmanMachineFn()
-	stopProcessUnits(QuitProcessUnits(podman.WatcherUnit))
+	// The watcher runs under lerd-supervisor on macOS, which launchd is
+	// already stopping, so it leaves its parent alone too.
+	stopProcessUnits(QuitProcessUnits(podman.WatcherUnit, "lerd-supervisor"))
 	return nil
 }
 
@@ -93,5 +112,14 @@ func stopProcessUnits(units []string) {
 		} else {
 			s.OK("")
 		}
+	}
+}
+
+// StopWorktreeWorkerUnits stops a worktree's worker units without removing
+// them. Removing a worktree calls it before git deletes the tree: a worker
+// still running writes into it (Vite's cache) and makes the removal fail.
+func StopWorktreeWorkerUnits(siteName, wtBase string) {
+	for _, u := range WorktreeWorkerUnits(siteName, wtBase) {
+		_ = stopUnitFn(u)
 	}
 }

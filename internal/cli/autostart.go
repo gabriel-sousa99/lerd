@@ -78,8 +78,9 @@ func newAutostartStatusCmd() *cobra.Command {
 
 func newAutostartEnableCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "enable",
-		Short: "Enable lerd autostart on login",
+		Use:     "enable",
+		Aliases: []string{"on"},
+		Short:   "Enable lerd autostart on login",
 		RunE: func(_ *cobra.Command, _ []string) error {
 			if err := ApplyAutostart(false); err != nil {
 				return fmt.Errorf("enabling autostart: %w", err)
@@ -93,8 +94,9 @@ func newAutostartEnableCmd() *cobra.Command {
 
 func newAutostartDisableCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "disable",
-		Short: "Disable lerd autostart on login",
+		Use:     "disable",
+		Aliases: []string{"off"},
+		Short:   "Disable lerd autostart on login",
 		RunE: func(_ *cobra.Command, _ []string) error {
 			if err := ApplyAutostart(true); err != nil {
 				return fmt.Errorf("disabling autostart: %w", err)
@@ -110,7 +112,7 @@ func newAutostartDisableCmd() *cobra.Command {
 // quadlet when autostart is enabled. Identical to what every embedded quadlet
 // ships with, so a strip-then-restore round-trip yields the same on-disk file
 // the install pass would have written.
-const quadletInstallBlock = "[Install]\nWantedBy=default.target\n"
+const quadletInstallBlock = podman.QuadletInstallBlock
 
 // ApplyAutostart writes the new flag to config.yaml, rewrites every
 // lerd-*.container quadlet on disk so its [Install] section is present
@@ -209,15 +211,4 @@ func rewriteQuadletsForAutostart(disabled bool) error {
 func listLerdQuadletFiles() []string {
 	entries, _ := filepath.Glob(filepath.Join(config.QuadletDir(), "lerd-*.container"))
 	return entries
-}
-
-// listLerdQuadlets returns the generated unit names (lerd-<name>) for
-// every quadlet currently installed.
-func listLerdQuadlets() []string {
-	files := listLerdQuadletFiles()
-	out := make([]string, 0, len(files))
-	for _, f := range files {
-		out = append(out, strings.TrimSuffix(filepath.Base(f), ".container"))
-	}
-	return out
 }

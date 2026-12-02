@@ -35,6 +35,34 @@ describe('services store', () => {
     expect(urls[0]).toContain('/api/image-estimate');
   });
 
+  // The bulk update is confirmed once up front, so it must not stop on a
+  // download prompt per service, and one failure must not abort the rest.
+  it('updateServices updates each service in turn and reports every result', async () => {
+    const urls: string[] = [];
+    globalThis.fetch = vi.fn(async (url: unknown) => {
+      const u = String(url);
+      urls.push(u);
+      if (u.includes('/api/services/mysql/update')) {
+        return new Response('{"phase":"error","error":"pull failed"}\n', { status: 200 });
+      }
+      if (u.includes('/update')) return new Response('{"phase":"done"}\n', { status: 200 });
+      return new Response('[]', { status: 200 });
+    }) as unknown as typeof fetch;
+    const { updateServices } = await import('./services');
+
+    const seen: string[] = [];
+    const results = await updateServices(['mysql', 'mailpit'], (r) => seen.push(r.name));
+
+    expect(results).toEqual([
+      { name: 'mysql', ok: false, error: 'pull failed' },
+      { name: 'mailpit', ok: true }
+    ]);
+    expect(seen).toEqual(['mysql', 'mailpit']);
+    expect(urls.some((u) => u.includes('/api/image-estimate'))).toBe(false);
+    const updates = urls.filter((u) => u.endsWith('/update'));
+    expect(updates).toEqual(['/api/services/mysql/update', '/api/services/mailpit/update']);
+  });
+
   it('splits services into core and worker groups', async () => {
     const { services, coreServices, workerGroups } = await import('./services');
     services.set([
@@ -104,6 +132,27 @@ describe('services store', () => {
     expect(calls[0][1]?.method).toBe('POST');
     // Second call should be the reload
     expect(calls.some((c) => c[0] === '/api/services')).toBe(true);
+  });
+
+  // A first start of a built-in fetches its image, so it asks like every other
+  // path that downloads, and a decline sends no start at all.
+  it('serviceAction start asks before downloading and stops on a decline', async () => {
+    const urls: string[] = [];
+    globalThis.fetch = vi.fn(async (url: unknown) => {
+      urls.push(String(url));
+      return new Response(JSON.stringify({ image: 'axllent/mailpit:latest', bytes: 4096, local: false }), {
+        status: 200
+      });
+    }) as unknown as typeof fetch;
+    const { serviceAction } = await import('./services');
+    const { downloadConfirm, answerDownloadConfirm } = await import('./downloadConfirm');
+
+    const pending = serviceAction('mailpit', 'start');
+    await vi.waitFor(() => expect(get(downloadConfirm).open).toBe(true));
+    answerDownloadConfirm(false);
+
+    expect(await pending).toBe(false);
+    expect(urls).toEqual(['/api/image-estimate?service=mailpit&action=start']);
   });
 
   it('setServiceShim POSTs the tool decision and reloads', async () => {
@@ -330,12 +379,26 @@ describe('services store', () => {
     expect(r.ok).toBe(true);
   });
 
-  it('serviceLabel handles overrides, versioned names, and fallbacks', async () => {
-    const { serviceLabel } = await import('./services');
-    expect(serviceLabel('mysql')).toBe('MySQL');
+  it('serviceLabel takes the label a definition carries, else capitalizes', async () => {
+    const { serviceLabel, services } = await import('./services');
+    const { definitionLabels } = await import('$lib/serviceLabels.svelte');
+    services.set([{ name: 'mysql-5-7', label: 'MySQL', status: 'active', site_count: 0 }]);
+    definitionLabels.presets = { rabbitmq: 'RabbitMQ' };
     expect(serviceLabel('mysql-5-7')).toBe('MySQL');
-    expect(serviceLabel('stripe-mock')).toBe('Stripe Mock');
+    expect(serviceLabel('rabbitmq')).toBe('RabbitMQ');
+    expect(serviceLabel('mariadb-11-8')).toBe('Mariadb');
     expect(serviceLabel('custom-thing')).toBe('Custom Thing');
+    services.set([]);
+    definitionLabels.presets = {};
+  });
+
+  it('serviceLabel falls back to the known names when a definition carries no label', async () => {
+    const { serviceLabel, services } = await import('./services');
+    services.set([{ name: 'mysql', status: 'active', site_count: 0 }]);
+    expect(serviceLabel('mysql')).toBe('MySQL');
+    expect(serviceLabel('postgres-16')).toBe('PostgreSQL');
+    expect(serviceLabel('rustfs')).toBe('RustFS');
+    services.set([]);
   });
 
   it('detailLabel names worker roles', async () => {

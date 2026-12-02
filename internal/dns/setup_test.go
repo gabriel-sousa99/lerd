@@ -5,11 +5,13 @@ package dns
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
 )
 
@@ -138,9 +140,14 @@ func TestWriteDnsmasqConfig_withUpstreams(t *testing.T) {
 	assertContains(t, content, "address=/.test/127.0.0.1")
 }
 
-func TestWriteDnsmasqConfig_noUpstreamsFallsBackToPasta(t *testing.T) {
-	// Pin the TLD: the fork defaults to .localhost, and these assert dnsmasq rendering, not the default.
-	writeGlobalConfig(t, "dns:\n  enabled: true\n  tld: test\n")
+func TestWriteDnsmasqConfig_noUpstreamsForwardsNothing(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	cfg := config.GlobalConfig{}
+	cfg.DNS.Enabled = true
+	cfg.DNS.TLD = "test"
+	if err := config.SaveGlobal(&cfg); err != nil {
+		t.Fatal(err)
+	}
 
 	dir := t.TempDir()
 	fakeResolv := writeTempFile(t, "nameserver 127.0.0.53\n")
@@ -161,8 +168,9 @@ func TestWriteDnsmasqConfig_noUpstreamsFallsBackToPasta(t *testing.T) {
 	assertContains(t, content, "port=5300")
 	assertContains(t, content, "address=/.test/127.0.0.1")
 	assertContains(t, content, "address=/.test/::1")
-	assertContains(t, content, "no-resolv")
-	assertContains(t, content, "server="+pastaDefaultForwarder)
+	if strings.Contains(content, "server=") {
+		t.Errorf("with no usable nameserver lerd-dns must not forward to pasta's address, which only exists inside a container:\n%s", content)
+	}
 	if strings.Contains(content, "listen-address") {
 		t.Errorf("dnsmasq must not restrict listen-address (rootlessport forwards via container netif, not loopback), got:\n%s", content)
 	}
@@ -355,8 +363,6 @@ func TestWriteDnsmasqConfigFor_customTarget(t *testing.T) {
 	}
 	content := readFile(t, filepath.Join(dir, "lerd.conf"))
 	assertContains(t, content, "address=/.test/10.0.0.5")
-	assertContains(t, content, "no-resolv")
-	assertContains(t, content, "server="+pastaDefaultForwarder)
 }
 
 func TestWriteDnsmasqConfigFor_emptyTargetDefaults(t *testing.T) {
@@ -1034,4 +1040,145 @@ func TestLinuxSudoers_grantsEveryPrivilegedCommandTheCodeRuns(t *testing.T) {
 func TestMain(m *testing.M) {
 	HostOwnsResolver = func() bool { return false }
 	os.Exit(m.Run())
+}
+
+// resolvectl ships with systemd whether or not resolved runs it, so on a host
+// where NetworkManager owns resolv.conf the teardown's revert and DNS push
+// reach for a service that is not there and fail with "Could not activate
+// remote peer org.freedesktop.resolve1". Nothing is actually wrong, but an
+// uninstall that prints two red lines reads as a broken one.
+func TestResolvedInterfacesToRevert_EmptyWithoutResolved(t *testing.T) {
+	orig := isSystemdResolvedActive
+	t.Cleanup(func() { isSystemdResolvedActive = orig })
+
+	isSystemdResolvedActive = func() bool { return false }
+	if got := resolvedInterfacesToRevert(); got != nil {
+		t.Errorf("interfaces = %v, want none: there is no resolved to revert them in", got)
+	}
+}
+
+// The DNS push after the NetworkManager restart is resolved's too, so it has
+// to be gated the same way.
+func TestTeardown_pushesDNSOnlyWhereResolvedRuns(t *testing.T) {
+	src, err := os.ReadFile("setup.go")
+	if err != nil {
+		t.Fatalf("reading setup.go: %v", err)
+	}
+	_, teardown, found := strings.Cut(string(src), "func Teardown()")
+	if !found {
+		t.Fatal("Teardown not found in setup.go")
+	}
+	if !strings.Contains(teardown, `iface := defaultInterface(); iface != "" && isSystemdResolvedActive()`) {
+		t.Error("the resolvectl dns push must be gated on resolved running, or it fails loudly on a NetworkManager host")
+	}
+	if !strings.Contains(teardown, "resolvedInterfacesToRevert()") {
+		t.Error("the revert loop must go through the resolved-gated lister")
+	}
+}
+
+// lerd-dns runs on the host, so a local resolver on loopback is a usable
+// upstream for it, unlike for the container network. systemd-resolved's stubs
+// are not: resolved routes queries back to lerd-dns, so forwarding there loops.
+func TestHostUpstreamDNS_keepsLocalResolversButNotResolvedStubs(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	resolv := writeTempFile(t, "nameserver 127.0.0.1\nnameserver 127.0.0.53\nnameserver 127.0.0.54\nnameserver 192.168.1.1\n")
+	origPaths, origNmcli := resolvPaths, nmcliDNSFunc
+	resolvPaths = []string{resolv}
+	nmcliDNSFunc = func() []string { return nil }
+	defer func() { resolvPaths = origPaths; nmcliDNSFunc = origNmcli }()
+
+	assertSliceEqual(t, hostUpstreamDNS(), []string{"127.0.0.1", "192.168.1.1"})
+	assertSliceEqual(t, readUpstreamDNS(), []string{"192.168.1.1"})
+}
+
+// runDispatcher runs the hook for an "up" on wlan0 against stub commands, with
+// ss reporting listen as its output, and returns what resolvectl was asked.
+func runDispatcher(t *testing.T, listen string) string {
+	return runDispatcherOn(t, "wlan0", "wifi", "", listen)
+}
+
+// runDispatcherOn is runDispatcher for any link, with nmcli reporting nmType and
+// ip reporting route as the link's default route.
+func runDispatcherOn(t *testing.T, iface, nmType, route, listen string) string {
+	t.Helper()
+	bin := t.TempDir()
+	log := filepath.Join(bin, "resolvectl.log")
+	stubs := map[string]string{
+		"ss":         "printf '%s' \"$LISTEN\"",
+		"resolvectl": "echo \"$*\" >> " + log,
+		"nmcli":      `case "$*" in *GENERAL.TYPE*) echo "` + nmType + `" ;; *) echo 192.168.1.1 ;; esac`,
+		"ip":         `echo "` + route + `"`,
+		"runuser":    "exit 1",
+	}
+	for name, body := range stubs {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := filepath.Join(bin, "99-lerd-dns")
+	if err := os.WriteFile(script, []byte(nmDispatcherScriptFor("test")), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/bin/sh", script, iface, "up")
+	cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "LISTEN=" + listen}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("dispatcher failed: %v\n%s", err, out)
+	}
+	got, _ := os.ReadFile(log)
+	return string(got)
+}
+
+// A dead 127.0.0.1:5300 first on the uplink with ~. is where resolved fails
+// over to after one dropped upstream query, and every lookup stalls from then on.
+func TestNMDispatcherScript_leavesUplinkAloneWhenLerdDNSIsDown(t *testing.T) {
+	if got := runDispatcher(t, ""); got != "" {
+		t.Errorf("with nothing on :5300 the hook must not touch the uplink, got:\n%s", got)
+	}
+}
+
+func TestNMDispatcherScript_routesUplinkWhenLerdDNSIsServing(t *testing.T) {
+	got := runDispatcher(t, "UNCONN 0 0 127.0.0.1:5300 0.0.0.0:*\n")
+	assertContains(t, got, "dns wlan0 127.0.0.1:5300 192.168.1.1")
+	assertContains(t, got, "domain wlan0 ~test ~.")
+}
+
+func TestNMDispatcherScript_routesUplinkOnlyForLoopbackReachableListeners(t *testing.T) {
+	cases := map[string]bool{
+		"127.0.0.1:5300":    true,
+		"0.0.0.0:5300":      true,
+		"*:5300":            true,
+		"[::]:5300":         true,
+		"[::1]:5300":        false,
+		"192.168.1.20:5300": false,
+		"127.0.0.1:53000":   false,
+	}
+	for addr, want := range cases {
+		got := runDispatcher(t, "UNCONN 0 0 "+addr+" 0.0.0.0:*\n") != ""
+		if got != want {
+			t.Errorf("listener on %s: routed=%v, want %v", addr, got, want)
+		}
+	}
+}
+
+// The catch-all route belongs on the uplink only. On tailscale0 it raced
+// tailscaled and sent all internet DNS to 100.100.100.100. Issue #2413.
+func TestNMDispatcherScript_routesOnlyTheUplink(t *testing.T) {
+	cases := []struct {
+		iface, nmType, route string
+		routed               bool
+	}{
+		{"wlp2s0", "wifi", "", true},
+		{"enp3s0", "ethernet", "", true},
+		{"br0", "bridge", "default via 192.0.2.1 dev br0", true},
+		{"tailscale0", "tun", "", false},
+		{"wg0", "wireguard", "", false},
+		{"docker0", "bridge", "", false},
+		{"virbr0", "bridge", "", false},
+	}
+	for _, c := range cases {
+		got := runDispatcherOn(t, c.iface, c.nmType, c.route, "UNCONN 0 0 127.0.0.1:5300 0.0.0.0:*\n")
+		if routed := strings.Contains(got, "domain "+c.iface+" ~test ~."); routed != c.routed {
+			t.Errorf("%s (%s): routed=%v, want %v; resolvectl calls:\n%s", c.iface, c.nmType, routed, c.routed, got)
+		}
+	}
 }

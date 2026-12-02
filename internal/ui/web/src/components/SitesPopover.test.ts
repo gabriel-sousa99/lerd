@@ -1,5 +1,5 @@
-import { render, screen, fireEvent } from '@testing-library/svelte';
-import { describe, it, expect, beforeEach } from 'vitest';
+import { render, screen, fireEvent, within } from '@testing-library/svelte';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import SitesPopover from './SitesPopover.svelte';
 import { sites } from '$stores/sites';
 import { frameworkMarks } from '$stores/frameworkMarks';
@@ -58,5 +58,48 @@ describe('SitesPopover', () => {
 
     expect(location.hash).toBe('#sites/running.test');
     expect(screen.queryByText('running.test')).not.toBeInTheDocument();
+  });
+
+  // A pinned site keeps the service awake, so the control says so and the
+  // list points at which site does it.
+  it('marks the pinned sites when asked to', async () => {
+    sites.set([{ domain: 'pinned.test', pinned: true }, { domain: 'plain.test' }]);
+    const { container } = render(SitesPopover, { props: { domains: ['pinned.test', 'plain.test'], showPinned: true } });
+    expect(container.querySelector('[data-testid="sites-coffee"]')).toBeTruthy();
+    await fireEvent.click(screen.getByLabelText('2 sites'));
+    const cups = screen.getAllByRole('img', { name: 'Pinned, never idle-suspended' });
+    expect(cups).toHaveLength(1);
+    expect(screen.getByText('pinned.test').parentElement).toContainElement(cups[0]);
+  });
+
+  // The same cup the site's own page shows: green, gray once paused, and
+  // explained by lerd's tooltip on hover.
+  it('draws the pinned cup the way the site page does', async () => {
+    sites.set([{ domain: 'pinned.test', pinned: true }, { domain: 'asleep.test', pinned: true, paused: true }]);
+    render(SitesPopover, { props: { domains: ['pinned.test', 'asleep.test'], showPinned: true } });
+    await fireEvent.click(screen.getByLabelText('2 sites'));
+    const cup = (domain: string) => within(screen.getByText(domain).parentElement!).getByRole('img');
+    expect(cup('pinned.test')).not.toHaveAttribute('title');
+    expect(cup('pinned.test')).toHaveClass('text-emerald-500');
+    expect(cup('asleep.test')).toHaveClass('text-gray-400');
+    cup('pinned.test').dispatchEvent(new MouseEvent('mouseenter'));
+    expect(document.querySelector('[role="tooltip"]')?.textContent).toBe('Pinned, never idle-suspended');
+    cup('pinned.test').dispatchEvent(new MouseEvent('mouseleave'));
+  });
+
+  it('leaves pins unmarked by default', () => {
+    sites.set([{ domain: 'pinned.test', pinned: true }]);
+    const { container } = render(SitesPopover, { props: { domains: ['pinned.test'] } });
+    expect(container.querySelector('[data-testid="sites-coffee"]')).toBeNull();
+  });
+
+  it('joins an add button to the count, and keeps it with no sites yet', async () => {
+    const onadd = vi.fn();
+    const { rerender } = render(SitesPopover, { props: { domains: ['running.test'], onadd, addLabel: 'Use on a site' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Use on a site' }));
+    expect(onadd).toHaveBeenCalledOnce();
+    await rerender({ domains: [], onadd, addLabel: 'Use on a site' });
+    expect(screen.getByRole('button', { name: 'Use on a site' })).toBeTruthy();
+    expect(screen.queryByText('0')).toBeNull();
   });
 });

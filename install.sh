@@ -31,10 +31,20 @@ BINARY="lerd"
 # with native desktop notifications), distributed as a Flatpak. Overridable so
 # the ref URL can move.
 DESKTOP_INSTALL_CMD="${LERD_DESKTOP_INSTALL_CMD:-flatpak install --user https://lerd.sh/lerd.flatpakref}"
+DESKTOP_APP_ID="sh.lerd.Desktop"
+# On macOS the app ships as a notarized DMG from lerd-desktop's releases, signed
+# by this team. Overridable so tests and mirrors can point elsewhere.
+DESKTOP_DMG_BASE="${LERD_DESKTOP_DMG_BASE:-https://github.com/lerd-env/lerd-desktop/releases/latest/download}"
+DESKTOP_TEAM_ID="ZY476R7D97"
+MACOS_APPS_DIR="${LERD_MACOS_APPS_DIR:-/Applications}"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+# On Omarchy the Glance bar plugin shows lerd's state, so it replaces the tray.
+OMARCHY_PLUGIN_REPO="https://github.com/lerd-env/lerd-omarchy-glance"
+OMARCHY_PLUGIN_ID="sh.lerd.glance"
+OMARCHY_PLUGINS_DIR="$HOME/.config/omarchy/plugins"
+OMARCHY_SYSTEM_PATH="/usr/share/omarchy"
 INSTALL_DIR="${LERD_INSTALL_DIR:-$HOME/.local/bin}"
 LERD_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/lerd"
-LERD_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/lerd"
-LERD_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/lerd"
 # Set by --beta: install and update from the newest release including
 # prereleases, rather than from the stable line alone.
 BETA=0
@@ -61,6 +71,8 @@ have_tty() { ( : >/dev/tty ) 2>/dev/null; }
 # _ans is seeded because `set -u` is on and a read that never ran leaves it
 # unset, which aborts the script instead of declining the question.
 ask()     { local _ans=""; echo -en "  ${BOLD}?${RESET}  $* [y/N] "; read -r _ans 2>/dev/null </dev/tty || true; [[ "$_ans" =~ ^[Yy]$ ]]; }
+ask_yes() { local _ans=""; echo -en "  ${BOLD}?${RESET}  $* [Y/n] "; read -r _ans 2>/dev/null </dev/tty || true; default_yes "$_ans"; }
+default_yes() { [[ -z "$1" || "$1" =~ ^[Yy]([Ee][Ss])?$ ]]; }
 star_note() {
   echo ""
   echo -e "  ${CYAN}★${RESET}  If lerd is useful to you, a GitHub star helps others find it:"
@@ -136,7 +148,7 @@ distro_family() {
 MISSING_PKGS=()
 
 # DNS mode chosen by the user before prerequisites are checked. "managed" runs
-# lerd's dnsmasq + mkcert so sites resolve at https://<name>.test with trusted
+# lerd's DNS server and local CA so sites resolve at https://<name>.test with trusted
 # certs; "localhost" skips all of that and serves http://<name>.localhost over
 # plain HTTP. The choice is passed straight to `lerd install --dns` so the
 # prompt isn't shown twice, and it lets us skip the HTTPS-only packages
@@ -160,9 +172,11 @@ saved_dns_mode() {
 # should_pass_dns_mode reports whether `lerd install` should be told the mode.
 # Only a first install names it: the binary settles the question once and
 # honours the saved choice on every run after that, and --dns is the one input
-# that overrides it. The argument is the version already installed, if any.
+# that overrides it. The arguments are the version already installed and the
+# saved mode, either of which may be empty: an uninstall that kept its data
+# leaves no binary but still has the choice on record.
 should_pass_dns_mode() {
-  [ -z "${1:-}" ]
+  [ -z "${1:-}" ] && [ -z "${2:-}" ]
 }
 
 ask_dns_mode() {
@@ -171,7 +185,7 @@ ask_dns_mode() {
   echo "  lerd can manage local DNS so sites resolve at https://<name>.test with"
   echo "  trusted certificates, or stay out of the way and serve them at"
   echo "  http://<name>.localhost over plain HTTP. The .localhost mode needs no"
-  echo "  dnsmasq, no mkcert, and no extra packages."
+  echo "  DNS server, no local CA, and no extra packages."
   echo ""
   echo -en "  ${BOLD}?${RESET}  Let lerd manage DNS for .test sites with HTTPS? [Y/n] "
   read -r _ans 2>/dev/null </dev/tty || true
@@ -180,6 +194,44 @@ ask_dns_mode() {
     info "Using *.localhost over HTTP, no certificates or extra packages required"
   else
     DNS_MODE="managed"
+  fi
+}
+
+# PHP runtime chosen on a first macOS install. Applied after `lerd install`
+# through `lerd php:runtime`, the same switch the dashboard runs.
+PHP_RUNTIME="container"
+
+ask_php_runtime() {
+  header "PHP runtime"
+  echo "  PHP can run in containers inside the Podman VM, the default, or"
+  echo "  natively on your Mac, which skips the VM's file sharing and is"
+  echo "  markedly faster under load. Native needs PHP 8.1 or newer. Switch"
+  echo "  any time with 'lerd php:runtime'."
+  echo ""
+  if ask "Run PHP natively on your Mac instead of in containers?"; then
+    PHP_RUNTIME="native"
+  else
+    PHP_RUNTIME="container"
+  fi
+}
+
+# apply_php_runtime moves a fresh install to the runtime chosen above. A failed
+# switch can leave native saved with nothing serving it, so it is switched back
+# to containers, and the install that already finished only warns.
+apply_php_runtime() {
+  [ "$PHP_RUNTIME" = "native" ] || return 0
+  header "PHP runtime"
+  local rc=0
+  if have_tty; then
+    "${INSTALL_DIR}/${BINARY}" php:runtime native </dev/tty || rc=$?
+  else
+    "${INSTALL_DIR}/${BINARY}" php:runtime native || rc=$?
+  fi
+  [ "$rc" -eq 0 ] && return 0
+  if "${INSTALL_DIR}/${BINARY}" php:runtime container; then
+    warn "Could not switch to native PHP, sites stay on containers. Retry with: lerd php:runtime native"
+  else
+    warn "Could not switch to native PHP or back. Run: lerd php:runtime container"
   fi
 }
 
@@ -209,6 +261,10 @@ check_dns_resolver() {
     success "NetworkManager running"
   elif systemctl is-active --quiet systemd-resolved 2>/dev/null; then
     success "systemd-resolved running"
+  elif is_wsl; then
+    # WSL resolves through systemd-resolved, never NetworkManager, and lerd install
+    # installs or starts it at the point it can keep the distro's DNS working.
+    info "systemd-resolved not running yet (lerd install sets it up on WSL)"
   else
     warn "No supported DNS resolver running (need NetworkManager or systemd-resolved)"
     MISSING_PKGS+=("networkmanager")
@@ -257,7 +313,7 @@ check_nm_dnsmasq() {
 
 check_certutil() {
   if command -v certutil &>/dev/null; then
-    success "certutil found (needed for mkcert CA trust in browsers)"
+    success "certutil found (needed for the lerd CA to be trusted in browsers)"
     return
   fi
   local family; family="$(distro_family)"
@@ -273,12 +329,12 @@ check_certutil() {
     # nss-tools can't be layered inline (rpm-ostree needs a reboot), so don't
     # queue it for the package installer, which would die or fail on ostree.
     # Guide instead, and leave localhost as the no-package alternative.
-    warn "certutil not found — mkcert can't trust HTTPS certs in Chrome/Firefox on this atomic image"
+    warn "certutil not found — lerd can't trust HTTPS certs in Chrome/Firefox on this atomic image"
     info "For browser trust: rpm-ostree install $pkg, reboot, then run 'lerd dns:repair'"
     info "Or re-run and choose localhost DNS to serve plain http with no certificates"
     return
   fi
-  warn "certutil not found — mkcert won't be able to trust HTTPS certs in Chrome/Firefox"
+  warn "certutil not found — lerd won't be able to trust HTTPS certs in Chrome/Firefox"
   MISSING_PKGS+=("$pkg")
 }
 
@@ -302,7 +358,7 @@ check_prerequisites() {
 }
 
 # macOS needs only the podman CLI on PATH; `lerd install` brings the Podman
-# machine up itself, and mkcert/DNS/launchd are all handled inside the binary.
+# machine up itself, and the CA, DNS and launchd are all handled inside the binary.
 # Missing packages are installed via Homebrew (no sudo, unlike the Linux path).
 check_prerequisites_macos() {
   header "Checking prerequisites"
@@ -325,7 +381,6 @@ check_prerequisites_linux() {
   header "Checking prerequisites"
 
   check_cmd podman podman "container runtime"
-  check_cmd unzip unzip "needed to extract fnm"
   check_dns_resolver
   check_systemd_user
   check_podman_rootless
@@ -626,26 +681,6 @@ add_to_path() {
   warn "Reload your shell or run: source $rc"
 }
 
-remove_from_path() {
-  local rc; rc="$(detect_shell_rc)"
-  if [ ! -f "$rc" ]; then return; fi
-
-  # Remove the block: marker line + the next line. {N;d;} is POSIX and works on
-  # both GNU and BSD/macOS sed, unlike the GNU-only `,+1` relative address.
-  if grep -q "$SHELL_MARKER" "$rc" 2>/dev/null; then
-    sed -i.bak -e "/^${SHELL_MARKER}/{N;d;}" "$rc" && rm -f "${rc}.bak"
-    info "Removed PATH entry from $rc"
-  fi
-
-  # lerd puts its own bin dir on PATH from inside the binary, unmarked, and only
-  # `lerd uninstall` ever took that line out. Removing the binary here leaves it
-  # pointing at a directory that is about to be deleted, so it goes too.
-  if grep -q "${LERD_DATA_DIR}/bin" "$rc" 2>/dev/null; then
-    sed -i.bak -e "\#^export PATH=\"${LERD_DATA_DIR}/bin:\$PATH\"\$#d" "$rc" && rm -f "${rc}.bak"
-    info "Removed the lerd bin entry from $rc"
-  fi
-}
-
 # ── Install ──────────────────────────────────────────────────────────────────
 cmd_install() {
   local local_binary="${1:-}"
@@ -660,14 +695,18 @@ cmd_install() {
     [ -f "$local_binary" ] || die "File not found: $local_binary"
   fi
 
-  # Only a first install asks. A machine that already has lerd keeps the mode it
-  # settled on, read back here so the prerequisite check knows whether this run
-  # needs certutil, and left to the binary rather than forced with --dns.
-  if [ -z "$was_installed" ]; then
+  # Only a first install asks. A machine that already has lerd, or kept its
+  # config through an uninstall, keeps the mode it settled on, read back here so
+  # the prerequisite check knows whether this run needs certutil, and left to the
+  # binary rather than forced with --dns.
+  local saved_mode; saved_mode="$(saved_dns_mode)"
+  if should_pass_dns_mode "$was_installed" "$saved_mode"; then
     ask_dns_mode
+    if [ "$(uname -s)" = "Darwin" ]; then
+      ask_php_runtime
+    fi
   else
-    DNS_MODE="$(saved_dns_mode)"
-    DNS_MODE="${DNS_MODE:-managed}"
+    DNS_MODE="${saved_mode:-managed}"
   fi
   check_prerequisites
 
@@ -706,11 +745,23 @@ cmd_install() {
     download_binary "$version" "$arch" "$tmpdir"
     install -m 755 "${tmpdir}/lerd" "${INSTALL_DIR}/${BINARY}"
     [ -f "${tmpdir}/lerd-tray" ] && install -m 755 "${tmpdir}/lerd-tray" "${INSTALL_DIR}/lerd-tray"
+    if is_wsl && [ -f "${tmpdir}/lerd.exe" ]; then install -m 755 "${tmpdir}/lerd.exe" "${INSTALL_DIR}/lerd.exe"; fi
     rm -rf "$tmpdir"
     success "Installed lerd v${version} (Oracle Edition) → ${INSTALL_DIR}/${BINARY}"
   fi
 
   add_to_path
+
+  # Offer the desktop app on a fresh install. Asked before `lerd install` so the
+  # launcher it writes already knows the app is there: on Linux it names itself
+  # to match, on macOS it steps aside. Not on WSL: the Flatpak cannot run there.
+  if [ -z "$was_installed" ] && have_tty; then
+    if [ "$(uname -s)" = "Darwin" ]; then
+      offer_desktop_app_macos
+    elif [ "$(uname -s)" = "Linux" ] && ! is_wsl; then
+      offer_desktop_app
+    fi
+  fi
 
   echo ""
   info "Running 'lerd install' to complete setup ..."
@@ -721,7 +772,7 @@ cmd_install() {
   # The +expansion keeps an empty array from tripping set -u on the bash 3.2
   # macOS still ships.
   local dns_args=()
-  if should_pass_dns_mode "$was_installed"; then
+  if should_pass_dns_mode "$was_installed" "$saved_mode"; then
     dns_args=(--dns "$DNS_MODE")
   fi
   if have_tty; then
@@ -730,33 +781,165 @@ cmd_install() {
     "${INSTALL_DIR}/${BINARY}" install ${dns_args[@]+"${dns_args[@]}"}
   fi
 
-  # Offer the desktop app on a fresh Linux install. Its own installer does the
-  # download; here we only record the notification sink the user prefers.
-  if [ -z "$was_installed" ] && [ "$(uname -s)" = "Linux" ] && have_tty; then
-    offer_desktop_app
+  apply_php_runtime
+
+  # Only a fresh install, so an update never re-adds a plugin the user removed.
+  if [ -z "$was_installed" ] && [ "$(uname -s)" = "Linux" ]; then
+    setup_omarchy
   fi
 
   star_note
 }
 
-# offer_desktop_app asks whether to use the Lerd desktop app (which delivers
-# native desktop notifications) or stay on the browser, records the choice via
-# `lerd notify target`, and always prints the command to install the app.
+# omarchy_path_default points OMARCHY_PATH at the packaged install when the
+# shell running us never set it. Only Omarchy's interactive bashrc exports it,
+# and its plugin commands refuse to run without it.
+omarchy_path_default() {
+  [ -n "${OMARCHY_PATH:-}" ] && return 0
+  [ -d "$OMARCHY_SYSTEM_PATH" ] && export OMARCHY_PATH="$OMARCHY_SYSTEM_PATH"
+  return 0
+}
+
+# setup_omarchy swaps the tray for the Glance bar plugin on Omarchy, whose bar
+# already has a place for lerd's state. Off Omarchy it does nothing.
+setup_omarchy() {
+  command -v omarchy-plugin-add &>/dev/null || return 0
+  omarchy_path_default
+  header "Omarchy"
+  "${INSTALL_DIR}/${BINARY}" tray off >/dev/null 2>&1 || true
+  success "System tray off, the Omarchy bar shows Lerd instead"
+  # omarchy-plugin-add refuses an id already on disk, and a plugin the user
+  # disabled stays disabled.
+  if [ -d "$OMARCHY_PLUGINS_DIR/${OMARCHY_PLUGIN_ID}" ]; then
+    success "Lerd Glance plugin already installed"
+  elif omarchy-plugin-add "$OMARCHY_PLUGIN_REPO" --enable --yes; then
+    success "Lerd Glance plugin added to the bar"
+  else
+    warn "Could not add the Lerd Glance plugin. Add it later with:"
+    echo -e "     ${CYAN}omarchy-plugin-add ${OMARCHY_PLUGIN_REPO} --enable --yes${RESET}"
+  fi
+}
+
+# Overridable so the tests can point the WSL check at a fixture.
+OSRELEASE_FILE="${OSRELEASE_FILE:-/proc/sys/kernel/osrelease}"
+
+# is_wsl reports a WSL distro: its kernel release names Microsoft.
+is_wsl() {
+  grep -qi microsoft "$OSRELEASE_FILE" 2>/dev/null
+}
+
+# offer_desktop_app installs the Lerd desktop app when flatpak is there and the
+# user wants it, which also selects native notifications, and only selects them
+# when the app is already installed. Otherwise it asks
+# whether notifications go native or stay in the browser.
 offer_desktop_app() {
   header "Desktop app"
-  info "Lerd has a desktop app: a dedicated window with native desktop notifications,"
-  info "no browser tab needed. The app installs separately with one command."
-  echo ""
-  if ask "Use the Lerd desktop app? (choose native notifications)"; then
+  if command -v flatpak >/dev/null 2>&1 && flatpak info "$DESKTOP_APP_ID" >/dev/null 2>&1; then
+    "${INSTALL_DIR}/${BINARY}" notify target native >/dev/null 2>&1 || true
+    success "Lerd desktop app found, native desktop notifications enabled"
+    return 0
+  fi
+  if command -v flatpak >/dev/null 2>&1; then
+    info "Lerd has a desktop app: a dedicated window with native desktop notifications,"
+    info "no browser tab needed."
+    echo ""
+    if ask_yes "Install the Lerd desktop app?"; then
+      # Split on purpose, the command is overridable as one string. stdin is the
+      # piped script under curl|bash, so flatpak must never read it.
+      # shellcheck disable=SC2086
+      if $DESKTOP_INSTALL_CMD -y </dev/null; then
+        "${INSTALL_DIR}/${BINARY}" notify target native >/dev/null 2>&1 || true
+        success "Lerd desktop app installed, native desktop notifications enabled"
+        return 0
+      fi
+      warn "Could not install the desktop app."
+    fi
+    info "Install it anytime with:"
+    echo -e "     ${CYAN}${DESKTOP_INSTALL_CMD}${RESET}"
+    echo ""
+  fi
+  if ask_yes "Use native desktop notifications?"; then
     "${INSTALL_DIR}/${BINARY}" notify target native >/dev/null 2>&1 || true
     success "Native desktop notifications enabled"
-    info "Install the desktop app with:"
   else
     "${INSTALL_DIR}/${BINARY}" notify target browser >/dev/null 2>&1 || true
     success "Using browser notifications"
-    info "Prefer a dedicated app later? Install it anytime with:"
   fi
-  echo -e "     ${CYAN}${DESKTOP_INSTALL_CMD}${RESET}"
+}
+
+# offer_desktop_app_macos installs the Lerd desktop app, which starts lerd,
+# opens the dashboard and raises lerd's notifications natively. Without it
+# macOS has no native notifier, so there is no second question to ask.
+offer_desktop_app_macos() {
+  header "Desktop app"
+  if desktop_app_macos_path >/dev/null; then
+    "${INSTALL_DIR}/${BINARY}" notify target native >/dev/null 2>&1 || true
+    success "Lerd desktop app found, native desktop notifications enabled"
+    return 0
+  fi
+  info "Lerd has a desktop app: a dedicated window with native desktop notifications,"
+  info "no browser tab needed."
+  echo ""
+  if ask_yes "Install the Lerd desktop app?"; then
+    if install_desktop_app_macos; then
+      "${INSTALL_DIR}/${BINARY}" notify target native >/dev/null 2>&1 || true
+      success "Lerd desktop app installed, native desktop notifications enabled"
+      return 0
+    fi
+    warn "Could not install the desktop app."
+  fi
+  info "Download it anytime from:"
+  echo -e "     ${CYAN}https://github.com/lerd-env/lerd-desktop/releases/latest${RESET}"
+  echo ""
+}
+
+# bundle_id prints an app bundle's identifier, empty when there is no bundle.
+bundle_id() {
+  /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$1/Contents/Info.plist" 2>/dev/null || true
+}
+
+# desktop_app_macos_path prints where the desktop app is installed, if it is.
+desktop_app_macos_path() {
+  local a
+  for a in /Applications/Lerd.app "$HOME/Applications/Lerd.app"; do
+    if [ "$(bundle_id "$a")" = "$DESKTOP_APP_ID" ]; then echo "$a"; return 0; fi
+  done
+  return 1
+}
+
+# desktop_app_slot is true when <dir>/Lerd.app can take the app: nothing is
+# there, or lerd's own launcher is, which the app replaces.
+desktop_app_slot() {
+  local app="$1/Lerd.app"
+  [ ! -e "$app" ] && return 0
+  [ "$(bundle_id "$app")" = "sh.lerd.launcher" ]
+}
+
+# install_desktop_app_macos copies the app out of its DMG into /Applications,
+# or ~/Applications when that is not writable, as lerd never asks for root.
+install_desktop_app_macos() {
+  local arch dest tmp
+  case "$(detect_arch)" in arm64) arch="arm64" ;; *) arch="x64" ;; esac
+  dest="$MACOS_APPS_DIR"; [ -w "$dest" ] || dest="$HOME/Applications"
+  desktop_app_slot "$dest" || { warn "${dest}/Lerd.app is another application"; return 1; }
+  tmp="$(mktemp -d)"
+  if ! fetch "${DESKTOP_DMG_BASE}/Lerd-${arch}.dmg" "${tmp}/Lerd.dmg" \
+    || ! hdiutil attach -nobrowse -readonly -quiet -mountpoint "${tmp}/mnt" "${tmp}/Lerd.dmg"; then
+    rm -rf "$tmp"; return 1
+  fi
+  # Gatekeeper never sees a file curl downloaded, so the signature is checked here.
+  local ok=0
+  if codesign --verify --deep --strict "${tmp}/mnt/Lerd.app" 2>/dev/null \
+    && codesign -dv "${tmp}/mnt/Lerd.app" 2>&1 | grep -q "TeamIdentifier=${DESKTOP_TEAM_ID}"; then
+    mkdir -p "$dest" && rm -rf "${dest}/Lerd.app" && ditto "${tmp}/mnt/Lerd.app" "${dest}/Lerd.app" && ok=1
+  else
+    warn "The downloaded app is not signed by Lerd, not installing it."
+  fi
+  hdiutil detach -quiet "${tmp}/mnt" || true
+  rm -rf "$tmp"
+  [ "$ok" = 1 ] || return 1
+  # Registered now so lerd:// opens it, and `lerd install` sees it, before it first runs.
+  "$LSREGISTER" -f "${dest}/Lerd.app" 2>/dev/null || true
 }
 
 # ── Update ───────────────────────────────────────────────────────────────────
@@ -781,6 +964,7 @@ cmd_update() {
   download_binary "$latest" "$arch" "$tmpdir"
   install -m 755 "${tmpdir}/lerd" "${INSTALL_DIR}/${BINARY}"
   [ -f "${tmpdir}/lerd-tray" ] && install -m 755 "${tmpdir}/lerd-tray" "${INSTALL_DIR}/lerd-tray"
+  if is_wsl && [ -f "${tmpdir}/lerd.exe" ]; then install -m 755 "${tmpdir}/lerd.exe" "${INSTALL_DIR}/lerd.exe"; fi
   rm -rf "$tmpdir"
   success "Updated to lerd v${latest}"
   star_note
@@ -788,227 +972,16 @@ cmd_update() {
 
 # ── Uninstall ────────────────────────────────────────────────────────────────
 
-# Containers write their files as a subuid inside the rootless user namespace,
-# so a plain rm cannot remove them and set -e would abort the uninstall there.
-# podman unshare enters that namespace, where they are removable.
-remove_lerd_dir() {
-  local dir="$1"
-  [ -e "$dir" ] || return 0
-  rm -rf "$dir" 2>/dev/null || true
-  [ -e "$dir" ] || return 0
-  podman unshare rm -rf "$dir" >/dev/null 2>&1 || true
-  [ -e "$dir" ] || return 0
-  warn "Could not remove $dir"
-  info "Remove it with: podman unshare rm -rf $dir"
-  return 1
-}
-
+# lerd uninstall owns the whole teardown (DNS, units, the Omarchy plugin, PATH,
+# data), so the installer hands over to it rather than keeping a second copy.
 cmd_uninstall() {
-  if [ "$(detect_os)" = "darwin" ]; then
-    cmd_uninstall_macos
-  else
-    cmd_uninstall_linux
+  local bin="${INSTALL_DIR}/${BINARY}"
+  [ -x "$bin" ] || bin="$(command -v lerd || true)"
+  [ -n "$bin" ] || die "Lerd is not installed, nothing to uninstall."
+  if have_tty; then
+    exec "$bin" uninstall </dev/tty
   fi
-}
-
-# macOS teardown: boot out and remove the user LaunchAgents, stop any detached
-# lerd-* podman containers, then drop the binary. The DNS resolver file in
-# /etc/resolver and the Podman machine are left to `lerd uninstall` (run before
-# the binary is removed) since removing the resolver needs sudo.
-cmd_uninstall_macos() {
-  header "Uninstalling Lerd"
-
-  # Only `lerd uninstall` drops the DNS resolver (/etc/resolver/test, sudo) and
-  # the Podman machine, and it's gone once we delete the binary below. Surface
-  # the two-step order while the binary is here so the resolver isn't orphaned.
-  if command -v lerd &>/dev/null; then
-    warn "This script does not remove the DNS resolver (/etc/resolver/test) or the Podman machine."
-    info "Those are torn down by 'lerd uninstall' (needs sudo), which is unavailable once the binary is gone."
-    if have_tty && ! ask "Continue and remove the lerd binary now?"; then
-      info "Aborted. Run 'lerd uninstall' first, then re-run this uninstaller."
-      exit 0
-    fi
-  fi
-
-  local domain="gui/$(id -u)"
-  local agents_dir="$HOME/Library/LaunchAgents"
-
-  # lerd's launch agents are named lerd-*.plist on disk and their launchctl
-  # label is com.lerd.<filename-without-.plist> (see plistLabel in
-  # launchd_darwin.go), so derive it from the name rather than `defaults read`,
-  # which mis-resolves a .plist-suffixed path and would skip the bootout.
-  if [ -d "$agents_dir" ]; then
-    for f in "$agents_dir"/lerd-*.plist; do
-      [ -f "$f" ] || continue
-      local label; label="com.lerd.$(basename "$f" .plist)"
-      launchctl bootout "$domain/$label" 2>/dev/null || true
-      rm -f "$f"
-    done
-    info "Removed launchd agents from $agents_dir"
-  fi
-
-  # Detached `podman run -d` containers outlive their plists, so remove them
-  # too. Capture with `|| true` first: under `set -o pipefail` a no-match grep
-  # would otherwise abort the whole uninstall before the binary is removed.
-  if command -v podman &>/dev/null; then
-    local containers
-    containers="$(podman ps -a --format '{{.Names}}' 2>/dev/null | grep '^lerd-' || true)"
-    for c in $containers; do
-      podman rm -f "$c" 2>/dev/null || true
-    done
-  fi
-
-  rm -rf "$HOME/Library/Logs/lerd"
-
-  # Remove binaries
-  for b in "$BINARY" lerd-tray; do
-    if [ -f "${INSTALL_DIR}/${b}" ]; then
-      rm -f "${INSTALL_DIR}/${b}"
-      success "Removed ${INSTALL_DIR}/${b}"
-    fi
-  done
-
-  remove_from_path
-
-  if ask "Remove all Lerd data and config? (~/.config/lerd, ~/.local/share/lerd)"; then
-    local kept=0
-    remove_lerd_dir "$LERD_CONFIG_DIR" || kept=1
-    remove_lerd_dir "$LERD_DATA_DIR" || kept=1
-    remove_lerd_dir "$LERD_CACHE_DIR" || kept=1
-    [ "$kept" -eq 1 ] || success "Removed config and data directories"
-  else
-    info "Config kept at $LERD_CONFIG_DIR"
-    info "Data kept at $LERD_DATA_DIR"
-  fi
-
-  if [ -f /etc/resolver/test ]; then
-    warn "DNS resolver /etc/resolver/test is still present (not removed here)."
-    info "Remove it with: sudo rm -f /etc/resolver/test"
-    info "Remove the Podman machine with: podman machine rm <name>  (see 'podman machine ls')"
-  fi
-
-  success "Lerd uninstalled"
-}
-
-# The root-owned files lerd's managed DNS writes. None of them live under $HOME
-# and only the binary can take them back out, so the uninstaller uses this list
-# both to detect the setup and to tell the user how to clear it by hand.
-LERD_DNS_FILES=(
-  /etc/sudoers.d/lerd
-  /etc/systemd/system/lerd-dns-link.service
-  /etc/systemd/resolved.conf.d/lerd-fallback.conf
-  /etc/systemd/resolved.conf.d/lerd.conf
-  /etc/NetworkManager/conf.d/lerd-dns-link.conf
-  /etc/NetworkManager/conf.d/lerd.conf
-  /etc/NetworkManager/dnsmasq.d/lerd.conf
-  /etc/NetworkManager/dispatcher.d/99-lerd-dns
-)
-
-lerd_dns_config_present() {
-  local f
-  for f in "${LERD_DNS_FILES[@]}"; do
-    [ -e "$f" ] && return 0
-  done
-  return 1
-}
-
-lerd_dns_cleanup_hint() {
-  warn "Lerd's DNS configuration is still on this system and only root can remove it:"
-  info "sudo systemctl disable --now lerd-dns-link.service"
-  info "sudo rm -f ${LERD_DNS_FILES[*]}"
-  info "sudo systemctl daemon-reload && sudo systemctl restart systemd-resolved"
-  info "If the interface is still up: sudo ip link del lerd0"
-}
-
-# Left in place, the link unit recreates lerd0 at every boot pointing .test at a
-# dnsmasq that no longer exists, and the fallback drop-in keeps systemd-resolved's
-# fallback servers switched off for good. The binary is removed further down and
-# it is the only thing that can undo any of it, so offer the teardown here.
-uninstall_linux_dns() {
-  lerd_dns_config_present || return 0
-
-  if ! command -v lerd &>/dev/null; then
-    lerd_dns_cleanup_hint
-    return 0
-  fi
-
-  warn "The system DNS setup (the lerd0 link, its root unit, the NetworkManager rules and systemd-resolved's fallback servers) is removed only by lerd itself."
-  info "Nothing on this machine can undo it once the binary is gone."
-  if ask "Remove the DNS setup now? (runs 'lerd dns:disable', needs sudo)"; then
-    if lerd dns:disable; then
-      success "Removed lerd DNS configuration"
-      return 0
-    fi
-    warn "'lerd dns:disable' did not complete."
-  fi
-  lerd_dns_cleanup_hint
-}
-
-cmd_uninstall_linux() {
-  header "Uninstalling Lerd"
-
-  uninstall_linux_dns
-
-  # Stop and remove systemd units — discover from quadlet files on disk
-  local quadlet_dir="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd"
-  local systemd_user_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-
-  if [ -d "$quadlet_dir" ]; then
-    for f in "$quadlet_dir"/lerd-*.container; do
-      [ -f "$f" ] || continue
-      local unit; unit="$(basename "$f" .container)"
-      if systemctl --user is-active --quiet "$unit" 2>/dev/null; then
-        info "Stopping $unit ..."
-        systemctl --user stop "$unit" 2>/dev/null || true
-      fi
-      systemctl --user disable "$unit" 2>/dev/null || true
-    done
-    rm -f "$quadlet_dir"/lerd-*.container
-    info "Removed Quadlet units from $quadlet_dir"
-  fi
-
-  # Stop and remove user service unit files. The tray is one of them: it is
-  # installed alongside the binary and left running it would keep polling an
-  # API that is going away.
-  for svc in lerd-watcher lerd-ui lerd-tray; do
-    if systemctl --user is-active --quiet "$svc" 2>/dev/null; then
-      systemctl --user stop "$svc" 2>/dev/null || true
-    fi
-    systemctl --user disable "$svc" 2>/dev/null || true
-    rm -f "$systemd_user_dir/${svc}.service"
-  done
-
-  systemctl --user daemon-reload 2>/dev/null || true
-  # A unit stopped by removing its file underneath it is left behind as failed
-  # and not-found, which is how an uninstalled lerd went on showing up in
-  # systemctl --user for good.
-  systemctl --user reset-failed 'lerd-*' 2>/dev/null || true
-
-  # Remove binaries. The tray ships beside lerd, so an uninstall that took only
-  # one of them left the other on PATH with nothing to talk to.
-  for b in "$BINARY" lerd-tray; do
-    if [ -f "${INSTALL_DIR}/${b}" ]; then
-      rm -f "${INSTALL_DIR}/${b}"
-      success "Removed ${INSTALL_DIR}/${b}"
-    fi
-  done
-
-  # Remove PATH entry from shell rc
-  remove_from_path
-
-  # Optionally remove data
-  if ask "Remove all Lerd data and config? (~/.config/lerd, ~/.local/share/lerd)"; then
-    local kept=0
-    remove_lerd_dir "$LERD_CONFIG_DIR" || kept=1
-    remove_lerd_dir "$LERD_DATA_DIR" || kept=1
-    remove_lerd_dir "$LERD_CACHE_DIR" || kept=1
-    [ "$kept" -eq 1 ] || success "Removed config and data directories"
-  else
-    info "Config kept at $LERD_CONFIG_DIR"
-    info "Data kept at $LERD_DATA_DIR"
-  fi
-
-  success "Lerd uninstalled"
+  exec "$bin" uninstall
 }
 
 # ── Entry point ──────────────────────────────────────────────────────────────

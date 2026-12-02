@@ -1,4 +1,9 @@
-# Winter CMS walkthrough
+---
+title: "Winter CMS local development with Lerd"
+description: "Set up Winter CMS locally with Lerd on Linux or macOS: create the project, serve it on a .test domain over HTTPS, and run its database, queue worker and scheduler."
+---
+
+# Winter CMS local development with Lerd
 
 End-to-end: from `lerd install` to a Winter CMS site running on `https://mysite.test` with its backend, a queue worker and a scheduler.
 
@@ -184,7 +189,7 @@ A site still on Laravel Mix uses the same shape with `mix:watch` and no `dev_ser
 
 | Command | What it did |
 |---|---|
-| `lerd link` | Registered `mysite.test` with nginx + dnsmasq, document root `public/` |
+| `lerd link` | Registered `mysite.test` with nginx + lerd-dns, document root `public/` |
 | `lerd init` | Wrote `.lerd.yaml`, issued the TLS certificate, created the `mysite` database, started MySQL |
 | `lerd env` (via init) | Wrote `APP_URL`, `DB_*`, `REDIS_*` and `MAIL_*` into `.env` |
 | `lerd setup` | Ran `winter:up` to apply the module and plugin migrations |

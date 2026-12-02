@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -8,8 +9,10 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/dns"
 	phpPkg "github.com/gabriel-sousa99/lerd/internal/php"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
+	"github.com/gabriel-sousa99/lerd/internal/serviceops"
 	"github.com/gabriel-sousa99/lerd/internal/siteinfo"
 	lerdSystemd "github.com/gabriel-sousa99/lerd/internal/systemd"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 // Snapshot is the full view-model the TUI renders from. Produced by
@@ -22,6 +25,16 @@ type Snapshot struct {
 	// Workspaces group sites for display only, in the order the user's config
 	// lists them. The TUI shows them and never edits them.
 	Workspaces []config.Workspace
+	// Private names the sites streaming mode hides whenever it is on, so the
+	// activity diff can tell one leaving or returning from an unlink or a link.
+	Private map[string]bool
+	// Pinned names the sites excluded from idle-suspend.
+	Pinned map[string]bool
+	// IdleSuspend and IdleServices say whether sites and services can sleep,
+	// which is the only time a pin is worth showing.
+	IdleSuspend, IdleServices bool
+	// HorizonReload names the sites whose horizon restarts on code changes.
+	HorizonReload map[string]bool
 }
 
 // ServiceRow is a flat row for the services pane. Sourced from podman unit
@@ -30,14 +43,16 @@ type Snapshot struct {
 // workers) WorkerSite / WorkerKind are set so actions can run the right
 // per-site command instead of `lerd service start/stop` which would fail.
 type ServiceRow struct {
-	Name      string
-	Version   string
-	State     ServiceState
-	Custom    bool
-	Pinned    bool
-	SiteCount int
-	Dashboard string
-	DependsOn []string
+	Name    string
+	Version string
+	State   ServiceState
+	Custom  bool
+	Pinned  bool
+	// KeptAwakeBy names the pinned sites keeping the service from sleeping.
+	KeptAwakeBy []string
+	SiteCount   int
+	Dashboard   string
+	DependsOn   []string
 
 	WorkerSite string
 	WorkerKind string
@@ -68,21 +83,68 @@ type StatusRow struct {
 	LANExposed     bool
 }
 
+// KeptAwakeBy names the pinned sites keeping a service awake. The CLI wires in
+// the idle engine's walk, which this package cannot import without a cycle.
+var KeptAwakeBy = func(string) []string { return nil }
+
+// dropHiddenKeptAwake keeps the sites streaming mode hides out of the names a
+// service view prints, as their own rows are kept out of the sidebar.
+func dropHiddenKeptAwake(rows []ServiceRow, hidden map[string]bool) {
+	for i := range rows {
+		rows[i].KeptAwakeBy = slices.DeleteFunc(rows[i].KeptAwakeBy, func(n string) bool { return hidden[n] })
+	}
+}
+
 // loadSnapshot collects everything the TUI needs in one shot. Called on every
 // refresh tick and on every eventbus publish.
 func loadSnapshot() Snapshot {
 	snap := Snapshot{}
 
+	cfg, _ := config.LoadGlobal()
+	if cfg != nil {
+		snap.IdleSuspend = cfg.IdleSuspend.Enabled
+		snap.IdleServices = cfg.IdleSuspend.Enabled && cfg.IdleSuspend.Services
+	}
+	hidden := map[string]bool{}
+	if reg, err := config.LoadSites(); err == nil {
+		hidden = cfg.StreamingHidden(reg)
+		snap.Private = cfg.PrivateSites(reg)
+		snap.Pinned = map[string]bool{}
+		for _, s := range reg.Sites {
+			if s.Pinned {
+				snap.Pinned[s.Name] = true
+			}
+		}
+	}
+
 	enriched, err := siteinfo.LoadAll(siteinfo.EnrichUI)
 	if err == nil {
 		_ = siteinfo.PersistVersionChanges(enriched)
 		sort.Slice(enriched, func(i, j int) bool { return enriched[i].Name < enriched[j].Name })
-		snap.Sites = enriched
+		for _, e := range enriched {
+			if hidden[e.Name] {
+				continue
+			}
+			snap.Sites = append(snap.Sites, e)
+			if e.HasHorizon && config.ProjectReloadsWorker(e.Path, "horizon") {
+				if snap.HorizonReload == nil {
+					snap.HorizonReload = map[string]bool{}
+				}
+				snap.HorizonReload[e.Name] = true
+			}
+		}
 	}
 
-	snap.Workspaces, _ = config.ListWorkspaces()
+	workspaces, _ := config.ListWorkspaces()
+	for _, w := range workspaces {
+		if cfg.Streaming() && w.Private {
+			continue
+		}
+		snap.Workspaces = append(snap.Workspaces, w)
+	}
 
 	snap.Services = loadServices()
+	dropHiddenKeptAwake(snap.Services, hidden)
 	// Workers live on sites but belong in the services pane too — same
 	// operational surface lerd-ui surfaces as "active" rows for queue,
 	// schedule, etc. Append them after the shared services so the user
@@ -168,20 +230,29 @@ func buildServiceRow(name string, custom bool) ServiceRow {
 	}
 	if config.ServiceIsPaused(name) {
 		state = statePaused
+	} else if state == stateStopped && config.ServiceIsIdleSuspended(name) {
+		state = stateSuspended
 	}
 	version := podman.ServiceVersionLabel(podman.InstalledImage(unit))
 	if custom && version == "" {
 		if svc, err := config.LoadCustomService(name); err == nil {
 			version = podman.ServiceVersionLabel(svc.Image)
+			if svc.External != nil {
+				version = svc.External.VersionLabel()
+				if serviceops.ExternalDBReachable(*svc.External) {
+					state = stateRunning
+				}
+			}
 		}
 	}
 	return ServiceRow{
-		Name:      name,
-		Version:   version,
-		State:     state,
-		Custom:    custom,
-		Pinned:    config.ServiceIsPinned(name),
-		SiteCount: config.CountSitesUsingService(name),
+		Name:        name,
+		Version:     version,
+		State:       state,
+		Custom:      custom,
+		Pinned:      config.ServiceIsPinned(name),
+		KeptAwakeBy: KeptAwakeBy(name),
+		SiteCount:   config.CountSitesUsingService(name),
 		// Default presets (mailpit, …) carry a dashboard URL too; custom
 		// services have theirs set by the caller. Populating it here lets the
 		// detail pane offer "open dashboard" for built-ins, not just customs.
@@ -203,7 +274,7 @@ func loadStatus() StatusRow {
 		DNSOk:        dnsStatus == dns.StatusOK,
 		DNSDegraded:  dnsStatus == dns.StatusDegraded,
 		DNSDisabled:  dnsDisabled,
-		NginxRunning: podman.Cache.Running("lerd-nginx"),
+		NginxRunning: webserver.Up(),
 		Autostart:    lerdSystemd.IsAutostartEnabled(),
 		LANExposed:   cfg != nil && cfg.LAN.Exposed,
 	}

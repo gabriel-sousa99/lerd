@@ -2,6 +2,8 @@ package cli
 
 import (
 	"fmt"
+	"github.com/gabriel-sousa99/lerd/internal/siteops"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -36,6 +38,19 @@ type scaffoldChoice struct {
 	// scaffolds answers, for each major a definition was read for, whether that
 	// major can start a project. A major missing from it was never inspected.
 	scaffolds map[string]bool
+	// Starters are the store's other ways to begin a project of this framework.
+	Starters []config.StoreStarterEntry
+}
+
+// startersFor returns the starters that support a major, in the store's order.
+func (c scaffoldChoice) startersFor(version string) []config.StoreStarterEntry {
+	var out []config.StoreStarterEntry
+	for _, s := range c.Starters {
+		if s.Supports(version) {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // canScaffold reports whether the wizard should offer this framework. Not every
@@ -57,12 +72,9 @@ func (c scaffoldChoice) canScaffold() bool {
 	return false
 }
 
-// scaffoldCatalogue lists the frameworks `lerd new` can scaffold. It reads the
-// definitions `lerd framework list` shows, which install seeds from the store,
-// and folds in anything the cached index publishes that this machine has not
-// installed yet, so a framework whose definition arrives on selection is still
-// offered. Order follows the index, whose sequence is the store's to choose,
-// with installed-only names after it.
+// scaffoldCatalogue lists the frameworks `lerd new` can scaffold, sorted by label:
+// the installed definitions plus anything the cached index publishes that is not
+// installed yet, since its definition is fetched when picked.
 func scaffoldCatalogue() []scaffoldChoice {
 	byName := map[string]*scaffoldChoice{}
 
@@ -78,7 +90,6 @@ func scaffoldCatalogue() []scaffoldChoice {
 		return c
 	}
 
-	var published []string
 	if idx, err := store.CachedIndex(); err == nil {
 		for _, e := range idx.Frameworks {
 			c := add(e.Name, e.Label)
@@ -86,20 +97,15 @@ func scaffoldCatalogue() []scaffoldChoice {
 			for _, v := range e.Versions {
 				c.Versions = appendVersion(c.Versions, v)
 			}
-			published = append(published, e.Name)
 		}
 	}
 
-	var localOnly []string
 	for _, info := range config.ListFrameworksDetailed() {
-		if _, known := byName[info.Name]; !known {
-			localOnly = append(localOnly, info.Name)
-		}
 		c := add(info.Name, info.Label)
 		c.Versions = appendVersion(c.Versions, info.Version)
 		c.sawDefinition = true
 		c.scaffolds = config.FrameworkScaffoldSupport(info.Name)
-		if info.Create != "" {
+		if info.ScaffoldCommand() != "" {
 			c.creatable = true
 		}
 		for _, scaffolds := range c.scaffolds {
@@ -108,11 +114,8 @@ func scaffoldCatalogue() []scaffoldChoice {
 			}
 		}
 	}
-	sort.Strings(localOnly)
-
 	var out []scaffoldChoice
-	for _, name := range append(published, localOnly...) {
-		c := byName[name]
+	for _, c := range byName {
 		if !c.canScaffold() {
 			continue
 		}
@@ -124,18 +127,37 @@ func scaffoldCatalogue() []scaffoldChoice {
 		if c.Label == "" {
 			c.Label = c.Name
 		}
+		c.Starters = config.StoreStarters(c.Name)
 		out = append(out, *c)
 	}
+	slices.SortFunc(out, func(a, b scaffoldChoice) int {
+		if n := strings.Compare(strings.ToLower(a.Label), strings.ToLower(b.Label)); n != 0 {
+			return n
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
 	return out
 }
 
 // FrameworkChoice is one framework a new project can be scaffolded from, as the
 // dashboard's create step sees it.
 type FrameworkChoice struct {
-	Name     string   `json:"name"`
-	Label    string   `json:"label"`
-	Versions []string `json:"versions,omitempty"`
-	Latest   string   `json:"latest,omitempty"`
+	Name     string          `json:"name"`
+	Label    string          `json:"label"`
+	Versions []string        `json:"versions,omitempty"`
+	Latest   string          `json:"latest,omitempty"`
+	Starters []StarterChoice `json:"starters,omitempty"`
+	// Default marks the framework the create step opens on.
+	Default bool `json:"default,omitempty"`
+}
+
+// StarterChoice is one starter the create step can offer, with the majors of
+// its framework it supports so the page filters without reading a range.
+type StarterChoice struct {
+	Name        string   `json:"name"`
+	Label       string   `json:"label"`
+	Description string   `json:"description,omitempty"`
+	Versions    []string `json:"versions"`
 }
 
 // FrameworkCatalogue lists what a new project can be scaffolded from: the same
@@ -143,9 +165,22 @@ type FrameworkChoice struct {
 // from a list of their own.
 func FrameworkCatalogue() []FrameworkChoice {
 	catalogue := scaffoldCatalogue()
+	initial := initialScaffoldFramework(catalogue)
 	out := make([]FrameworkChoice, 0, len(catalogue))
 	for _, c := range catalogue {
-		out = append(out, FrameworkChoice{Name: c.Name, Label: c.Label, Versions: c.Versions, Latest: c.Latest})
+		choice := FrameworkChoice{Name: c.Name, Label: c.Label, Versions: c.Versions, Latest: c.Latest, Default: c.Name == initial}
+		for _, s := range c.Starters {
+			sc := StarterChoice{Name: s.Name, Label: s.Label, Description: s.Description}
+			for _, v := range c.Versions {
+				if s.Supports(v) {
+					sc.Versions = append(sc.Versions, v)
+				}
+			}
+			if len(sc.Versions) > 0 {
+				choice.Starters = append(choice.Starters, sc)
+			}
+		}
+		out = append(out, choice)
 	}
 	return out
 }
@@ -233,6 +268,25 @@ func versionSelectOptions(c scaffoldChoice) []huh.Option[string] {
 	return opts
 }
 
+// starterSelectOptions renders the starters supporting a major as picker
+// options, led by none so a plain project stays the default. A major no starter
+// supports returns nil, and the question is not asked.
+func starterSelectOptions(c scaffoldChoice, version string) []huh.Option[string] {
+	starters := c.startersFor(version)
+	if len(starters) == 0 {
+		return nil
+	}
+	opts := []huh.Option[string]{huh.NewOption("None, plain "+c.Label, "")}
+	for _, s := range starters {
+		label := s.Label
+		if s.Description != "" {
+			label += " · " + s.Description
+		}
+		opts = append(opts, huh.NewOption(label, s.Name))
+	}
+	return opts
+}
+
 // initialScaffoldFramework picks which entry the framework question starts on:
 // the command's long-standing default when the catalogue offers it, otherwise
 // the first thing it does offer.
@@ -255,7 +309,8 @@ func validateProjectName(s string) error {
 	if strings.ContainsRune(s, 0) {
 		return fmt.Errorf("the name cannot contain a NUL byte")
 	}
-	return nil
+	// A path is fine, but the folder it ends in becomes the site's name.
+	return siteops.CheckProjectName(filepath.Base(strings.TrimSpace(s)))
 }
 
 // askProjectName prompts for the target when the command was called without one.
@@ -271,12 +326,12 @@ func askProjectName() (string, error) {
 	return strings.TrimSpace(name), err
 }
 
-// askScaffoldFramework prompts for the framework and, when it has more than one
-// major published, for which one. Returns the store name and version to resolve
-// the definition by; an empty version means the latest.
-func askScaffoldFramework(catalogue []scaffoldChoice) (string, string, error) {
+// askScaffoldFramework prompts for the framework, its major when several are
+// published, and a starter when that major has any. An empty version means the
+// latest and an empty starter means none.
+func askScaffoldFramework(catalogue []scaffoldChoice) (string, string, string, error) {
 	if len(catalogue) == 0 {
-		return defaultScaffoldFramework, "", nil
+		return defaultScaffoldFramework, "", "", nil
 	}
 
 	name := initialScaffoldFramework(catalogue)
@@ -286,30 +341,45 @@ func askScaffoldFramework(catalogue []scaffoldChoice) (string, string, error) {
 			Options(frameworkSelectOptions(catalogue)...).
 			Value(&name),
 	)).WithTheme(huh.ThemeFunc(huh.ThemeCatppuccin)).Run(); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 
 	choice := scaffoldChoiceByName(catalogue, name)
-	if choice == nil || len(choice.Versions) < 2 {
-		return name, "", nil
+	if choice == nil {
+		return name, "", "", nil
 	}
 
 	version := choice.Latest
-	if !slices.Contains(choice.Versions, version) {
+	if !slices.Contains(choice.Versions, version) && len(choice.Versions) > 0 {
 		version = choice.Versions[0]
 	}
-	if err := huh.NewForm(huh.NewGroup(
-		huh.NewSelect[string]().
-			Title(choice.Label + " version").
-			Options(versionSelectOptions(*choice)...).
-			Value(&version),
-	)).WithTheme(huh.ThemeFunc(huh.ThemeCatppuccin)).Run(); err != nil {
-		return "", "", err
+	if len(choice.Versions) > 1 {
+		if err := huh.NewForm(huh.NewGroup(
+			huh.NewSelect[string]().
+				Title(choice.Label + " version").
+				Options(versionSelectOptions(*choice)...).
+				Value(&version),
+		)).WithTheme(huh.ThemeFunc(huh.ThemeCatppuccin)).Run(); err != nil {
+			return "", "", "", err
+		}
 	}
+
+	starter := ""
+	if opts := starterSelectOptions(*choice, version); opts != nil {
+		if err := huh.NewForm(huh.NewGroup(
+			huh.NewSelect[string]().
+				Title("Starter").
+				Options(opts...).
+				Value(&starter),
+		)).WithTheme(huh.ThemeFunc(huh.ThemeCatppuccin)).Run(); err != nil {
+			return "", "", "", err
+		}
+	}
+
 	// The latest needs no pin: resolving without one follows the store as it
 	// publishes new majors instead of freezing on the one listed today.
-	if version == choice.Latest {
+	if version == choice.Latest || len(choice.Versions) < 2 {
 		version = ""
 	}
-	return name, version, nil
+	return name, version, starter, nil
 }

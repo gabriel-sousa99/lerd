@@ -3,60 +3,14 @@
 package cli
 
 import (
-	"context"
-	"fmt"
-	"io"
 	"os"
 	"os/exec"
+	"strings"
 
 	"github.com/gabriel-sousa99/lerd/internal/certs"
-	"github.com/gabriel-sousa99/lerd/internal/composer"
-	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/dns"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
-	"github.com/gabriel-sousa99/lerd/internal/phpantom"
 )
-
-func downloadBinaries(w io.Writer) error {
-	var pins pinnedTools
-
-	// composer
-	composerPharPath := composer.PharPath()
-	if _, err := os.Stat(composerPharPath); os.IsNotExist(err) {
-		if err := replaceTool(&pins, "composer", composerPharPath, w); err != nil {
-			return fmt.Errorf("composer download: %w", err)
-		}
-	}
-
-	// fnm — skipped when the user drives Node via their own nvm, since lerd never
-	// provisions nvm and fnm would sit unused.
-	// Switching back with `lerd node:manager fnm` calls ensureFnmBinary on demand.
-	cfg, _ := config.LoadGlobal()
-	if cfg == nil || cfg.NodeManager() != "nvm" {
-		if err := ensureFnmBinary(w); err != nil {
-			return err
-		}
-	}
-
-	// mkcert
-	mkcertPath := certs.MkcertPath()
-	if _, err := os.Stat(mkcertPath); os.IsNotExist(err) {
-		if err := replaceTool(&pins, "mkcert", mkcertPath, w); err != nil {
-			return fmt.Errorf("mkcert download: %w", err)
-		}
-	}
-
-	// phpantom_lsp powers tinker autocomplete in the web UI. Best-effort:
-	// the UI also fetches it lazily on first tinker connect, so a failure
-	// here (offline install, unsupported arch) must not abort setup.
-	if !phpantom.Installed() {
-		if err := phpantom.EnsureBinary(context.Background(), w); err != nil {
-			fmt.Fprintf(w, "      Warning: phpantom_lsp download failed (%v); tinker autocomplete loads on first use instead\n", err)
-		}
-	}
-
-	return nil
-}
 
 // ensurePortForwarding is a no-op on Linux; the system setup pass handles
 // port 80/443 access via the ip_unprivileged_port_start sysctl.
@@ -140,16 +94,17 @@ func defaultLegacySystemSetup(wantDNS bool) error {
 // root pass installs it up front along with the other machine-global steps.
 func ensureResolverSudoers() {}
 
-// ensureMkcertCA generates the root CA and gets it trusted. Generation and the
-// browser NSS store are per-user and need no root; the system trust store is
-// done by re-executing `lerd bootstrap --trust-ca`, so the CA reaches the same
-// place by the same code on both install routes. An unattended run stops after
-// generation because its maintainer script runs the trust pass itself.
-func ensureMkcertCA(unattended bool) {
-	gen := exec.Command(certs.MkcertPath(), "-install")
-	gen.Env = append(os.Environ(), "TRUST_STORES=nss")
-	gen.Stdout, gen.Stderr = io.Discard, io.Discard
-	gen.Run() //nolint:errcheck
+// ensureCA generates the root CA and trusts it in the browser stores, then in
+// the system store through `lerd bootstrap --trust-ca`, the code both install
+// routes share. Unattended, the maintainer script runs that pass itself.
+func ensureCA(unattended bool) {
+	if err := certs.EnsureCA(); err != nil {
+		feedback.Warn("generating the lerd CA: %v", err)
+		return
+	}
+	for _, err := range certs.InstallBrowserTrust() {
+		feedback.Warn("trusting the lerd CA in a browser store, %v", err)
+	}
 
 	if unattended || certs.CATrusted() {
 		return
@@ -158,20 +113,59 @@ func ensureMkcertCA(unattended bool) {
 	if root, err := certs.CARoot(); err == nil && root != "" {
 		args = append(args, "--ca-root", root)
 	}
-	feedback.Sudo("Trusting the mkcert CA in the system store")
+	feedback.Sudo("Trusting the lerd CA in the system store")
 	if err := sudoSelfRunner(args...); err != nil {
-		feedback.Warn("trusting the mkcert CA: %v", err)
+		feedback.Warn("trusting the lerd CA: %v", err)
 	}
 }
 
-// removeSystemTrustAnchor drops the CA that ensureMkcertCA installed. mkcert's
-// own -uninstall keys on the filename it wrote, so it never removes this one.
+// removeSystemTrustAnchor drops the CA that ensureCA installed, and the one an
+// older install let mkcert write under its own name.
 func removeSystemTrustAnchor() {
 	if !certs.SystemTrustAnchorPresent() {
 		return
 	}
-	feedback.Sudo("Removing the mkcert CA from the system trust store")
-	if err := sudoSelfRunner("bootstrap", "--untrust-ca"); err != nil {
-		feedback.Warn("removing the mkcert CA: %v", err)
+	args := []string{"bootstrap", "--untrust-ca"}
+	if root, err := certs.CARoot(); err == nil && root != "" {
+		args = append(args, "--ca-root", root)
 	}
+	feedback.Sudo("Removing the lerd CA from the system trust store")
+	if err := sudoSelfRunner(args...); err != nil {
+		feedback.Warn("removing the lerd CA: %v", err)
+	}
+}
+
+// applyLoopbackRedirect is a no-op on Linux, where a loopback bind holds.
+func applyLoopbackRedirect() {}
+
+// removeLoopbackRedirect is a no-op on Linux, see applyLoopbackRedirect.
+func removeLoopbackRedirect() {}
+
+// removePortDropIn drops the sysctl drop-in bootstrap wrote, so the lowered
+// port start stops applying from the next boot. The live value is left alone
+// because another tool may bind a low port under it right now.
+func removePortDropIn() {
+	if _, err := os.Stat(unprivPortDropIn); err != nil {
+		return
+	}
+	feedback.Sudo("Removing the unprivileged port setting")
+	if err := bootstrapRunner("sudo", "rm", "-f", unprivPortDropIn); err != nil {
+		feedback.Warn("removing %s: %v", unprivPortDropIn, err)
+		return
+	}
+	if initramfsHasPortDropIn() {
+		feedback.Warn("the initramfs still applies the port setting at boot, rebuild it with: sudo dracut -f")
+	}
+}
+
+// initramfsHasPortDropIn reports whether the running kernel's initramfs still
+// carries the drop-in: dracut copies /etc/sysctl.d in and applies it at boot
+// until the image is rebuilt. Only dracut ships lsinitrd, the other generators
+// leave sysctl.d out.
+var initramfsHasPortDropIn = func() bool {
+	if _, err := exec.LookPath("lsinitrd"); err != nil {
+		return false
+	}
+	out, _ := exec.Command("sudo", "lsinitrd", "-f", strings.TrimPrefix(unprivPortDropIn, "/")).Output()
+	return strings.Contains(string(out), unprivPortSetting)
 }

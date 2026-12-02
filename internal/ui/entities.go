@@ -11,7 +11,6 @@ import (
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/envfile"
-	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/serviceops"
 )
 
@@ -19,12 +18,15 @@ import (
 // generically from the preset declaration: the UI knows only names, columns and
 // actions, never the engine.
 type entityKindResponse struct {
-	Kind    string                 `json:"kind"`
-	Label   string                 `json:"label,omitempty"`
-	Columns []entityColumnResponse `json:"columns"`
-	Actions []entityActionResponse `json:"actions"`
-	Rows    []entityRowResponse    `json:"rows"`
-	Error   string                 `json:"error,omitempty"`
+	Kind  string `json:"kind"`
+	Label string `json:"label,omitempty"`
+	// DashboardLink is where one entity lives inside the service's dashboard,
+	// relative to it, with {{name}} standing for the entity.
+	DashboardLink string                 `json:"dashboard_link,omitempty"`
+	Columns       []entityColumnResponse `json:"columns"`
+	Actions       []entityActionResponse `json:"actions"`
+	Rows          []entityRowResponse    `json:"rows"`
+	Error         string                 `json:"error,omitempty"`
 }
 
 type entityColumnResponse struct {
@@ -123,7 +125,8 @@ func handleEntities(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(parts) == 1 && r.Method == http.MethodGet {
-		writeJSON(w, entityOverview(service, specs))
+		hidden, domains := streamingHiddenNow()
+		writeJSON(w, hideStreamingEntityRows(entityOverview(service, specs), hidden, domains))
 		return
 	}
 
@@ -166,19 +169,17 @@ func rowEntityAction(action string) bool {
 }
 
 func entityOverview(service string, specs []config.EntitySpec) []entityKindResponse {
-	active := false
-	if status, _ := podman.UnitStatus("lerd-" + service); status == "active" {
-		active = true
-	}
+	active := serviceops.ServiceStatus(service) == "active"
 	out := make([]entityKindResponse, 0, len(specs))
 	for i := range specs {
 		spec := &specs[i]
 		kind := entityKindResponse{
-			Kind:    spec.Kind,
-			Label:   spec.Label,
-			Columns: []entityColumnResponse{},
-			Actions: []entityActionResponse{},
-			Rows:    []entityRowResponse{},
+			Kind:          spec.Kind,
+			Label:         spec.Label,
+			DashboardLink: spec.DashboardLink,
+			Columns:       []entityColumnResponse{},
+			Actions:       []entityActionResponse{},
+			Rows:          []entityRowResponse{},
 		}
 		for _, c := range spec.Columns {
 			kind.Columns = append(kind.Columns, entityColumnResponse{Key: c.Key, Label: c.Label, Format: c.Format})
@@ -255,7 +256,7 @@ func handleEntityAction(w http.ResponseWriter, r *http.Request, service, kind, a
 		writeDBError(w, "a name is required")
 		return
 	}
-	if status, _ := podman.UnitStatus("lerd-" + service); status != "active" {
+	if !serviceUsable(service) {
 		writeDBError(w, "start the service before running entity actions")
 		return
 	}
@@ -273,7 +274,7 @@ func handleEntityExport(w http.ResponseWriter, r *http.Request, service, kind st
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if status, _ := podman.UnitStatus("lerd-" + service); status != "active" {
+	if !serviceUsable(service) {
 		http.Error(w, "start the service before exporting", http.StatusConflict)
 		return
 	}
@@ -290,7 +291,7 @@ func handleEntityExport(w http.ResponseWriter, r *http.Request, service, kind st
 // form, streaming the body straight into the declared import the same way
 // database imports do.
 func handleEntityImport(w http.ResponseWriter, r *http.Request, service, kind string) {
-	if status, _ := podman.UnitStatus("lerd-" + service); status != "active" {
+	if !serviceUsable(service) {
 		writeDBError(w, "start the service before importing")
 		return
 	}
@@ -337,4 +338,14 @@ func handleEntityImport(w http.ResponseWriter, r *http.Request, service, kind st
 		writeDBOK(w)
 		return
 	}
+}
+
+// serviceUsable reports whether an action may reach into the service: it is
+// running, or idle-suspend has it asleep and the action wakes it on the way in.
+// A service the user stopped still has to be started first.
+func serviceUsable(service string) bool {
+	if serviceops.ServiceStatus(service) == "active" {
+		return true
+	}
+	return config.ServiceIsIdleSuspended(service)
 }

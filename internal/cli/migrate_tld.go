@@ -10,8 +10,8 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
 	"github.com/gabriel-sousa99/lerd/internal/siteops"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 // sitesWithTLD returns the names of registered sites that have at least one
@@ -246,44 +246,34 @@ func migrateWorktreeVhosts(worktrees []gitpkg.Worktree, newPrimary, phpVersion, 
 		// the parent's proxy config rather than the worktree's .lerd.yaml, which
 		// the worktree checkout often doesn't have.
 		if proxy != nil {
-			port := WorktreeHostPort(proxy.Port, wt.Path, hostProxyPortEnvKey(proxy))
-			if err := nginx.GenerateWorktreeHostProxyVhostFor(newWTDomain, wt.Path, newPrimary, port, proxy.SSL, secured); err != nil {
+			port := WorktreeHostPort(siteName, proxy.Port, wt.Path, hostProxyPortEnvKey(proxy))
+			if err := webserver.ApplyHostProxyWorktree(newWTDomain, wt.Path, newPrimary, port, proxy.SSL, secured); err != nil {
 				fmt.Printf("    WARN: worktree %s: regenerate vhost: %v\n", wt.Branch, err)
 			}
-			scheme := "http"
-			if secured {
-				scheme = "https"
-			}
-			if err := config.SetSiteURL(wt.Path, scheme, newWTDomain); err != nil {
+			if err := config.SyncSiteURL(wt.Path, newWTDomain, secured); err != nil {
 				fmt.Printf("    WARN: worktree %s: update .env: %v\n", wt.Branch, err)
 			}
 			continue
 		}
 		effectivePHP := config.WorktreePHPVersion(wt.Path, phpVersion)
-		err := nginx.GenerateWorktreeVhostFor(newWTDomain, wt.Path, effectivePHP, newPrimary, siteName, wt.Branch, secured)
+		err := webserver.ApplyWorktree(newWTDomain, wt.Path, effectivePHP, newPrimary, siteName, wt.Branch, secured)
 		if err != nil {
 			fmt.Printf("    WARN: worktree %s: regenerate vhost: %v\n", wt.Branch, err)
 		}
-		scheme := "http"
-		if secured {
-			scheme = "https"
-		}
-		if err := config.SetSiteURL(wt.Path, scheme, newWTDomain); err != nil {
+		if err := config.SyncSiteURL(wt.Path, newWTDomain, secured); err != nil {
 			fmt.Printf("    WARN: worktree %s: update .env: %v\n", wt.Branch, err)
 		}
 	}
 }
 
-// removeStaleVhosts deletes the old <domain>.conf and <domain>-ssl.conf so
-// the next regen pass does not have two vhosts (old + new) competing for the
-// same upstream. Errors are swallowed: missing files are the common case.
+// removeStaleVhosts deletes every vhost of the old domain, worker subdomains
+// included, so the next regen pass has no two vhosts competing for the same
+// upstream. Errors are swallowed: missing files are the common case.
 func removeStaleVhosts(oldDomain string) {
 	if oldDomain == "" {
 		return
 	}
-	for _, suffix := range []string{".conf", "-ssl.conf"} {
-		_ = os.Remove(filepath.Join(config.NginxConfD(), oldDomain+suffix))
-	}
+	_ = webserver.RemoveSite(oldDomain)
 }
 
 // removeStaleCerts deletes the .crt and .key for a site whose TLS state was

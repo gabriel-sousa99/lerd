@@ -14,7 +14,7 @@ server {
 
     ssl_certificate /etc/nginx/certs/{{.CertDomain}}.crt;
     ssl_certificate_key /etc/nginx/certs/{{.CertDomain}}.key;
-{{if .FrameworkNginx}}
+{{.PageInjectConf}}{{if .FrameworkNginx}}
 {{.FrameworkNginx}}
 {{end}}{{range .Proxies}}{{$proxy := .}}{{range .Paths}}
     location ~ ^{{.}}(/|$) {
@@ -30,36 +30,19 @@ server {
         proxy_read_timeout {{$.RequestTimeout}}s;
         proxy_send_timeout {{$.RequestTimeout}}s;
     }
-{{end}}{{end}}{{if .DevServerBase}}
-    location ^~ {{.DevServerBase}} {
-        proxy_pass http://{{.UpstreamHost}}:{{.DevServerPort}};
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_read_timeout 86400s;
-        # Plugin middleware that runs ahead of the tool's own base handling never
-        # sees the prefix stripped, so a 404 is retried once without it.
-        proxy_intercept_errors on;
-        error_page 404 = @lerd_dev_unprefixed;
-    }
-
-    location @lerd_dev_unprefixed {
-        rewrite ^{{.DevServerBase}}(.*)$ /$1 break;
-        proxy_pass http://{{.UpstreamHost}}:{{.DevServerPort}};
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-{{end}}
+{{end}}{{end}}{{.DevServerConf}}
     location / {
         try_files $uri $uri/ /index.php?$query_string;
     }
 
-    location ~ \.php$ {
+    location ~ {{if .FrontController}}^/index\.php(/|$){{else}}\.php${{end}} {
+        {{- with .NativeUpstream}}
+        fastcgi_pass {{.}};
+        fastcgi_keep_conn on;
+        {{- else}}
         set $fpm "{{.FPMContainer}}";
         fastcgi_pass $fpm:{{.FPMPort}};
+        {{- end}}
         fastcgi_index index.php;
         fastcgi_connect_timeout 5s;
         fastcgi_read_timeout {{.RequestTimeout}}s;
@@ -69,20 +52,27 @@ server {
         fastcgi_buffers 16 16k;
         fastcgi_buffer_size 32k;
         include fastcgi_params;
-        fastcgi_param HTTP_HOST $real_forwarded_host;
+{{if .FrontController}}        fastcgi_split_path_info ^(.+\.php)(/.*)$;
+        fastcgi_param PATH_INFO $fastcgi_path_info;
+{{end}}        fastcgi_param HTTP_HOST $real_forwarded_host;
         fastcgi_param SERVER_NAME $real_forwarded_host;
         fastcgi_param HTTP_X_FORWARDED_HOST $real_forwarded_host;
         fastcgi_param HTTP_X_FORWARDED_PROTO $real_forwarded_proto;
         fastcgi_param HTTP_X_FORWARDED_PORT $real_forwarded_port;
         fastcgi_param HTTP_X_REAL_IP $remote_addr;
         fastcgi_param HTTP_X_FORWARDED_FOR $remote_addr;
+        fastcgi_param LERD_NGINX_SENT $msec;
         fastcgi_param HTTP_COOKIE "$http_cookie; SPX_KEY=$spx_key{{if .Profiling}}; SPX_ENABLED=1{{end}}";
 {{if .LerdSite}}        fastcgi_param LERD_SITE {{.LerdSite}};
 {{end}}{{if .LerdBranch}}        fastcgi_param LERD_BRANCH {{.LerdBranch}};
-{{end}}        include /etc/nginx/custom.d/{{.Domain}}.location.conf*;
+{{end}}{{.FrameworkFastCGI}}        include /etc/nginx/custom.d/{{.Domain}}.location.conf*;
     }
 
-    location ~ /\.ht {
+{{if .FrontController}}    location ~ \.php$ {
+        rewrite ^ /index.php last;
+    }
+
+{{end}}    location ~ /\.ht {
         deny all;
     }
 

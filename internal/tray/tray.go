@@ -5,21 +5,21 @@ package tray
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
-	"github.com/gabriel-sousa99/lerd/internal/dashboard"
-	"github.com/gabriel-sousa99/lerd/internal/desktopnotify"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	lerdSystemd "github.com/gabriel-sousa99/lerd/internal/systemd"
+	"github.com/gabriel-sousa99/lerd/internal/traymenu"
 	lerdUpdate "github.com/gabriel-sousa99/lerd/internal/update"
 	"github.com/gabriel-sousa99/lerd/internal/version"
 	"github.com/getlantern/systray"
@@ -30,51 +30,12 @@ import (
 // before nginx / DNS are up.
 var apiBase = "http://127.0.0.1:7073"
 
-// Snapshot holds the state polled from the Lerd API.
-type Snapshot struct {
-	Running              bool
-	NginxRunning         bool
-	DNSOK                bool
-	DNSDegraded          bool // lerd-dns healthy but the system resolver is bypassed, typically a VPN
-	DNSDisabled          bool // explicit dns.enabled=false from API; zero value falls through to ok/error
-	PHPVersions          []phpInfo
-	PHPDefault           string
-	Services             []serviceInfo
-	ServicesKnown        bool     // the services call answered; an empty list means none, not unread
-	WorkersRunning       int      // per-site worker units currently up
-	WorkersDown          []string // sites lerd considers unhealthy, not merely stopped
-	AutostartEnabled     bool
-	LANExposed           bool   // lerd lan expose state — drives the LAN toggle item
-	LANServicesExposed   bool   // explicit managed-service LAN access preference
-	DumpsEnabled         bool   // lerd dump on/off state — drives the dump toggle item
-	NotificationsEnabled bool   // lerd notify on/off state — drives the notifications toggle item
-	HighContrastIcon     bool   // lerd tray icon high-contrast state — green running icon on any panel
-	LatestVersion        string // non-empty (e.g. "v0.8.5") when a newer version is available
-}
-
-type phpInfo struct {
-	Version string
-}
-
-type serviceInfo struct {
-	Name               string `json:"name"`
-	Status             string `json:"status"`
-	Paused             bool   `json:"paused,omitempty"`
-	QueueSite          string `json:"queue_site,omitempty"`
-	ScheduleWorkerSite string `json:"schedule_worker_site,omitempty"`
-	StripeListenerSite string `json:"stripe_listener_site,omitempty"`
-	ReverbSite         string `json:"reverb_site,omitempty"`
-	HorizonSite        string `json:"horizon_site,omitempty"`
-	WorkerSite         string `json:"worker_site,omitempty"`
-}
-
-// isWorker reports whether an /api/services entry is a synthetic per-site
-// worker unit rather than a real service preset.
-func (s serviceInfo) isWorker() bool {
-	return s.QueueSite != "" || s.ScheduleWorkerSite != "" ||
-		s.StripeListenerSite != "" || s.ReverbSite != "" ||
-		s.HorizonSite != "" || s.WorkerSite != ""
-}
+// The snapshot and its reader are shared with the menu lerd-ui serves on WSL.
+type (
+	Snapshot    = traymenu.Snapshot
+	phpInfo     = traymenu.PHPInfo
+	serviceInfo = traymenu.ServiceInfo
+)
 
 const daemonEnv = "LERD_TRAY_DAEMON"
 
@@ -137,10 +98,14 @@ func Run(mono bool) error {
 	return nil
 }
 
+// lockFile holds the instance lock for the life of the process. It has to be
+// package-level: an unreferenced *os.File is closed by its GC finalizer, which
+// silently drops the flock and lets the next start run a second tray.
+var lockFile *os.File
+
 // acquireLock tries to acquire an exclusive flock on a per-user lock file.
 // It returns true if the lock was acquired (safe to start), false if another
-// instance already holds it. When true is returned the lock is held for the
-// lifetime of the process (the file is intentionally never closed).
+// instance already holds it.
 func acquireLock() bool {
 	dir := os.Getenv("XDG_RUNTIME_DIR")
 	if dir == "" {
@@ -156,9 +121,9 @@ func acquireLock() bool {
 		f.Close()
 		return false
 	}
-	// Write PID for debugging; keep f open to hold the lock.
 	_ = f.Truncate(0)
 	_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+	lockFile = f
 	return true
 }
 
@@ -193,19 +158,16 @@ func detach(mono bool) error {
 }
 
 func onReady(mono bool) {
-	// In mono mode we register a template icon so the OS panel recolors
-	// it to match the theme. In colour mode we set the icon directly —
-	// the applyLoop will then swap between iconPNG (red, stopped) and
-	// iconWhitePNG (white, running) on every state change.
-	if mono {
-		systray.SetTemplateIcon(iconMonoPNG, iconMonoPNG)
-	} else {
-		systray.SetIcon(iconPNG)
+	// The icon is drawn from the saved style, re-read on every poll, so switching
+	// it needs no restart. --mono only stands in for the default style.
+	icons := newIconState(mono)
+	if highContrast, ok := savedHighContrast(); ok {
+		icons.setHighContrast(highContrast)
 	}
 	// SetTitle would show text next to the icon in the macOS menu bar — skip it.
 	systray.SetTooltip("Lerd Oracle Edition — local dev environment + Oracle DB support")
 
-	menu := buildMenu(mono)
+	menu := buildMenu()
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -222,19 +184,15 @@ func onReady(mono bool) {
 		}()
 	}
 
-	// In color mode the running icon is white, which vanishes on a light
-	// panel. Watch the desktop light/dark preference and swap to a dark icon
-	// when the panel is light, reacting live when the user toggles their theme.
-	var icons *iconState
-	if !mono {
-		icons = newIconState()
-		go watchAppearance(ctx, icons.setLight)
-	}
+	// The colour icon is white, which vanishes on a light panel. Watch the
+	// desktop light/dark preference and swap to a dark icon when the panel is
+	// light, reacting live when the user toggles their theme.
+	go watchAppearance(ctx, icons.setLight)
 
 	go runPoller(ctx, updateCh)
-	go applyLoop(menu, updateCh, mono, icons)
+	go applyLoop(menu, updateCh, icons)
 	go handleDash(menu.mDash, refresh)
-	go handleToggle(menu.mToggle, refresh)
+	go handleToggle(menu, icons, refresh)
 	menu.svcs.watch(refresh)
 	menu.php.watch(refresh)
 	go handleAutostart(menu.mAutostart, refresh)
@@ -246,9 +204,7 @@ func onReady(mono bool) {
 	go handleNotifications(menu.mNotifications, refresh)
 	go handleDebugGuide(menu.mDebugGuide)
 	go handleTrayOff(menu.mTrayOff)
-	if menu.mIconStyle != nil {
-		go handleIconStyle(menu.mIconStyle, refresh)
-	}
+	go handleIconStyle(menu.mIconStyle, refresh)
 	go handleUpdate(menu.mUpdate)
 	go handleQuit(menu.mQuit, cancel)
 }
@@ -283,7 +239,7 @@ func runPoller(ctx context.Context, updateCh chan<- *Snapshot) {
 		}
 	}
 	send()
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(traymenu.PollInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -302,99 +258,14 @@ func fetchSnapshot() *Snapshot {
 	// on an ordinary install; the poll runs every 30s, so waiting is free.
 	client := &http.Client{Timeout: 20 * time.Second}
 
-	snap := &Snapshot{}
-
-	// /api/status
-	type statusResp struct {
-		Nginx struct {
-			Running bool `json:"running"`
-		} `json:"nginx"`
-		DNS struct {
-			OK      bool   `json:"ok"`
-			Status  string `json:"status"`
-			Enabled bool   `json:"enabled"`
-		} `json:"dns"`
-		PHPFPMs []struct {
-			Version string `json:"version"`
-		} `json:"php_fpms"`
-		PHPDefault string `json:"php_default"`
-	}
-	if r, err := client.Get(apiBase + "/api/status"); err == nil {
-		var sr statusResp
-		if json.NewDecoder(r.Body).Decode(&sr) == nil {
-			snap.Running = sr.Nginx.Running
-			snap.NginxRunning = sr.Nginx.Running
-			snap.DNSOK = sr.DNS.OK
-			snap.DNSDegraded = sr.DNS.Status == "degraded"
-			snap.DNSDisabled = !sr.DNS.Enabled
-			snap.PHPDefault = sr.PHPDefault
-			for _, p := range sr.PHPFPMs {
-				snap.PHPVersions = append(snap.PHPVersions, phpInfo{Version: p.Version})
-			}
+	get := func(path string) (io.ReadCloser, error) {
+		r, err := client.Get(apiBase + path)
+		if err != nil {
+			return nil, err
 		}
-		r.Body.Close()
-	} else {
-		// API unreachable — return empty (stopped) snapshot. A lerd that is down
-		// runs no services, so that emptiness is an answer and the menu may act
-		// on it, unlike a services call that simply did not come back.
-		snap.ServicesKnown = true
-		return snap
+		return r.Body, nil
 	}
-
-	snap.AutostartEnabled = lerdSystemd.IsAutostartEnabled()
-
-	// LAN, debug bridge, and notifications all read straight from config —
-	// the tray cares about persisted intent and avoids a new API surface
-	// for each toggle.
-	if cfg, err := config.LoadGlobal(); err == nil && cfg != nil {
-		snap.LANExposed = cfg.LAN.Exposed
-		snap.LANServicesExposed = cfg.LAN.ServicesExposed
-		snap.DumpsEnabled = cfg.IsDumpsEnabled()
-		snap.NotificationsEnabled = cfg.IsNotificationsEnabled()
-		snap.HighContrastIcon = cfg.IsHighContrastTrayIcon()
-	}
-
-	// /api/services — real services only. The per-site worker units mixed into
-	// the same payload are counted rather than discarded; the API lists them
-	// only while they are up, so the count needs no extra call.
-	if r, err := client.Get(apiBase + "/api/services"); err == nil {
-		var all []serviceInfo
-		if json.NewDecoder(r.Body).Decode(&all) == nil {
-			snap.ServicesKnown = true
-			for _, svc := range all {
-				if svc.isWorker() {
-					snap.WorkersRunning++
-					continue
-				}
-				snap.Services = append(snap.Services, svc)
-			}
-		}
-		r.Body.Close()
-	}
-
-	// /api/workers/health knows the difference between a worker that is down
-	// because its site is paused or idle-suspended and one that actually
-	// broke, so the tray reports its verdict instead of counting stopped units.
-	if r, err := client.Get(apiBase + "/api/workers/health"); err == nil {
-		var health struct {
-			Unhealthy []struct {
-				Site string `json:"site"`
-			} `json:"unhealthy"`
-		}
-		if json.NewDecoder(r.Body).Decode(&health) == nil {
-			for _, u := range health.Unhealthy {
-				snap.WorkersDown = append(snap.WorkersDown, u.Site)
-			}
-		}
-		r.Body.Close()
-	}
-
-	// Update check (uses shared disk cache — fast, no extra network call when cache is fresh)
-	if info, _ := lerdUpdate.CachedUpdateCheck(version.Version); info != nil {
-		snap.LatestVersion = info.LatestVersion
-	}
-
-	return snap
+	return traymenu.ReadSnapshot(get, traymenu.LocalSettings)
 }
 
 // iconKind identifies which color-mode icon is currently shown so we don't
@@ -402,22 +273,30 @@ func fetchSnapshot() *Snapshot {
 type iconKind int
 
 const (
-	iconKindStopped      iconKind = iota // red L, any panel
-	iconKindRunningDark                  // white L, dark panel
-	iconKindRunningLight                 // dark L, light panel
-	iconKindRunningHiC                   // green L, any panel (high-contrast opt-in)
+	iconKindStoppedDark  iconKind = iota // light slashed containers, dark panel
+	iconKindStoppedLight                 // dark slashed containers, light panel
+	iconKindStoppedHiC                   // red slashed containers, any panel (high-contrast opt-in)
+	iconKindRunningDark                  // light containers, dark panel
+	iconKindRunningLight                 // dark containers, light panel
+	iconKindRunningHiC                   // green containers, any panel (high-contrast opt-in)
+	iconKindMonoStopped                  // slashed single-colour icon
+	iconKindMonoRunning                  // plain single-colour icon
 )
 
-// pickColorIcon chooses the color-mode icon from the running state, the desktop
-// panel's light/dark preference, and the high-contrast opt-in. With high
-// contrast on, the running indicator is a single green L that reads on any
-// panel, sidestepping the panel-color guess that goes wrong on mixed themes
-// like KDE Breeze Twilight. Otherwise it is white on a dark panel and dark on a
-// light one; the stopped icon is red and reads on both regardless.
+// iconKindNone is the state before any icon was applied.
+const iconKindNone iconKind = -1
+
+// pickColorIcon matches the panel, light on dark and dark on light, slashed while
+// stopped. High contrast is green running and red stopped, readable on any panel,
+// for mixed themes like KDE Breeze Twilight where the panel-colour guess fails.
 func pickColorIcon(running, light, highContrast bool) (iconKind, []byte) {
 	switch {
+	case !running && highContrast:
+		return iconKindStoppedHiC, iconOffRedPNG
+	case !running && light:
+		return iconKindStoppedLight, iconOffDarkPNG
 	case !running:
-		return iconKindStopped, iconPNG
+		return iconKindStoppedDark, iconOffWhitePNG
 	case highContrast:
 		return iconKindRunningHiC, iconGreenPNG
 	case light:
@@ -427,24 +306,51 @@ func pickColorIcon(running, light, highContrast bool) (iconKind, []byte) {
 	}
 }
 
-// iconState owns the color-mode tray icon and recomputes it whenever the lerd
-// running state or the desktop light/dark preference changes. It serializes the
-// two input goroutines (poller and appearance watcher) and skips redundant
-// SetIcon calls.
+// pickIcon resolves the icon. High contrast wins; the default is a template icon
+// where the menu bar recolours them, and mono is the plain white one everywhere.
+// The template flag must be false for a colour icon: macOS keeps it otherwise.
+func pickIcon(running, light, highContrast, mono bool) (kind iconKind, icon []byte, template bool) {
+	if !highContrast && (mono || platform.Current.TemplateTrayIcon) {
+		kind, icon = iconKindMonoStopped, iconMonoOffPNG
+		if running {
+			kind, icon = iconKindMonoRunning, iconMonoPNG
+		}
+		return kind, icon, !mono
+	}
+	kind, icon = pickColorIcon(running, light, highContrast)
+	return kind, icon, false
+}
+
+// iconState owns the tray icon and recomputes it when the running state, the
+// high-contrast choice or the light/dark preference changes, skipping redundant
+// swaps and serializing the poller and appearance watcher.
 type iconState struct {
 	mu           sync.Mutex
 	running      bool
 	light        bool
 	highContrast bool
-	last         iconKind
+	// mono is the --mono launch flag: a plain white icon in place of the default.
+	mono bool
+	// pulsing blinks the icon while a start or stop runs; lit is which half of
+	// the blink is showing.
+	pulsing bool
+	lit     bool
+	last    iconKind
 	// apply performs the actual icon swap; overridable in tests so the logic
 	// can be exercised without a live systray.
-	apply func([]byte)
+	apply func(icon []byte, template bool)
 }
 
-func newIconState() *iconState {
-	// last defaults to iconKindStopped, matching the red icon onReady sets.
-	return &iconState{last: iconKindStopped, apply: systray.SetIcon}
+func newIconState(mono bool) *iconState {
+	return &iconState{last: iconKindNone, mono: mono, apply: setSystrayIcon}
+}
+
+func setSystrayIcon(icon []byte, template bool) {
+	if template {
+		systray.SetTemplateIcon(icon, icon)
+		return
+	}
+	systray.SetIcon(icon)
 }
 
 func (s *iconState) setRunning(running bool) {
@@ -468,6 +374,42 @@ func (s *iconState) setHighContrast(highContrast bool) {
 	s.refresh()
 }
 
+func (s *iconState) setPulsing(pulsing bool) {
+	s.mu.Lock()
+	s.pulsing, s.lit = pulsing, false
+	s.mu.Unlock()
+	s.refresh()
+}
+
+func (s *iconState) pulseStep() {
+	s.mu.Lock()
+	s.lit = !s.lit
+	s.mu.Unlock()
+	s.refresh()
+}
+
+// pulse blinks the icon until the returned stop is called.
+func (s *iconState) pulse() (stop func()) {
+	s.setPulsing(true)
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTicker(500 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				s.pulseStep()
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		s.setPulsing(false)
+	}
+}
+
 func (s *iconState) refresh() {
 	// Hold the lock across apply so the decision and the swap are atomic:
 	// otherwise two concurrent updates (poller + theme watcher) can run their
@@ -475,58 +417,85 @@ func (s *iconState) refresh() {
 	// s.last. SetIcon never re-enters iconState, so there's no deadlock.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	kind, icon := pickColorIcon(s.running, s.light, s.highContrast)
+	running := s.running
+	if s.pulsing {
+		running = s.lit
+	}
+	kind, icon, template := pickIcon(running, s.light, s.highContrast, s.mono)
 	if kind == s.last {
 		return
 	}
 	s.last = kind
-	s.apply(icon)
+	s.apply(icon, template)
 }
 
-func applyLoop(menu *menuState, updateCh <-chan *Snapshot, mono bool, icons *iconState) {
+func applyLoop(menu *menuState, updateCh <-chan *Snapshot, icons *iconState) {
 	for snap := range updateCh {
 		menu.apply(snap)
-		// In color mode the icon doubles as a status indicator. In mono mode
-		// the OS recolors the template icon, so we leave it alone.
-		if !mono && icons != nil {
-			icons.setHighContrast(snap != nil && snap.HighContrastIcon)
-			icons.setRunning(snap != nil && snap.Running)
-		}
+		applyIcon(icons, snap)
 	}
+}
+
+// savedHighContrast reads the choice from the saved config, not the snapshot,
+// which comes back empty while lerd-ui is down. ok is false when the config
+// cannot be read, so the icon on screen is left alone.
+func savedHighContrast() (highContrast, ok bool) {
+	cfg, err := config.LoadGlobal()
+	if err != nil || cfg == nil {
+		return false, false
+	}
+	return cfg.IsHighContrastTrayIcon(), true
+}
+
+// applyIcon sets the icon from a poll.
+func applyIcon(icons *iconState, snap *Snapshot) {
+	if highContrast, ok := savedHighContrast(); ok {
+		icons.setHighContrast(highContrast)
+	}
+	icons.setRunning(snap != nil && snap.Running)
 }
 
 func handleDash(item *systray.MenuItem, refresh func()) {
 	for range item.ClickedCh {
-		// Prefer the desktop app when it's the registered lerd:// handler.
-		if desktopnotify.AppInstalled() {
-			if err := desktopnotify.OpenApp(""); err == nil {
-				continue
-			}
-		}
-		if dashboard.Serving() {
-			openURL(dashboard.URL())
-			continue
-		}
-		// Nothing is serving it, so hand the click to `lerd dashboard`, which
-		// starts the stack before opening. Keeps start-then-open in one place
-		// rather than reimplementing the start here.
+		// `lerd dashboard` owns the whole choice: the desktop app, a Chromium
+		// app window or a browser tab, starting the stack first when it is down.
 		go runAndRefresh(lerdCmd("dashboard"), refresh)
 	}
 }
 
-func handleToggle(item *systray.MenuItem, refresh func()) {
-	for range item.ClickedCh {
+// handleToggle starts or stops lerd. Either can take a while, so the item says
+// what is happening and, in colour mode, the icon blinks until it is done.
+func handleToggle(menu *menuState, icons *iconState, refresh func()) {
+	for range menu.mToggle.ClickedCh {
+		arg, ok := menu.claim()
+		if !ok {
+			continue
+		}
 		go func() {
-			snap := fetchSnapshot()
-			var arg string
-			if snap.Running {
-				arg = "stop"
-			} else {
-				arg = "start"
+			stop := func() {}
+			if icons != nil {
+				stop = icons.pulse()
 			}
-			runAndRefresh(lerdCmd(arg), refresh)
+			err := runLifecycle(arg)
+			// On success show the outcome until the refresh confirms it, so the
+			// item does not flash back to the old state in between.
+			if err == nil && icons != nil {
+				icons.setRunning(arg == "start")
+			}
+			stop()
+			menu.finish(err == nil)
+			refresh()
 		}()
 	}
+}
+
+// runLifecycle starts or stops lerd through lerd-ui, or the CLI when lerd-ui
+// is not answering.
+func runLifecycle(arg string) error {
+	if reached, err := lifecycleViaUI(arg); reached {
+		return err
+	}
+	return lerdCmd(arg).Run()
 }
 
 func handleAutostart(item *systray.MenuItem, refresh func()) {
@@ -641,6 +610,12 @@ func handleUpdate(item *systray.MenuItem) {
 }
 
 func openUpdateTerminal(latestVer string) {
+	// lerd-ui first: lerd update restarts the tray, and a terminal started here
+	// sits in the tray's unit, which systemd kills whole, update included.
+	uiErr := uiUpdateTerminal()
+	if uiErr == nil {
+		return
+	}
 	script := fmt.Sprintf(
 		`echo "Lerd update available: v%s"; `+
 			`read -rp "Update now? [y/N] " ans; `+
@@ -656,11 +631,90 @@ func openUpdateTerminal(latestVer string) {
 		{"xterm", "-e", "bash", "-c", script},
 	}
 	for _, t := range terminals {
-		if _, err := exec.LookPath(t[0]); err == nil {
-			_ = exec.Command(t[0], t[1:]...).Start()
+		if _, err := lookPathFn(t[0]); err == nil {
+			_ = startCmdFn(t[0], t[1:]...)
 			return
 		}
 	}
+	fmt.Fprintf(lerdBinWarnW, "lerd-tray: could not open a terminal to run lerd update: %v\n", uiErr)
+}
+
+// lookPathFn, startCmdFn and uiUpdateTerminal are seams for tests.
+var (
+	lookPathFn       = exec.LookPath
+	startCmdFn       = startOwnScope
+	uiUpdateTerminal = requestUpdateTerminal
+)
+
+// startOwnScope starts a command outside the tray's unit, which lerd update
+// restarts, taking everything inside it down.
+func startOwnScope(name string, args ...string) error {
+	bin, rest := lerdSystemd.OwnScope(name, args)
+	return exec.Command(bin, rest...).Start()
+}
+
+// requestUpdateTerminal asks lerd-ui to open the user's terminal on lerd update.
+// lifecycleViaUI has lerd-ui start or stop lerd; reached is false only when it
+// is not answering: as the tray's child, a start died when it relaunched the tray.
+func lifecycleViaUI(arg string) (reached bool, err error) {
+	req, err := http.NewRequest(http.MethodPost, apiBase+"/api/lerd/"+arg, nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("X-Lerd-CSRF", "1")
+	// No timeout: a cold start streams progress for minutes.
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 300 {
+		return true, fmt.Errorf("lerd-ui answered %s", res.Status)
+	}
+	return true, lifecycleFailure(res.Body)
+}
+
+// lifecycleFailure reads a start's NDJSON progress or a stop's JSON answer and
+// returns the failure either one reports.
+func lifecycleFailure(body io.Reader) error {
+	dec := json.NewDecoder(body)
+	for {
+		var line struct {
+			Phase string `json:"phase"`
+			OK    *bool  `json:"ok"`
+			Error string `json:"error"`
+		}
+		if err := dec.Decode(&line); err != nil {
+			return nil
+		}
+		if line.Phase == "failed" || (line.OK != nil && !*line.OK) {
+			return errors.New(line.Error)
+		}
+	}
+}
+
+func requestUpdateTerminal() error {
+	req, err := http.NewRequest(http.MethodPost, apiBase+"/api/lerd/update-terminal", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Lerd-CSRF", "1")
+	res, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	var body struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
+		return fmt.Errorf("lerd-ui answered %s", res.Status)
+	}
+	if !body.OK {
+		return errors.New(body.Error)
+	}
+	return nil
 }
 
 func handleQuit(item *systray.MenuItem, cancel context.CancelFunc) {
@@ -668,12 +722,4 @@ func handleQuit(item *systray.MenuItem, cancel context.CancelFunc) {
 	cancel()
 	_ = lerdCmd("quit").Run()
 	systray.Quit()
-}
-
-func openURL(url string) {
-	cmd := "open"
-	if runtime.GOOS == "linux" {
-		cmd = "xdg-open"
-	}
-	_ = exec.Command(cmd, url).Start()
 }

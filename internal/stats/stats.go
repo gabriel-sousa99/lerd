@@ -26,6 +26,8 @@ type ContainerStat struct {
 	MemBytes   int64   `json:"mem_bytes"`
 	MemLimit   int64   `json:"mem_limit_bytes"`
 	MemPercent float64 `json:"mem_percent"`
+	// Orphaned marks a service container with no installed service behind it.
+	Orphaned bool `json:"orphaned,omitempty"`
 }
 
 // Snapshot is the aggregated view returned by Read. Totals are summed
@@ -52,12 +54,10 @@ var numCPU = runtime.NumCPU
 
 const readTimeout = 6 * time.Second
 
-// CacheTTL is how often Cached pays for a refresh. It also sets the window each
-// row's CPU is averaged over, since the rate is measured between refreshes. The
-// cgroup read costs milliseconds, but the podman fallback still streams for ~2s,
-// so every surface polling this package must tick faster than the TTL or it
-// misses the cache every time.
-const CacheTTL = 10 * time.Second
+// CacheTTL is how often Cached pays for a refresh and the window CPU is averaged
+// over. On macOS each refresh streams podman stats in the VM for ~2s, so every
+// poller must tick faster than the TTL or it misses the cache every time.
+const CacheTTL = 30 * time.Second
 
 // Read returns a fresh snapshot. Callers that need caching go through Cached,
 // which shares one refresh between lerd-ui and the TUI.
@@ -67,12 +67,9 @@ func Read() Snapshot {
 		UpdatedAt:  time.Now(),
 	}
 
-	// Every lerd container runs as a quadlet unit, so one pass over the units'
-	// cgroups measures the containers and lerd's own daemons the same way, in a
-	// handful of file reads. `podman stats` is the fallback for a platform with no
-	// user units (macOS), where it is the only source: streaming it per refresh
-	// cost more CPU than everything it was measuring, and charged that cost to
-	// lerd-ui, which spawns it.
+	// The host reader measures containers and lerd's own processes in one cheap
+	// pass. Streaming `podman stats` per refresh cost more CPU than it measured,
+	// so it is only the fallback, and on macOS the source for container rows.
 	rows, _ := hostReaderFn()
 	if len(rows) == 0 {
 		rows, _ = readerFn()

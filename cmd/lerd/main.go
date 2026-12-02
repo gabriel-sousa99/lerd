@@ -17,6 +17,7 @@ import (
 
 	"bytes"
 	"net/http"
+	"net/url"
 
 	"github.com/gabriel-sousa99/lerd/internal/activityping"
 	"github.com/gabriel-sousa99/lerd/internal/certs"
@@ -30,16 +31,21 @@ import (
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
 	"github.com/gabriel-sousa99/lerd/internal/imagepull"
 	"github.com/gabriel-sousa99/lerd/internal/lifecycle"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
 	nodeDet "github.com/gabriel-sousa99/lerd/internal/node"
 	phpDet "github.com/gabriel-sousa99/lerd/internal/php"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
+	"github.com/gabriel-sousa99/lerd/internal/plugins"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
+	"github.com/gabriel-sousa99/lerd/internal/services"
 	"github.com/gabriel-sousa99/lerd/internal/siteops"
 	"github.com/gabriel-sousa99/lerd/internal/store"
+	"github.com/gabriel-sousa99/lerd/internal/supervisor"
 	lerdSystemd "github.com/gabriel-sousa99/lerd/internal/systemd"
+	"github.com/gabriel-sousa99/lerd/internal/tools"
 	"github.com/gabriel-sousa99/lerd/internal/ui"
 	"github.com/gabriel-sousa99/lerd/internal/version"
 	"github.com/gabriel-sousa99/lerd/internal/watcher"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 	"github.com/spf13/cobra"
 )
 
@@ -50,9 +56,9 @@ import (
 // socket. 500ms is more than enough for a loopback round-trip and is barely
 // perceptible. If lerd-ui isn't running the POST fails fast and the CLI
 // command still succeeds.
-func notifyLerdUI(_ string) {
+func notifyLerdUI(unit string) {
 	client := &http.Client{Timeout: 500 * time.Millisecond}
-	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:7073/api/internal/notify", bytes.NewReader(nil))
+	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:7073/api/internal/notify?unit="+url.QueryEscape(unit), bytes.NewReader(nil))
 	if err != nil {
 		return
 	}
@@ -72,6 +78,11 @@ func main() {
 	// ui.Start reassigns this in its own process for a direct in-process
 	// publish; in the CLI/MCP processes we HTTP-POST to the dashboard.
 	podman.AfterUnitChange = notifyLerdUI
+	// The host's nginx runs as a service unit, written through the same manager.
+	webserver.UseServiceManager(services.Mgr.WriteServiceUnitIfChanged)
+	// A tool install restarts nothing, so it says so itself; no unit means every
+	// cached update answer in lerd-ui is dropped.
+	tools.OnStampWritten = func() { notifyLerdUI("") }
 
 	// A PHP image (re)build orphans the previous image. Flag it here and reclaim
 	// once when the command finishes, so a multi-version install/update coalesces
@@ -148,6 +159,7 @@ func main() {
 	root.AddCommand(cli.NewWorktreeCmd())
 	root.AddCommand(cli.NewRuntimeCmd())
 	root.AddCommand(cli.NewNodeInstallCmd())
+	root.AddCommand(cli.NewNodeUpdateCmd())
 	root.AddCommand(cli.NewNodeUninstallCmd())
 	root.AddCommand(cli.NewNodeUseCmd())
 	root.AddCommand(cli.NewNodeManageCmd())
@@ -197,6 +209,7 @@ func main() {
 	root.AddCommand(cli.NewOctaneReloadCmd())
 	root.AddCommand(cli.NewAutostartCmd())
 	root.AddCommand(cli.NewMCPCmd())
+	root.AddCommand(cli.NewLSPCmd())
 	root.AddCommand(cli.NewMCPInjectCmd())
 	root.AddCommand(cli.NewMCPEjectCmd())
 	root.AddCommand(cli.NewMCPEnableGlobalCmd())
@@ -204,6 +217,7 @@ func main() {
 	root.AddCommand(cli.NewFetchCmd())
 	root.AddCommand(cli.NewDbCmd())
 	root.AddCommand(cli.NewDbImportCmd())
+	root.AddCommand(cli.NewS3ImportCmd())
 	root.AddCommand(cli.NewDbExportCmd())
 	root.AddCommand(cli.NewDbCreateCmd())
 	root.AddCommand(cli.NewDbShellCmd())
@@ -214,6 +228,7 @@ func main() {
 	root.AddCommand(cli.NewDbSnapshotKeepCmd())
 	root.AddCommand(cli.NewDbSnapshotAutoCmd())
 	root.AddCommand(cli.NewDbMoveCmd())
+	root.AddCommand(cli.NewDbUseCmd())
 	root.AddCommand(cli.NewDbExtensionCmd())
 	root.AddCommand(cli.NewClientExecCmd())
 	root.AddCommand(cli.NewShimsCmd())
@@ -222,12 +237,18 @@ func main() {
 	root.AddCommand(cli.NewXdebugCmd())
 	root.AddCommand(cli.NewDumpCmd())
 	root.AddCommand(cli.NewIdleCmd())
+	root.AddCommand(cli.NewStreamingCmd())
+	root.AddCommand(cli.NewMultiUserCmd())
 	root.AddCommand(cli.NewWSLSetupCmd())
+	root.AddCommand(cli.NewWSLTermCmd())
 	root.AddCommand(cli.NewProfileCmd())
+	root.AddCommand(cli.NewBrowserLogsCmd())
 	root.AddCommand(cli.NewNotifyCmd())
 	root.AddCommand(cli.NewPhpExtCmd())
 	root.AddCommand(cli.NewPhpBunCmd())
 	root.AddCommand(cli.NewPhpPkgCmd())
+	root.AddCommand(cli.NewPhpOdbcCmd())
+	root.AddCommand(cli.NewPhpTrustHostCACmd())
 	root.AddCommand(cli.NewPhpPortsCmd())
 	root.AddCommand(cli.NewPestBrowserCmd())
 	root.AddCommand(cli.NewPhpIniCmd())
@@ -236,6 +257,7 @@ func main() {
 	}
 	root.AddCommand(cli.NewShareCmd())
 	root.AddCommand(cli.NewShareToolCmd())
+	root.AddCommand(cli.NewShareOptionCmd())
 	root.AddCommand(cli.NewShareDomainCmd())
 	root.AddCommand(cli.NewShareTokenCmd())
 	root.AddCommand(cli.NewShareNgrokArgsCmd())
@@ -249,7 +271,6 @@ func main() {
 	root.AddCommand(cli.NewNewCmd())
 	root.AddCommand(cli.NewSetupCmd())
 	root.AddCommand(cli.NewMinioMigrateCmd())
-	root.AddCommand(cli.NewImportCmd())
 	root.AddCommand(cli.NewSailCmd())
 	root.AddCommand(cli.NewPauseCmd())
 	root.AddCommand(cli.NewUnpauseCmd())
@@ -259,6 +280,9 @@ func main() {
 	root.AddCommand(cli.NewDNSDisableCmd())
 	root.AddCommand(cli.NewDNSRepairCmd())
 	root.AddCommand(cli.NewDNSForwarderCmd())
+	root.AddCommand(cli.NewPortForwardCmd())
+	root.AddCommand(cli.NewDNSServeCmd())
+	root.AddCommand(cli.NewDevServerFilesCmd())
 	root.AddCommand(cli.NewLANCmd())
 	root.AddCommand(cli.NewLANExposeCmd())
 	root.AddCommand(cli.NewLANUnexposeCmd())
@@ -273,7 +297,9 @@ func main() {
 	root.AddCommand(cli.NewRemoteControlStatusCmd())
 	root.AddCommand(cli.NewRemoteControlFullAccessCmd())
 	root.AddCommand(newWatchCmd())
+	root.AddCommand(newSuperviseCmd())
 	root.AddCommand(newServeUICmd())
+	root.AddCommand(cli.NewPluginCmd())
 
 	// queue:start, horizon:reload and the rest are generated from the workers the
 	// current project's framework declares, so a worker added to the store gets
@@ -285,6 +311,10 @@ func main() {
 			root.AddCommand(cmd)
 		}
 	}
+
+	// Plugins register after every built-in, framework worker commands included,
+	// so a plugin can never shadow one.
+	cli.AddPluginCommands(root)
 
 	maybeDispatchVendorBin(root)
 
@@ -317,7 +347,11 @@ func maybeDispatchVendorBin(root *cobra.Command) {
 	if err != nil {
 		return
 	}
-	if !cli.VendorBinExists(cwd, first) {
+	if !cli.VendorBinExists(cwd, first) && !cli.HasVendorBinTool(cwd, first) {
+		if err := cli.MissingVendorBin(cwd, first); err != nil {
+			feedback.Fail(err)
+			os.Exit(1)
+		}
 		return
 	}
 	rest := os.Args[2:]
@@ -459,6 +493,26 @@ func shutdownOnSignal(sigs <-chan os.Signal, quit func() error, cancel context.C
 	cancel()
 }
 
+// newSuperviseCmd returns the command lerd-supervisor runs on macOS: it keeps
+// every worker running until launchd or lerd stops it.
+func newSuperviseCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:    "supervise",
+		Short:  "Supervise workers (macOS daemon)",
+		Hidden: true,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			if !platform.Current.WorkerSupervisor {
+				return fmt.Errorf("lerd supervise runs on macOS only; systemd supervises workers here")
+			}
+			sigs := make(chan os.Signal, 1)
+			signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+			defer signal.Stop(sigs)
+			supervisor.Run(sigs)
+			return nil
+		},
+	}
+}
+
 // newWatchCmd returns the watch command (used by the watcher systemd service).
 func newWatchCmd() *cobra.Command {
 	return &cobra.Command{
@@ -495,10 +549,41 @@ func newWatchCmd() *cobra.Command {
 
 			fmt.Println("Lerd watcher started, monitoring:", cfg.ParkedDirectories)
 
+			if platform.Current.WorkerSupervisor {
+				go func() {
+					if err := cli.EnsureSupervisor(); err != nil {
+						fmt.Printf("[WARN] lerd-supervisor: %v\n", err)
+					}
+				}()
+			}
+
+			go func() {
+				if err := watcher.ServePprof(); err != nil {
+					fmt.Printf("[WARN] watcher pprof socket: %v\n", err)
+				}
+			}()
+
 			// Ensure the catch-all default vhost is always present.
-			if err := nginx.EnsureDefaultVhost(); err != nil {
+			if err := webserver.EnsureDefaultSite(); err != nil {
 				fmt.Printf("[WARN] default vhost: %v\n", err)
 			}
+
+			// A quadlet written while a host path existed still names it after
+			// that path goes, and podman refuses the container rather than
+			// skipping the mount, so every site on that version answers 502 in a
+			// restart loop. Rewriting drops what is gone; the units retry every
+			// two seconds, so they come up on their own from here.
+			if stale := podman.StaleQuadletMounts(); len(stale) > 0 {
+				fmt.Printf("[WARN] dropping mounts that no longer exist: %s\n", strings.Join(stale, ", "))
+				if _, err := podman.HealStaleQuadletMounts(); err != nil {
+					fmt.Printf("[WARN] rewriting quadlets: %v\n", err)
+				}
+			}
+
+			// The provided-env files live on tmpfs, and nothing else refills
+			// them after a reboot: systemd brings the sites back up without
+			// lerd start. A provider can hang, so it must not hold up readiness.
+			go cli.RestoreProvidedEnv()
 
 			// Periodically catch deletions that happen while the watcher is busy.
 			go func() {
@@ -543,17 +628,18 @@ func newWatchCmd() *cobra.Command {
 					},
 					func(sitePath, worktreeName string) {
 						if syncWorktree(sitePath, worktreeName, "added", false) {
-							if err := nginx.Reload(); err != nil {
+							if err := webserver.Reload(); err != nil {
 								fmt.Printf("[WARN] nginx reload: %v\n", err)
 							}
 						}
 						// Teach the access feed the new domain now, so the worktree's
 						// first request lands in its request timing rather than nowhere.
 						watcher.RefreshWorktreeIndex()
+						emitWorktreeEvent(plugins.EventWorktreeAdded, sitePath, worktreeName)
 					},
 					func(sitePath, worktreeName string) {
 						if syncWorktree(sitePath, worktreeName, "changed", true) {
-							if err := nginx.Reload(); err != nil {
+							if err := webserver.Reload(); err != nil {
 								fmt.Printf("[WARN] nginx reload: %v\n", err)
 							}
 							eventbus.Default.Publish(eventbus.KindSites)
@@ -579,13 +665,18 @@ func newWatchCmd() *cobra.Command {
 							if err := cli.StopAllWorkersForWorktree(site.Name, worktreeName); err != nil {
 								fmt.Printf("[WARN] stopping worktree workers for %s/%s: %v\n", site.Name, worktreeName, err)
 							}
+							if err := config.ReleaseWorktreeHostPort(site.Name, worktreeName); err != nil {
+								fmt.Printf("[WARN] releasing worktree port for %s/%s: %v\n", site.Name, worktreeName, err)
+							}
 						}
 						if cleanupWorktreeVhosts(site) {
-							if err := nginx.Reload(); err != nil {
+							if err := webserver.Reload(); err != nil {
 								fmt.Printf("[WARN] nginx reload: %v\n", err)
 							}
 						}
 						cli.DropOrphanedWorktreeLANShares(site, liveBranchesForSite(site))
+						refreshFrankenPHPWorktreeMounts(site)
+						emitWorktreeEvent(plugins.EventWorktreeRemoved, sitePath, worktreeName)
 					},
 				)
 				if err != nil {
@@ -605,13 +696,12 @@ func newWatchCmd() *cobra.Command {
 			// (which bake the gateway IP into proxy_pass on Linux) are
 			// regenerated so they don't point at the old, now-dead address.
 			watcher.OnGatewayIPChange = cli.RegenerateHostProxyVhostsOnGatewayChange
+			watcher.RepointStaleHostProxy = cli.RepointStaleHostProxySites
 			go watcher.WatchHostGateway(30*time.Second, nil)
 
-			// Self-heal exec-mode framework workers on macOS. Container mode
-			// uses podman --restart=always; exec mode runs guard scripts
-			// under launchd that can be left orphaned by an interrupted
-			// migration or sleep/wake bridge churn. No-op on Linux.
-			go watcher.WatchExecWorkers(60 * time.Second)
+			// Restart a running dev server after its packages are installed again,
+			// from the dashboard or a terminal: npm ci deletes the config it runs on.
+			go watcher.WatchDevServerInstalls(10 * time.Second)
 
 			// Re-apply the reload watcher's poll cadence when the machine is
 			// plugged in or unplugged. The interval is baked into a worker's
@@ -620,24 +710,30 @@ func newWatchCmd() *cobra.Command {
 			// reload watcher doesn't have to poll.
 			go watcher.WatchPower(30 * time.Second)
 
+			// Turn streaming mode on while the screen is shared, for users who
+			// opted in. Returns at once on hosts without PipeWire.
+			go watcher.WatchScreenShare(10 * time.Second)
+
+			// Hand lerd's ports between users of one machine, for those who
+			// opted in with lerd multi-user enable.
+			go watcher.WatchSeat(5 * time.Second)
+
 			// Reclaim orphaned lerd images (safe tier) on a slow daily cadence,
 			// so rebuild leftovers and stale base images don't pile up. Gated by
 			// the auto_cleanup config; never touches service images (--deep).
 			go watcher.WatchCleanup(time.Hour)
 
-			// Take the scheduled database snapshots of every site the
-			// automatic-snapshot policy covers, and prune what retention has
-			// expired. Off unless the user turns it on; the hourly tick only
-			// decides whether the configured schedule is due.
-			go watcher.WatchAutoSnapshot(time.Hour)
+			// A lerd killed outright leaves its container commands running.
+			go watcher.WatchExecGuard(time.Minute)
 
 			// Keep the cached framework store index fresh so offline detection and
 			// listing resolve the full catalogue without a network round trip.
 			go store.WatchIndex(6 * time.Hour)
 
 			// Cache the mark of every preset the service store publishes, so the
-			// discovery grid draws a service's own logo before it is installed.
-			go store.WatchServiceIcons(6 * time.Hour)
+			// discovery grid draws a service's own logo before it is installed, and
+			// re-read the definition of every service already installed here.
+			go store.WatchServiceStore(6 * time.Hour)
 
 			// Idle-suspend: suspends/resumes workers by activity. The whole session,
 			// including the source-file watcher passed here, only runs while the
@@ -677,6 +773,14 @@ func newWatchCmd() *cobra.Command {
 				},
 			)
 
+			// Take the scheduled database snapshots of every site the
+			// automatic-snapshot policy covers, and prune what retention has
+			// expired. Off unless the user turns it on; the hourly tick only
+			// decides whether the configured schedule is due. Started after the
+			// idle engine exists, since its first pass may have to wake a
+			// sleeping database through it.
+			go watcher.WatchAutoSnapshot(time.Hour)
+
 			// Watch key site config files and signal queue:restart on change.
 			go func() {
 				err := watcher.WatchSiteFiles(
@@ -706,32 +810,30 @@ func newWatchCmd() *cobra.Command {
 						// the empty values with defaults.
 						if !site.IsCustomContainer() && !site.IsHostProxy() {
 							// Re-detect PHP version in case .lerd.yaml or .php-version changed.
-							{
+							// A paused site's PHP may be uninstalled; resuming settles it.
+							if !site.Paused {
 								phpMin, phpMax := "", ""
 								if site.Framework != "" {
 									if fw, fwOk := config.GetFrameworkForDir(site.Framework, sitePath); fwOk {
 										phpMin, phpMax = fw.PHP.Min, fw.PHP.Max
 									}
 								}
-								detected := phpDet.DetectVersionClamped(sitePath, phpMin, phpMax, site.PHPVersion)
+								detected := phpDet.DetectVersionKeeping(sitePath, phpMin, phpMax, site.PHPVersion)
+								if !acceptDetectedPHP(site.Name, site.PHPVersion, detected, phpDet.IsInstalled, os.Stdout) {
+									detected = site.PHPVersion
+								}
 								if detected != site.PHPVersion {
 									fmt.Printf("PHP version changed for %s: %s -> %s\n", site.Name, site.PHPVersion, detected)
 									site.PHPVersion = detected
 									siteChanged = true
-									if !site.Paused {
-										if site.Secured {
-											_ = nginx.GenerateSSLVhost(*site, detected)
-										} else {
-											_ = nginx.GenerateVhost(*site, detected)
-										}
-										if err := nginx.Reload(); err != nil {
-											fmt.Printf("[WARN] nginx reload after php version change for %s: %v\n", site.Name, err)
-										}
+									_ = webserver.ApplySite(*site)
+									if err := webserver.Reload(); err != nil {
+										fmt.Printf("[WARN] nginx reload after php version change for %s: %v\n", site.Name, err)
 									}
 								}
 							}
 
-							// Re-detect Node version in case .lerd.yaml, .node-version, or .nvmrc changed.
+							// Re-detect Node version in case .lerd.yaml or a Node version file changed.
 							if detected, detErr := nodeDet.DetectVersion(sitePath); detErr == nil && detected != site.NodeVersion {
 								fmt.Printf("Node version changed for %s: %s -> %s\n", site.Name, site.NodeVersion, detected)
 								site.NodeVersion = detected
@@ -742,10 +844,15 @@ func newWatchCmd() *cobra.Command {
 						if siteChanged {
 							_ = config.AddSite(*site)
 						}
+						// A pull can add a service to .lerd.yaml; start it and point the env at it.
+						if applied := cli.WirePulledServices(site); len(applied) > 0 {
+							fmt.Printf("Wired new services for %s: %s\n", site.Name, strings.Join(applied, ", "))
+							eventbus.Default.Publish(eventbus.KindSites)
+						}
 						if err := cli.QueueRestartForSite(site.Name, sitePath, site.PHPVersion); err != nil {
 							fmt.Printf("[WARN] queue restart for %s: %v\n", site.Name, err)
 						}
-						eventbus.Default.Publish(eventbus.KindSites)
+						announceSiteFilesChanged()
 					},
 				)
 				if err != nil {
@@ -758,13 +865,19 @@ func newWatchCmd() *cobra.Command {
 			// (lerd-ui, lerd-tray, test harnesses), then reconcile.
 			notifyReadyThenScan(lerdSystemd.NotifyReady, func() { bootScan(cfg) })
 
-			return watcher.Watch(ctx, cfg.ParkedDirectories, func(projectPath string) {
+			parked := func() []string {
+				if c, err := config.LoadGlobal(); err == nil {
+					return c.ParkedDirectories
+				}
+				return cfg.ParkedDirectories
+			}
+			return watcher.Watch(ctx, parked, func(projectPath string) {
 				fmt.Printf("New project detected: %s\n", projectPath)
 				registered, err := cli.RegisterProject(projectPath, cfg)
 				if err != nil {
 					fmt.Printf("[WARN] registering %s: %v\n", projectPath, err)
 				} else if registered {
-					if err := nginx.Reload(); err != nil {
+					if err := webserver.Reload(); err != nil {
 						fmt.Printf("[WARN] nginx reload: %v\n", err)
 					}
 					eventbus.Default.Publish(eventbus.KindSites)
@@ -796,6 +909,18 @@ func liveBranchesForSite(site *config.Site) map[string]bool {
 		out[w.Branch] = true
 	}
 	return out
+}
+
+// emitWorktreeEvent tells plugins about a worktree of a linked site. worktree
+// is git's name for it, the directory under .git/worktrees.
+func emitWorktreeEvent(event, sitePath, worktree string) {
+	site, err := config.FindSiteByPath(sitePath)
+	if err != nil {
+		return
+	}
+	payload := plugins.SitePayload(site)
+	payload["worktree"] = worktree
+	plugins.Emit(event, payload)
 }
 
 func mainRepoSitePaths() []string {
@@ -866,7 +991,7 @@ func bootScan(cfg *config.GlobalConfig) {
 	}
 
 	if reloadNeeded {
-		if err := nginx.Reload(); err != nil {
+		if err := webserver.Reload(); err != nil {
 			fmt.Printf("[WARN] nginx reload: %v\n", err)
 		}
 	}
@@ -945,6 +1070,7 @@ func scanWorktrees() ([]func(), bool) {
 		// the watcher was offline (event-driven cleanup needs fsnotify).
 		site := s
 		cli.DropOrphanedWorktreeDBs(&site)
+		refreshFrankenPHPWorktreeMounts(&site)
 		// ServableWorktrees excludes any worktree whose subdomain is owned by a
 		// group secondary: the secondary serves that exact host already.
 		worktrees, err := gitpkg.ServableWorktrees(s.Path, s.PrimaryDomain())
@@ -955,8 +1081,14 @@ func scanWorktrees() ([]func(), bool) {
 		// worktree any more — branch renames and detached→named transitions
 		// leave the previous name behind, and that orphan still routes to
 		// the same checkout, masking the new vhost.
-		if removeStaleWorktreeVhosts(&site, worktrees) {
+		if len(removeStaleWorktreeVhosts(&site, worktrees)) > 0 {
 			generated = true
+		}
+		if len(worktrees) > 0 {
+			if err := webserver.RefuseWorktree(site); err != nil {
+				fmt.Printf("[WARN] worktrees of %s not served: %v\n", site.Name, err)
+				continue
+			}
 		}
 		if len(worktrees) == 0 {
 			// A plain secured site never hits the worktree reissue below, so
@@ -995,7 +1127,7 @@ func scanWorktrees() ([]func(), bool) {
 				// name that version's FPM container or the branch is served by
 				// the parent's PHP.
 				effectivePHP := config.WorktreePHPVersion(wt.Path, s.PHPVersion)
-				if err := nginx.GenerateWorktreeVhostFor(wt.Domain, wt.Path, effectivePHP, s.PrimaryDomain(), s.Name, wt.Branch, s.Secured); err != nil {
+				if err := webserver.ApplyWorktree(wt.Domain, wt.Path, effectivePHP, s.PrimaryDomain(), s.Name, wt.Branch, s.Secured); err != nil {
 					fmt.Printf("[WARN] worktree vhost for %s: %v\n", wt.Domain, err)
 					continue
 				}
@@ -1013,6 +1145,7 @@ func scanWorktrees() ([]func(), bool) {
 // workers, in that order because each one needs what the previous put in place.
 // The vhost is already written and reloaded by the time this runs.
 func provisionWorktree(site config.Site, wt gitpkg.Worktree) {
+	seedWorktreeSQLite(&site, wt)
 	// Skip the install when the UI/CLI holds the cross-process lock: it is
 	// running composer/npm install with streamed output and would race the
 	// watcher's vendor seed otherwise.
@@ -1038,6 +1171,14 @@ func provisionWorktree(site config.Site, wt gitpkg.Worktree) {
 	// boot too, not just when fsnotify fires onAdded. Without this, units
 	// stopped during downtime never come back.
 	cli.AutoStartOptedInWorktreeWorkers(&site, wt.Path, config.WorktreePHPVersion(wt.Path, site.PHPVersion))
+}
+
+func seedWorktreeSQLite(site *config.Site, wt gitpkg.Worktree) {
+	if seeded, err := cli.SeedWorktreeSQLite(site, wt.Path); err != nil {
+		fmt.Printf("[WARN] SQLite database for worktree %s: %v\n", wt.Branch, err)
+	} else if seeded {
+		fmt.Printf("Worktree DB: copied the SQLite database into %s\n", wt.Branch)
+	}
 }
 
 // rescanWorktreeInstalls re-runs EnsureWorktreeDeps for any worktree whose
@@ -1085,6 +1226,11 @@ func syncWorktree(sitePath, worktreeName, action string, pruneStale bool) bool {
 	if site.Paused {
 		return false
 	}
+	// A plain git worktree add reaches here without the refusal lerd's own add gives.
+	if err := webserver.RefuseWorktree(*site); err != nil {
+		fmt.Printf("[WARN] worktree %s not served: %v\n", worktreeName, err)
+		return false
+	}
 	worktrees, err := gitpkg.ServableWorktrees(sitePath, site.PrimaryDomain())
 	if err != nil {
 		return false
@@ -1095,6 +1241,11 @@ func syncWorktree(sitePath, worktreeName, action string, pruneStale bool) bool {
 	for _, wt := range worktrees {
 		if wt.Name != worktreeName {
 			continue
+		}
+		// Ahead of the install so the site answers its first request. Only on
+		// creation: a database the user deleted from the worktree stays deleted.
+		if shouldProvisionWorktreeDBOnSync(action) {
+			seedWorktreeSQLite(site, wt)
 		}
 		// Skip the install when the UI/CLI holds the cross-process lock:
 		// it is running composer/npm install with streamed output and
@@ -1132,7 +1283,7 @@ func syncWorktree(sitePath, worktreeName, action string, pruneStale bool) bool {
 			return true
 		}
 		effectivePHP := config.WorktreePHPVersion(wt.Path, site.PHPVersion)
-		vhostErr := nginx.GenerateWorktreeVhostFor(wt.Domain, wt.Path, effectivePHP, site.PrimaryDomain(), site.Name, wt.Branch, site.Secured)
+		vhostErr := webserver.ApplyWorktree(wt.Domain, wt.Path, effectivePHP, site.PrimaryDomain(), site.Name, wt.Branch, site.Secured)
 		if site.Secured {
 			if reissueErr := certs.ReissueCertForWorktree(*site); reissueErr != nil {
 				fmt.Printf("[WARN] reissue cert for worktree %s: %v\n", wt.Domain, reissueErr)
@@ -1183,82 +1334,51 @@ func shouldInheritNginxOnSync(action string) bool {
 	return action == "added"
 }
 
-// cleanupWorktreeVhosts removes all subdomain vhosts for the given site's
-// domain, then re-generates for worktrees still on disk. Survivors keep their
-// .env; deps and APP_URL are handled by syncWorktree on add/rename, not here.
-func cleanupWorktreeVhosts(site *config.Site) bool {
-	removed := siteops.RemoveWorktreeVhosts(site.PrimaryDomain())
-	worktrees, _ := gitpkg.DetectWorktrees(site.Path, site.PrimaryDomain())
-	// Drop the custom nginx override + backups for worktrees that are truly
-	// gone. removeWorktreeVhosts wipes every worktree vhost, so a survivor is
-	// any worktree still detected on disk; only the rest are pruned.
-	survivors := map[string]bool{}
-	for _, wt := range worktrees {
-		survivors[wt.Domain] = true
+// refreshFrankenPHPWorktreeMounts drops a removed worktree's mount from a
+// FrankenPHP site's quadlet. The container runs on, but its next start would
+// fail on the missing source and take the main site down with it.
+func refreshFrankenPHPWorktreeMounts(site *config.Site) {
+	if !site.IsFrankenPHP() {
+		return
 	}
+	if _, err := podman.RefreshFrankenPHPQuadlet(*site); err != nil {
+		fmt.Printf("[WARN] refreshing %s worktree mounts: %v\n", podman.FrankenPHPContainerName(site.Name), err)
+	}
+}
+
+// cleanupWorktreeVhosts drops the vhost, nginx override and certificate name of
+// every worktree no longer on disk. Survivors are left as they are: theirs may
+// be a proxy vhost or a paused page, which a rebuild here would lose.
+func cleanupWorktreeVhosts(site *config.Site) bool {
+	worktrees, err := gitpkg.DetectWorktrees(site.Path, site.PrimaryDomain())
+	if err != nil {
+		fmt.Printf("[WARN] reading worktrees of %s: %v\n", site.PrimaryDomain(), err)
+		return false
+	}
+	removed := removeStaleWorktreeVhosts(site, worktrees)
 	for _, domain := range removed {
-		if survivors[domain] {
-			continue
-		}
-		// Guard against a separately-registered site whose primary happens to
-		// be a subdomain of this one (e.g. app.test + admin.app.test): its
-		// vhost matches the suffix scan, but its override must not be deleted.
-		if _, err := config.FindSiteByDomain(domain); err == nil {
-			continue
-		}
 		_ = siteops.RemoveCustomNginxConfig(domain)
 	}
-	changed := len(removed) > 0
 	// Shrink the cert SAN list to just the surviving worktrees so removed
 	// branches drop their wildcard SAN.
 	if site.Secured {
-		if reissueErr := certs.ReissueCertForWorktree(*site); reissueErr != nil {
-			fmt.Printf("[WARN] reissue cert for %s: %v\n", site.PrimaryDomain(), reissueErr)
+		if err := certs.ReissueCertForWorktree(*site); err != nil {
+			fmt.Printf("[WARN] reissue cert for %s: %v\n", site.PrimaryDomain(), err)
+			return len(removed) > 0
 		}
+		return true
 	}
-	for _, wt := range worktrees {
-		effectivePHP := config.WorktreePHPVersion(wt.Path, site.PHPVersion)
-		var vhostErr error
-		if site.Secured {
-			vhostErr = nginx.GenerateWorktreeSSLVhost(wt.Domain, wt.Path, effectivePHP, site.PrimaryDomain(), site.Name, wt.Branch)
-		} else {
-			vhostErr = nginx.GenerateWorktreeVhost(wt.Domain, wt.Path, effectivePHP, site.Name, wt.Branch)
-		}
-		if vhostErr != nil {
-			fmt.Printf("[WARN] worktree vhost for %s: %v\n", wt.Domain, vhostErr)
-			continue
-		}
-		changed = true
-	}
-	return changed
+	return len(removed) > 0
 }
 
-func removeStaleWorktreeVhosts(site *config.Site, worktrees []gitpkg.Worktree) bool {
-	current := map[string]bool{}
-	for _, wt := range worktrees {
-		current[wt.Domain+".conf"] = true
+// removeStaleWorktreeVhosts removes the site's worktree vhosts that match none
+// of worktrees and returns their domains.
+func removeStaleWorktreeVhosts(site *config.Site, worktrees []gitpkg.Worktree) []string {
+	keep := make([]string, len(worktrees))
+	for i, wt := range worktrees {
+		keep[i] = wt.Domain
 	}
-	confD := config.NginxConfD()
-	entries, err := os.ReadDir(confD)
-	if err != nil {
-		return false
-	}
-	suffix := "." + site.PrimaryDomain() + ".conf"
-	changed := false
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), suffix) && !current[e.Name()] {
-			// A conf whose domain belongs to a separately-registered site (e.g. a
-			// group secondary at <label>.<primary>) is not a stale worktree vhost;
-			// leave it alone.
-			domain := strings.TrimSuffix(e.Name(), ".conf")
-			if _, err := config.FindSiteByDomain(domain); err == nil {
-				continue
-			}
-			_ = os.Remove(filepath.Join(confD, e.Name()))
-			changed = true
-		}
-	}
-	return changed
+	return siteops.RemoveWorktreeVhosts(site.PrimaryDomain(), keep...)
 }
 
 // removeStale removes registered sites whose paths no longer exist on disk.
@@ -1290,4 +1410,28 @@ func removeStale(_ *config.GlobalConfig) bool {
 		}
 	}
 	return removed
+}
+
+// acceptDetectedPHP reports whether the watcher may move a site onto the PHP
+// version its files now ask for. A version with no FPM container would leave
+// the vhost pointing at nothing, so the site keeps what it is served with and
+// the install is left to lerd link, which builds it first.
+func acceptDetectedPHP(site, current, detected string, installed func(string) bool, w io.Writer) bool {
+	if detected == current || installed(detected) {
+		return true
+	}
+	fmt.Fprintf(w, "[WARN] %s asks for PHP %s, which is not installed; still serving %s (run lerd link to install it)\n", site, detected, current)
+	return false
+}
+
+// notifyUI is notifyLerdUI, swappable for tests.
+var notifyUI = notifyLerdUI
+
+// announceSiteFilesChanged tells both the watcher's own subscribers and lerd-ui
+// that a site's files changed. The event bus is per process, so without the
+// POST an open dashboard only saw a new composer package, and the service it
+// suggests, once its snapshot expired.
+func announceSiteFilesChanged() {
+	eventbus.Default.Publish(eventbus.KindSites)
+	notifyUI("sites")
 }

@@ -20,6 +20,21 @@ export interface Snapshot {
   estimated?: boolean;
 }
 
+// An automatic snapshot says when retention drops it, and a kept one says it
+// never will, so the list answers "will this still be here tomorrow" on sight.
+export function snapshotExpiryLabel(snap: Snapshot): string {
+  if (!snap.auto) return '';
+  if (snap.kept) return m.databases_snapshotKept();
+  if (!snap.expires_at) return m.databases_snapshotAuto();
+  const when = new Date(snap.expires_at).toLocaleString(undefined, {
+    dateStyle: 'medium',
+    timeStyle: 'short'
+  });
+  return snap.estimated
+    ? m.databases_snapshotExpiresAbout({ when })
+    : m.databases_snapshotExpires({ when });
+}
+
 export interface DatabaseEntry {
   name: string;
   size_bytes: number;
@@ -123,11 +138,11 @@ export function createDatabase(service: string, name: string): Promise<Result> {
   return post(service, `/api/databases/${encodeURIComponent(service)}/create`, { name });
 }
 
-// dropDatabase removes one database, and the "<name>_testing" it is paired with
-// when testing is set. The daemon takes both in one call, so the pair the
-// provisioning created is the pair the drop undoes.
-export function dropDatabase(service: string, name: string, testing = false): Promise<Result> {
-  return post(service, `/api/databases/${encodeURIComponent(service)}/drop`, { name, testing });
+// dropDatabase removes one database, and its "<name>_testing" pair when testing
+// is set, in one daemon call so the pair provisioning made is the pair undone.
+// With snapshots set, the snapshots of whatever is dropped go too.
+export function dropDatabase(service: string, name: string, testing = false, snapshots = false): Promise<Result> {
+  return post(service, `/api/databases/${encodeURIComponent(service)}/drop`, { name, testing, snapshots });
 }
 
 export function takeSnapshot(service: string, database: string, name: string): Promise<Result> {

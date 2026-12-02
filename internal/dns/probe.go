@@ -4,6 +4,7 @@ import (
 	"net"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	"github.com/gabriel-sousa99/lerd/internal/lanip"
 )
 
 // Check resolves test-lerd-probe.{tld} and reports whether the answer is one
@@ -33,7 +34,7 @@ func Check(tld string) (bool, error) {
 	}
 	lanIP := ""
 	if exposed {
-		lanIP = primaryLANIP()
+		lanIP = lanip.Primary()
 	}
 
 	for _, addr := range addrs {
@@ -77,15 +78,6 @@ func CheckStatus(tld string) Status {
 	return StatusDown
 }
 
-// DnsmasqAnswer returns the A-record answer lerd's dnsmasq gives for the
-// configured TLD, queried directly on 127.0.0.1:5300 (bypassing the system
-// resolver). Exported so the watcher can compare the published lan:expose
-// mapping against the host's current primary LAN IP and detect drift after a
-// sleep/wake DHCP renew or a network switch.
-func DnsmasqAnswer(tld string) (string, error) {
-	return defaultDnsmasqAnswer(tld)
-}
-
 // DaemonAnswering reports whether lerd's dnsmasq answers on its own port,
 // bypassing the system resolver. It separates a lerd-dns that is gone, which only
 // a unit restart recovers, from one that is alive behind a resolver that stopped
@@ -108,7 +100,7 @@ func dnsmasqDirectOK(tld string) bool {
 		return true
 	}
 	cfg, _ := config.LoadGlobal()
-	if cfg != nil && cfg.LAN.Exposed && answer == primaryLANIP() {
+	if cfg != nil && cfg.LAN.Exposed && answer == lanip.Primary() {
 		return true
 	}
 	return false

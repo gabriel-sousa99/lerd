@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	"github.com/gabriel-sousa99/lerd/internal/lanip"
 )
 
 // Fallback for podman rootless + pasta/netavark/slirp4netns when no other
@@ -36,7 +37,16 @@ var nginxInspectTimeout = 5 * time.Second
 // lerd-nginx directly on the lerd bridge network.
 func WriteContainerHosts() error {
 	hostIP := DetectHostGatewayIP()
-	return WriteContainerHostsWith(hostIP, nginxContainerIP())
+	return WriteContainerHostsWith(hostIP, siteDomainsIP(hostIP))
+}
+
+// siteDomainsIP is where containers send .test requests: lerd-nginx on the
+// bridge, or the host gateway when nginx runs on the host.
+func siteDomainsIP(hostIP string) string {
+	if config.NginxOnHost() {
+		return hostIP
+	}
+	return nginxContainerIP()
 }
 
 // WriteContainerHostsWith writes both hosts files from addresses the caller
@@ -55,6 +65,7 @@ func WriteContainerHostsWith(hostIP, nginxIP string) error {
 	if err := os.MkdirAll(filepath.Dir(hostsPath), 0755); err != nil {
 		return err
 	}
+	config.GuardRealWrite(hostsPath)
 	if err := os.WriteFile(hostsPath, []byte(content), 0644); err != nil {
 		return err
 	}
@@ -117,6 +128,7 @@ func writeBrowserHosts(reg *config.SiteRegistry, nginxIP string, serviceDomains 
 	writeServiceDomains(&sb, nginxIP, serviceDomains)
 
 	browserPath := config.BrowserHostsFile()
+	config.GuardRealWrite(browserPath)
 	if err := os.MkdirAll(filepath.Dir(browserPath), 0755); err != nil {
 		return err
 	}
@@ -143,7 +155,7 @@ func DetectHostGatewayIP() string {
 	// candidate is routable). Fall back to whatever getent returns so the
 	// file is well-formed. The next WriteContainerHosts call (after services
 	// finish starting) gets a fresh probe and updates /etc/hosts in place.
-	if ip := parseHostGatewayFromExec("lerd-nginx"); ip != "" {
+	if ip := parseHostGatewayFromExec(WebServerUnit); ip != "" {
 		return ip
 	}
 	if ip := parseHostGatewayFromProbe(); ip != "" {
@@ -165,10 +177,10 @@ func DetectHostGatewayIPProbeOnly() string {
 // open a TCP connection to on hostProbePort, or "" if no candidate works
 // (or the probe can't run because lerd-nginx isn't up).
 func probeReachableHostIP() string {
-	if !ContainerRunningQuiet("lerd-nginx") {
+	if !ContainerRunningQuiet(WebServerUnit) {
 		return ""
 	}
-	for _, ip := range hostCandidates(parseHostGatewayFromExec("lerd-nginx"), primaryLANIP()) {
+	for _, ip := range hostCandidates(parseHostGatewayFromExec(WebServerUnit), lanip.DummyV4(), lanip.Primary()) {
 		if probeHostFromNginx(ip, hostProbePort) {
 			return ip
 		}
@@ -176,15 +188,11 @@ func probeReachableHostIP() string {
 	return ""
 }
 
-// hostCandidates returns the ordered, deduplicated list of IPs to probe as
-// the host gateway. Order: getent's host.containers.internal (works on
-// macOS/gvproxy and well-configured Linux), the host's primary LAN IP
-// (works whenever the host has any LAN address), and slirp4netns's default
-// 10.0.2.2. host.containers.internal goes first because when it works
-// it's the address Xdebug docs tell users to configure, and on macOS
-// gvproxy makes it the canonical choice. Empty strings are skipped.
-func hostCandidates(getentIP, lanIP string) []string {
-	candidates := make([]string, 0, 3)
+// hostCandidates returns the deduplicated IPs to probe as the host gateway, in
+// order: netavark's host.containers.internal (canonical, gvproxy on macOS), lerd0
+// (independent of the network and not routed on it), the LAN IP, then 10.0.2.2.
+func hostCandidates(getentIP, dummyIP, lanIP string) []string {
+	candidates := make([]string, 0, 4)
 	seen := map[string]bool{}
 	add := func(ip string) {
 		if ip == "" || seen[ip] {
@@ -194,6 +202,7 @@ func hostCandidates(getentIP, lanIP string) []string {
 		candidates = append(candidates, ip)
 	}
 	add(getentIP)
+	add(dummyIP)
 	add(lanIP)
 	add("10.0.2.2")
 	return candidates
@@ -204,7 +213,7 @@ func hostCandidates(getentIP, lanIP string) []string {
 // cheaply verify whether the current /etc/hosts entry is still valid before
 // running a full reprobe. Returns false when lerd-nginx isn't running.
 func HostReachable(ip string) bool {
-	if !ContainerRunningQuiet("lerd-nginx") {
+	if !ContainerRunningQuiet(WebServerUnit) {
 		return false
 	}
 	return probeHostFromNginx(ip, hostProbePort)
@@ -298,7 +307,7 @@ func isInfraHostname(name string) bool {
 // probeHostFromNginx returns true if lerd-nginx can open a TCP connection to
 // ip:port within 2 seconds. Uses busybox nc (-z = scan only, -w = timeout).
 func probeHostFromNginx(ip, port string) bool {
-	return runCapped(execCommand(PodmanBin(), "exec", "lerd-nginx", "nc", "-z", "-w", "2", ip, port), 3*time.Second)
+	return runCapped(execCommand(PodmanBin(), "exec", WebServerUnit, "nc", "-z", "-w", "2", ip, port), 3*time.Second)
 }
 
 // dnsProbeTimeout caps the container-side name lookup. A forwarder that is
@@ -316,7 +325,7 @@ func ResolvesFromNginx(name string) bool {
 	if name == "" {
 		return false
 	}
-	return runCapped(execCommand(PodmanBin(), "exec", "lerd-nginx", "getent", "hosts", name), dnsProbeTimeout)
+	return runCapped(execCommand(PodmanBin(), "exec", WebServerUnit, "getent", "hosts", name), dnsProbeTimeout)
 }
 
 // runCapped runs cmd discarding its output and reports whether it exited 0
@@ -387,7 +396,7 @@ func nginxContainerIP() string {
 // lerd-nginx is absent or stopped, so the watcher can tell "no IP yet" apart
 // from a real address and skip the rewrite instead of writing loopback.
 func LookupNginxContainerIP() string {
-	cmd := execCommand(PodmanBin(), "inspect", "lerd-nginx",
+	cmd := execCommand(PodmanBin(), "inspect", WebServerUnit,
 		"--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}")
 	out, err := outputWithTimeout(cmd, nginxInspectTimeout)
 	if err != nil {

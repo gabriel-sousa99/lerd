@@ -1,18 +1,18 @@
 package siteops
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 
 	"github.com/gabriel-sousa99/lerd/internal/activityping"
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/idle"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
+	"github.com/gabriel-sousa99/lerd/internal/plugins"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/reqstats"
 
 	"github.com/gabriel-sousa99/lerd/internal/certs"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 // IsParkedSite checks whether a site's path is inside one of the parked directories.
@@ -40,6 +40,11 @@ func IsParkedSite(sitePath string, parkedDirs []string) bool {
 // framework workers) running after the site is gone.
 var StopSiteWorkers func(site *config.Site)
 
+// RemoveProvidedEnv, when set, drops a site's env_provider output on unlink.
+// The CLI wires it, since where that lives (host tmpfs or the macOS VM) is a
+// platform detail siteops does not know.
+var RemoveProvidedEnv func(siteName string)
+
 // UnlinkSiteCore performs the shared unlink steps: stop workers, remove vhost,
 // remove certs, update registry (ignore if parked, remove otherwise), update
 // container hosts, and reload nginx.
@@ -55,6 +60,7 @@ func UnlinkSiteCore(site *config.Site, parkedDirs []string) error {
 	if podman.AfterUnitChange != nil {
 		podman.AfterUnitChange("site:" + site.Name)
 	}
+	plugins.Emit(plugins.EventSiteUnlinked, plugins.SitePayload(site))
 	return nil
 }
 
@@ -67,7 +73,7 @@ func TeardownSite(site *config.Site, parkedDirs []string) {
 	}
 	StopSiteShares(site.Name)
 
-	_ = nginx.RemoveVhost(site.PrimaryDomain())
+	_ = webserver.RemoveSite(site.PrimaryDomain())
 	// The site's worktrees are served by subdomain vhosts of their own, and
 	// they go with it: a branch of a site lerd no longer knows about has
 	// nothing left to serve.
@@ -80,6 +86,7 @@ func TeardownSite(site *config.Site, parkedDirs []string) {
 	// Clean up the per-project custom container if this site uses one.
 	// The image is kept so relinking is fast; use `lerd rebuild` to
 	// force a fresh build.
+	podman.ClearCustomBuildFailure(site.Name)
 	if site.IsCustomContainer() {
 		_ = podman.StopUnit(podman.CustomContainerName(site.Name))
 		podman.RemoveCustomContainer(site.Name)
@@ -108,6 +115,12 @@ func TeardownSite(site *config.Site, parkedDirs []string) {
 		_ = config.RemoveSiteFromWorkspaces(site.Name)
 	}
 
+	// The site's env_provider secrets have nothing left to serve. Dropped
+	// after the registry update, so a restore still running sees the site gone.
+	if RemoveProvidedEnv != nil {
+		RemoveProvidedEnv(site.Name)
+	}
+
 	forgetSiteState(site.Name)
 }
 
@@ -116,15 +129,8 @@ func TeardownSite(site *config.Site, parkedDirs []string) {
 // the dropped vhosts into effect.
 func FinishSiteRemoval() error {
 	_ = podman.WriteContainerHosts()
-	if err := podman.RewriteFPMQuadlets(); err != nil {
-		return fmt.Errorf("rewriting FPM quadlets after unlink: %w", err)
-	}
-
-	if err := nginx.Reload(); err != nil {
-		return err
-	}
-
-	return nil
+	_ = podman.RewriteFPMQuadlets()
+	return webserver.ReloadAndSettle()
 }
 
 // forgetSiteState drops the per-site request-timing and idle state the watcher

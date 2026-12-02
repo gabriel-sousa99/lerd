@@ -2,7 +2,7 @@
   "name": "lerd",
   "version": "1.0.0",
   "type": "module",
-  "description": "> Open-source Herd-like local PHP development environment for Linux. > Podman-native, rootless, with a built-in Web UI.",
+  "description": "> Open-source local PHP development environment for Linux, macOS and Windows (WSL2). > Podman-native, rootless, with a built-in Web UI.",
   "main": "index.js",
   "directories": {
     "doc": "docs",
@@ -11,17 +11,17 @@
   "scripts": {
     "dev": "vitepress dev .",
     "build": "vitepress build .",
-    "preview": "vitepress preview ."
+    "preview": "vitepress preview .",
+    "test": "node --test \".vitepress/*.test.mjs\" \".vitepress/theme/*.test.mjs\""
   },
   "devDependencies": {
     "vitepress": "^1.6.4"
   },
   "overrides": {
-    "vite": "^6.4.2",
+    "vite": "^6.4.5",
     "esbuild": "^0.25.0",
-    "postcss": "^8.5.10"
-  },
-  "dependencies": {
-    "asciinema-player": "^3.16.0"
+    "postcss": "^8.5.10",
+    "seroval": "^1.6.3",
+    "seroval-plugins": "^1.6.3"
   }
 }

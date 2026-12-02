@@ -44,6 +44,9 @@ func SupportsMigration(name string) bool {
 // move across data-incompatible SQL versions (e.g. mysql 8.0 → 9.0). Errors
 // when no handler is registered for the service family.
 func MigrateService(name, targetImage string, emit func(PhaseEvent)) error {
+	if externalServiceFor(name) != nil {
+		return fmt.Errorf("%s is an external server, so upgrading it is up to whatever runs it", name)
+	}
 	unlock := lockService(name)
 	defer unlock()
 
@@ -154,18 +157,34 @@ func migrateTargetImage(p *config.Preset, currentImage, version string) (string,
 
 func timestamped() string { return time.Now().UTC().Format("20060102-150405") }
 
+// serviceCmd runs shellCmd where a service's clients live: in its container, or
+// on this machine for an external server, which has none.
+func serviceCmd(ctx context.Context, container string, stdin bool, envPairs []string, shellCmd string) *exec.Cmd {
+	if svc := externalServiceFor(strings.TrimPrefix(container, "lerd-")); svc != nil {
+		return ExternalShell(ctx, svc, shellCmd)
+	}
+	args := []string{"exec"}
+	if stdin {
+		args = append(args, "-i")
+	}
+	for _, kv := range envPairs {
+		args = append(args, "--env", kv)
+	}
+	return podman.CmdContext(ctx, append(args, container, "sh", "-c", shellCmd)...)
+}
+
 // containerExec runs shellCmd inside a running container with a hard timeout.
 // envPairs are passed via the exec env (not argv) so secrets don't leak into
 // /proc/<pid>/cmdline. Captured output includes stderr.
 func containerExec(container, shellCmd string, envPairs []string, stdin *os.File, timeout time.Duration) ([]byte, error) {
+	if svc, ok := strings.CutPrefix(container, "lerd-"); ok {
+		if err := wakeForData(svc); err != nil {
+			return nil, err
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	args := []string{"exec", "-i"}
-	for _, kv := range envPairs {
-		args = append(args, "--env", kv)
-	}
-	args = append(args, container, "sh", "-c", shellCmd)
-	cmd := podman.CmdContext(ctx, args...)
+	cmd := serviceCmd(ctx, container, true, envPairs, shellCmd)
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
@@ -183,12 +202,7 @@ func dumpToHost(container, shellCmd string, envPairs []string, hostPath string, 
 	defer out.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	args := []string{"exec"}
-	for _, kv := range envPairs {
-		args = append(args, "--env", kv)
-	}
-	args = append(args, container, "sh", "-c", shellCmd)
-	cmd := podman.CmdContext(ctx, args...)
+	cmd := serviceCmd(ctx, container, false, envPairs, shellCmd)
 	if err := runStreaming(cmd, out); err != nil {
 		return fmt.Errorf("dump command failed: %w", err)
 	}
@@ -219,12 +233,7 @@ func restoreFromHost(container, shellCmd string, envPairs []string, hostPath str
 	defer in.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	args := []string{"exec", "-i"}
-	for _, kv := range envPairs {
-		args = append(args, "--env", kv)
-	}
-	args = append(args, container, "sh", "-c", shellCmd)
-	cmd := podman.CmdContext(ctx, args...)
+	cmd := serviceCmd(ctx, container, true, envPairs, shellCmd)
 	cmd.Stdin = in
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -348,6 +357,34 @@ func (s *serviceConfigSnapshot) restoreQuadlet(name string) error {
 	return EnsureCustomServiceQuadlet(s.custom)
 }
 
+// moveToTargetImage stops the dumped service, sets its old data dir aside and
+// brings it up on targetImage, rolling back to the old image and data on any
+// failure. Returns where the old data dir now lives.
+func moveToTargetImage(unit, name, targetImage string, snapshot *serviceConfigSnapshot, emit func(PhaseEvent)) (string, error) {
+	emit(PhaseEvent{Phase: "stopping_unit", Unit: unit})
+	if err := podman.StopUnit(unit); err != nil {
+		return "", fmt.Errorf("stopping %s: %w", unit, err)
+	}
+
+	emit(PhaseEvent{Phase: "swapping_data_dir", Message: "old data preserved alongside the dump"})
+	backup, err := swapDataDirAside(name)
+	if err != nil {
+		return "", abortMigrate(unit, name, "", nil, err)
+	}
+
+	discloseImagePull(targetImage, emit)
+	if err := podman.PullImageWithProgress(targetImage, func(line string) {
+		emit(PhaseEvent{Phase: "pulling_image", Message: line})
+	}); err != nil {
+		return "", abortMigrate(unit, name, backup, nil, fmt.Errorf("pulling target: %w", err))
+	}
+
+	if err := switchToTargetImage(name, targetImage, emit); err != nil {
+		return "", abortMigrate(unit, name, backup, snapshot, err)
+	}
+	return backup, nil
+}
+
 // abortMigrate is the shared post-failure recovery: restore the old data dir,
 // revert a persisted image switch via the snapshot, and bring the unit back up,
 // joining errors so no fix is silent.
@@ -415,26 +452,9 @@ func migrateMysql(name, targetImage string, emit func(PhaseEvent)) error {
 		return fmt.Errorf("mysqldump: %w", err)
 	}
 
-	emit(PhaseEvent{Phase: "stopping_unit", Unit: unit})
-	if err := podman.StopUnit(unit); err != nil {
-		return fmt.Errorf("stopping %s: %w", unit, err)
-	}
-
-	emit(PhaseEvent{Phase: "swapping_data_dir", Message: "old data preserved alongside the dump"})
-	backup, err := swapDataDirAside(name)
+	backup, err := moveToTargetImage(unit, name, targetImage, snapshot, emit)
 	if err != nil {
-		return abortMigrate(unit, name, "", nil, err)
-	}
-
-	discloseImagePull(targetImage, emit)
-	if err := podman.PullImageWithProgress(targetImage, func(line string) {
-		emit(PhaseEvent{Phase: "pulling_image", Message: line})
-	}); err != nil {
-		return abortMigrate(unit, name, backup, nil, fmt.Errorf("pulling target: %w", err))
-	}
-
-	if err := switchToTargetImage(name, targetImage, emit); err != nil {
-		return abortMigrate(unit, name, backup, snapshot, err)
+		return err
 	}
 
 	emit(PhaseEvent{Phase: "waiting_ready", Unit: unit})
@@ -479,26 +499,9 @@ func migratePostgres(name, targetImage string, emit func(PhaseEvent)) error {
 		return fmt.Errorf("pg_dumpall: %w", err)
 	}
 
-	emit(PhaseEvent{Phase: "stopping_unit", Unit: unit})
-	if err := podman.StopUnit(unit); err != nil {
-		return fmt.Errorf("stopping %s: %w", unit, err)
-	}
-
-	emit(PhaseEvent{Phase: "swapping_data_dir"})
-	backup, err := swapDataDirAside(name)
+	backup, err := moveToTargetImage(unit, name, targetImage, snapshot, emit)
 	if err != nil {
-		return abortMigrate(unit, name, "", nil, err)
-	}
-
-	discloseImagePull(targetImage, emit)
-	if err := podman.PullImageWithProgress(targetImage, func(line string) {
-		emit(PhaseEvent{Phase: "pulling_image", Message: line})
-	}); err != nil {
-		return abortMigrate(unit, name, backup, nil, fmt.Errorf("pulling target: %w", err))
-	}
-
-	if err := switchToTargetImage(name, targetImage, emit); err != nil {
-		return abortMigrate(unit, name, backup, snapshot, err)
+		return err
 	}
 
 	emit(PhaseEvent{Phase: "waiting_ready", Unit: unit})

@@ -6,6 +6,8 @@
     loadSites,
     saveShareDomain,
     saveShareNgrok,
+    saveShareToolOptions,
+    type ShareToolStatus,
     startTunnel,
     stopTunnel
   } from '$stores/sites';
@@ -13,6 +15,7 @@
   import ShareDomainModal from './ShareDomainModal.svelte';
   import ShareTokenModal from './ShareTokenModal.svelte';
   import ShareToolCog from './ShareToolCog.svelte';
+  import ShareToolOptionsModal from './ShareToolOptionsModal.svelte';
   import PublicBaseModal from './PublicBaseModal.svelte';
   import { togglePublicShare, savePublicBase } from '$stores/sites';
   import { m } from '../../paraglide/messages.js';
@@ -46,7 +49,7 @@
   let btnEl: HTMLButtonElement | null = $state(null);
   let closeTimer: ReturnType<typeof setTimeout> | undefined;
 
-  let toolsInfo: ShareToolsInfo | null = $state(null);
+  let toolsInfo = $state<ShareToolsInfo | null>(null);
   let toolsLoading = $state(false);
   let tunnelBusy = $state(false);
   let startingLabel = $state('');
@@ -126,6 +129,14 @@
     open = false;
   }
 
+  // The hover grace is for a pointer crossing the gap to the menu; focus that
+  // has moved elsewhere is not coming back, so the menu goes at once.
+  function onFocusOut(e: FocusEvent) {
+    const root = e.currentTarget as HTMLElement;
+    if (e.relatedTarget instanceof Node && !root.contains(e.relatedTarget)) closeNow();
+    else scheduleClose();
+  }
+
   function onKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') closeNow();
   }
@@ -143,6 +154,28 @@
   let tokenModal = $state(false);
   let tokenError = $state('');
   let tokenBusy = $state(false);
+
+  // A plugin's tool brings its own settings, drawn from what it declares.
+  let optionsTool = $state<ShareToolStatus | null>(null);
+  let optionsError = $state('');
+  let optionsBusy = $state(false);
+
+  async function submitOptions(changes: Record<string, string>) {
+    if (!optionsTool) return;
+    optionsBusy = true;
+    optionsError = '';
+    try {
+      const res = await saveShareToolOptions(optionsTool.name, changes);
+      if (!res.ok) {
+        optionsError = res.error || m.common_requestFailed();
+        return;
+      }
+      toolsInfo = await loadShareTools().catch(() => toolsInfo);
+      optionsTool = null;
+    } finally {
+      optionsBusy = false;
+    }
+  }
 
   async function submitToken(p: { token?: string; args?: string }) {
     tokenBusy = true;
@@ -297,13 +330,13 @@
   onmouseenter={openMenu}
   onmouseleave={scheduleClose}
   onfocusin={openMenu}
-  onfocusout={scheduleClose}
+  onfocusout={onFocusOut}
 >
   <button
     bind:this={btnEl}
     type="button"
     onclick={onButtonClick}
-    disabled={shareBusy}
+    aria-disabled={shareBusy}
     aria-label={tunnelOn
       ? m.share_stopTunnel()
       : publicShared
@@ -338,7 +371,7 @@
       style="position:fixed; left:{menuX}px; top:{menuY}px; width:{MENU_WIDTH}px; z-index:40"
       class="rounded-md border border-gray-200 dark:border-lerd-border bg-white dark:bg-lerd-bg shadow-lg py-1"
     >
-      <div class="px-3 pt-1.5 pb-0.5 text-[9px] font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500">
+      <div class="px-3 pt-1.5 pb-0.5 text-[9px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">
         {m.share_localNetwork()}
       </div>
       {#if lanBusy}
@@ -381,7 +414,7 @@
       {/if}
 
       <div class="my-1 border-t border-gray-100 dark:border-lerd-border"></div>
-      <div class="px-3 pt-0.5 pb-0.5 text-[9px] font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500">
+      <div class="px-3 pt-0.5 pb-0.5 text-[9px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">
         {m.publicShare_title()}
       </div>
 
@@ -430,7 +463,7 @@
       {/if}
 
       <div class="my-1 border-t border-gray-100 dark:border-lerd-border"></div>
-      <div class="px-3 pt-0.5 pb-0.5 text-[9px] font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500">
+      <div class="px-3 pt-0.5 pb-0.5 text-[9px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">
         {m.share_publicTunnel()}
       </div>
 
@@ -553,6 +586,12 @@
                   testid="share-token-cog"
                   onclick={() => ((tokenError = ''), (tokenModal = true))}
                 />
+              {:else if tool.options?.length}
+                <ShareToolCog
+                  title={m.shareOptions_configure({ tool: tool.label })}
+                  testid="share-options-cog-{tool.name}"
+                  onclick={() => ((optionsError = ''), (optionsTool = tool))}
+                />
               {/if}
             </div>
           {/each}
@@ -584,6 +623,16 @@
   busy={tokenBusy}
   onclose={() => (tokenModal = false)}
   onsubmit={submitToken}
+/>
+
+<ShareToolOptionsModal
+  open={optionsTool !== null}
+  label={optionsTool?.label ?? ''}
+  options={optionsTool?.options ?? []}
+  error={optionsError}
+  busy={optionsBusy}
+  onclose={() => (optionsTool = null)}
+  onsubmit={submitOptions}
 />
 
 <PublicBaseModal

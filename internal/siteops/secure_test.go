@@ -10,6 +10,7 @@ import (
 
 	"github.com/gabriel-sousa99/lerd/internal/certs"
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	"github.com/gabriel-sousa99/lerd/internal/plugins"
 )
 
 type secureStubs struct {
@@ -97,7 +98,7 @@ func TestSetSecured_securingCallsSecureSiteAndFlipsFlag(t *testing.T) {
 		t.Errorf("certs.UnsecureSite calls = %d, want 0", stubs.unsecureCallCount)
 	}
 	if stubs.reloadCallCount != 1 {
-		t.Errorf("nginx.Reload calls = %d, want 1", stubs.reloadCallCount)
+		t.Errorf("webserver.Reload calls = %d, want 1", stubs.reloadCallCount)
 	}
 	if !site.Secured {
 		t.Errorf("site.Secured = false after secure, want true")
@@ -109,6 +110,37 @@ func TestSetSecured_securingCallsSecureSiteAndFlipsFlag(t *testing.T) {
 	body, _ := os.ReadFile(filepath.Join(projectDir, ".env"))
 	if !strings.Contains(string(body), "APP_URL=https://myapp.test") {
 		t.Errorf(".env APP_URL not flipped to https:\n%s", body)
+	}
+}
+
+// Plugins hear about the toggle with the new state, from every caller of SetSecured.
+func TestSetSecured_emitsSiteSecuredToPlugins(t *testing.T) {
+	stubSecureDeps(t)
+	projectDir := withTempEnv(t)
+	site := &config.Site{Name: "myapp", Domains: []string{"myapp.test"}, Path: projectDir}
+	if err := config.AddSite(*site); err != nil {
+		t.Fatalf("seed site: %v", err)
+	}
+	dir := filepath.Join(plugins.Dir(), "rec")
+	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := "api_version: 1\nname: rec\nhooks:\n  site.secured: bin/run\n"
+	script := "#!/bin/sh\necho \"$LERD_EVENT $LERD_SITE $LERD_SECURED\" >> \"$LERD_PLUGIN_DATA/seen\"\n"
+	if err := os.WriteFile(filepath.Join(dir, plugins.ManifestFile), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bin", "run"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SetSecured(site, true); err != nil {
+		t.Fatalf("SetSecured: %v", err)
+	}
+
+	seen, _ := os.ReadFile(filepath.Join(plugins.DataDirFor("rec"), "seen"))
+	if strings.TrimSpace(string(seen)) != "site.secured myapp true" {
+		t.Errorf("plugin saw %q", seen)
 	}
 }
 
@@ -131,6 +163,30 @@ func TestSetSecured_unsecuringCallsUnsecureSiteAndFlipsFlag(t *testing.T) {
 	}
 	if site.Secured {
 		t.Errorf("site.Secured = true after unsecure, want false")
+	}
+}
+
+// Unsecuring while DNS is off must also drop the HTTPS remembered from before
+// the disable, or dns:enable brings back the scheme the user just turned off.
+func TestSetSecured_unsecuringForgetsHTTPSRememberedAcrossDNSOff(t *testing.T) {
+	stubSecureDeps(t)
+	projectDir := withTempEnv(t)
+
+	site := &config.Site{Name: "myapp", Domains: []string{"myapp.localhost"}, Path: projectDir, SecuredBeforeDNSOff: true}
+	if err := config.AddSite(*site); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SetSecured(site, false); err != nil {
+		t.Fatalf("SetSecured: %v", err)
+	}
+
+	reg, err := config.FindSite("myapp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reg.SecuredBeforeDNSOff {
+		t.Errorf("secured_before_dns_off still set after unsecure, dns:enable would restore HTTPS")
 	}
 }
 
@@ -180,7 +236,7 @@ func TestSetSecured_skipsNotificationsAndAbortsOnCertError(t *testing.T) {
 		t.Errorf("daemon notifications fired after cert failure: %v", stubs.notifications)
 	}
 	if stubs.reloadCallCount != 0 {
-		t.Errorf("nginx.Reload should not run after cert failure")
+		t.Errorf("webserver.Reload should not run after cert failure")
 	}
 }
 
@@ -247,7 +303,7 @@ func TestRenewCert_reissuesSecuredSiteAndReloads(t *testing.T) {
 		t.Errorf("reissue calls = %d, want 1", stubs.reissueCallCount)
 	}
 	if stubs.reloadCallCount != 1 {
-		t.Errorf("nginx.Reload calls = %d, want 1", stubs.reloadCallCount)
+		t.Errorf("webserver.Reload calls = %d, want 1", stubs.reloadCallCount)
 	}
 }
 
@@ -263,7 +319,7 @@ func TestRenewCert_refusesUnsecuredSite(t *testing.T) {
 		t.Errorf("reissue ran on an unsecured site (calls = %d)", stubs.reissueCallCount)
 	}
 	if stubs.reloadCallCount != 0 {
-		t.Errorf("nginx.Reload ran on an unsecured site (calls = %d)", stubs.reloadCallCount)
+		t.Errorf("webserver.Reload ran on an unsecured site (calls = %d)", stubs.reloadCallCount)
 	}
 }
 
@@ -276,7 +332,7 @@ func TestRenewCert_abortsOnReissueError(t *testing.T) {
 		t.Fatalf("RenewCert err = %v, want mkcert boom", err)
 	}
 	if stubs.reloadCallCount != 0 {
-		t.Errorf("nginx.Reload should not run after a reissue failure (calls = %d)", stubs.reloadCallCount)
+		t.Errorf("webserver.Reload should not run after a reissue failure (calls = %d)", stubs.reloadCallCount)
 	}
 }
 

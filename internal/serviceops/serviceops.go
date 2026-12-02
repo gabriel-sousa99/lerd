@@ -22,6 +22,7 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/freeport"
 	"github.com/gabriel-sousa99/lerd/internal/imagepull"
 	"github.com/gabriel-sousa99/lerd/internal/imgledger"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/registry"
 )
@@ -61,6 +62,17 @@ func ServiceInstalled(name string) bool {
 		return podman.QuadletInstalled("lerd-" + name)
 	}
 	return config.CustomServiceExists(name)
+}
+
+// ServiceOrphaned reports whether a lerd-managed service unit exists with no
+// installed service behind it, e.g. one an older install restored from a site's
+// .lerd.yaml without its definition. Such a unit may run, but nothing manages it.
+func ServiceOrphaned(name string) bool {
+	if name == "" || ServiceInstalled(name) {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(config.QuadletDir(), "lerd-"+name+".container"))
+	return err == nil && strings.Contains(string(data), podman.CustomServiceQuadletMarker)
 }
 
 // UnitInstalledFn reports whether the platform container unit is installed.
@@ -140,12 +152,38 @@ func firePublishedPortShiftForced(service string, newPort int) {
 // can decide it instead of inheriting whatever the developer happens to be running.
 var ensureUnitStatus = podman.UnitStatus
 
-// unitActive reports whether a service's own systemd unit is currently up. The
-// generic port guard uses it to avoid treating the service's *own* published
-// listener as a foreign owner of the port (see maybeShiftPublishedPort).
+// guardRecordedPorts re-tests a port a service is already recorded on, moving it
+// when something else took it while the service was down. Not on macOS: the VM
+// can hold a service's own port after it stops, so the test moved services off
+// their own ports and left sites behind. There a recorded port sticks.
+var guardRecordedPorts = !platform.Current.UsesMachineVM
+
+// unitActive reports whether a service's own systemd unit is currently up.
 func unitActive(name string) bool {
 	status, _ := ensureUnitStatus("lerd-" + name)
 	return status == "active" || status == "activating"
+}
+
+// ensureContainerRunning is the seam the port guard reads container state
+// through, so tests decide it instead of inheriting the live runtime.
+var ensureContainerRunning = podman.ContainerRunningKnown
+
+// holdsItsPort reports whether a service is itself the owner of the port it
+// publishes, which is what stops the guard from treating its own listener as a
+// foreign one (see maybeShiftPublishedPort). The unit being up is not enough:
+// a unit that cannot bind is restarted by systemd and reads as "activating"
+// throughout, so the unit state alone would name a service that cannot start as
+// the owner of the port it cannot bind, and the guard would never move it.
+//
+// A podman that cannot be asked (the VM restarting or stalled) still forwards
+// the ports it held, so the bind test fails on the service's own port. Not
+// knowing is no evidence of a foreign owner, and guessing moved every service.
+func holdsItsPort(name string) bool {
+	running, known := ensureContainerRunning("lerd-" + name)
+	if !known {
+		return true
+	}
+	return unitActive(name) && running
 }
 
 // maybeShiftPublishedPort decides whether a service whose primary host port is
@@ -175,6 +213,14 @@ func maybeShiftPublishedPort(name string, primary int, active bool) int {
 	return freeport.FirstFree(primary+1, func(p int) bool {
 		return reserved[p] || !freeport.Bindable(p)
 	})
+}
+
+// notePortShift tells the user a service moved off a port it could not bind and
+// how to put it somewhere else. Stderr, never stdout: this path runs in-process
+// inside the MCP stdio server, which reserves stdout for the JSON-RPC stream.
+func notePortShift(name string, from, to int) {
+	fmt.Fprintf(os.Stderr, "Note: 127.0.0.1:%d is in use; publishing lerd-%s on 127.0.0.1:%d instead.\n", from, name, to)
+	fmt.Fprintf(os.Stderr, "      (override with: lerd service port %s <port>)\n", name)
 }
 
 // portClaimedByOtherInstalled reports whether host port p is held by an INSTALLED
@@ -352,7 +398,13 @@ func discloseImagePull(image string, emit func(PhaseEvent)) {
 // so a dependency that fails to start still leaves the service installed on
 // disk; this matters for reinstall, which has already removed the prior copy.
 func InstallPresetStreaming(name, version string, emit func(PhaseEvent)) (*config.CustomService, error) {
-	svc, err := resolvePresetForInstall(name, version)
+	return installPresetOnImage(name, version, "", emit)
+}
+
+// installPresetOnImage is InstallPresetStreaming on a given image, so a
+// reinstall puts back the patch release the service ran, not the preset's tag.
+func installPresetOnImage(name, version, image string, emit func(PhaseEvent)) (*config.CustomService, error) {
+	svc, err := resolvePresetOnImage(name, version, image)
 	if err != nil {
 		return nil, err
 	}
@@ -408,6 +460,7 @@ func InstallPresetStreaming(name, version string, emit func(PhaseEvent)) (*confi
 	for _, adopted := range AdoptDefaultServiceDomains() {
 		emit(PhaseEvent{Phase: "domain_adopted", Message: adopted + ": " + config.ServiceDomain(adopted)})
 	}
+	syncDashboardVhost()
 	return svc, nil
 }
 
@@ -431,6 +484,18 @@ func InstallPresetByName(name, version string) (*config.CustomService, error) {
 	// Same reason as the streaming path: the name has to exist before anything
 	// signs a URL against it.
 	AdoptDefaultServiceDomains()
+	syncDashboardVhost()
+	return svc, nil
+}
+
+// resolvePresetOnImage resolves like an install, then swaps in image when one
+// is given.
+func resolvePresetOnImage(name, version, image string) (*config.CustomService, error) {
+	svc, err := resolvePresetForInstall(name, version)
+	if err != nil || image == "" {
+		return svc, err
+	}
+	svc.Image = image
 	return svc, nil
 }
 
@@ -476,6 +541,8 @@ func resolvePresetForInstall(name, version string) (*config.CustomService, error
 // the quadlet, and regenerates family consumers. Run only after any required
 // image pull has succeeded.
 func registerPreset(svc *config.CustomService) error {
+	// Installing on purpose undoes a removal.
+	_ = config.SetServiceRemoved(svc.Name, false)
 	// A canonical built-in is a removed default preset being reinstalled: recreate
 	// its default quadlet instead of persisting a custom-service YAML that would
 	// collide with the built-in of the same name.
@@ -603,6 +670,9 @@ func EnsureDependencyRunning(dep string) (string, error) {
 		return "", fmt.Errorf("%s not installed", missingDepLabel(dep, nil))
 	}
 	if err := EnsureServiceRunning(name); err != nil {
+		return name, err
+	}
+	if err := ensureDefaultDatabase(name); err != nil {
 		return name, err
 	}
 	return name, nil
@@ -738,12 +808,40 @@ func EnsureDefaultPresetQuadlet(name string) error {
 // Callers outside the reinstall path should use EnsureDefaultPresetQuadlet
 // (which passes pinnedImage="").
 func EnsureDefaultPresetQuadletPinned(name, pinnedImage string) error {
+	svc, err := resolveDefaultPresetService(name, pinnedImage)
+	if err != nil {
+		return err
+	}
+	return EnsureCustomServiceQuadlet(svc)
+}
+
+// ensureDefaultPresetQuadletDiff re-renders an installed default service's unit
+// on the image it already runs, so a refresh never doubles as an upgrade, and
+// reports whether the unit on disk changed.
+func ensureDefaultPresetQuadletDiff(name string) (bool, error) {
+	installed := podman.InstalledImage("lerd-" + name)
+	if installed == "" {
+		return false, nil
+	}
+	svc, err := resolveDefaultPresetService(name, installed)
+	if err != nil {
+		return false, err
+	}
+	return ensureCustomServiceQuadletDiff(svc)
+}
+
+// resolveDefaultPresetService builds the CustomService a default preset renders
+// to, with the image pins, platform override and version corrections already
+// applied. Split out of EnsureDefaultPresetQuadletPinned so the dynamic_env
+// consumer scan can resolve a default the same way the install path does,
+// instead of handing the shared preset cache to a resolver that writes to it.
+func resolveDefaultPresetService(name, pinnedImage string) (*config.CustomService, error) {
 	if !config.IsDefaultPreset(name) {
-		return fmt.Errorf("not a default preset: %q", name)
+		return nil, fmt.Errorf("not a default preset: %q", name)
 	}
 	p, err := config.LoadPreset(name)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	canonicalPin := ""
 	pinnedUserImage := ""
@@ -780,7 +878,7 @@ func EnsureDefaultPresetQuadletPinned(name, pinnedImage string) error {
 		svc, err = p.Resolve("")
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if hasUserPin {
 		svc.Image = pinnedUserImage
@@ -857,7 +955,7 @@ func EnsureDefaultPresetQuadletPinned(name, pinnedImage string) error {
 		}
 	}
 	p.ApplyPlatformOverride(svc, runtime.GOOS)
-	return EnsureCustomServiceQuadlet(svc)
+	return svc, nil
 }
 
 // dataDirVersionTag reports the preset version tag that wrote the service's
@@ -927,14 +1025,15 @@ func EnsureCustomServiceQuadlet(svc *config.CustomService) error {
 // whether the on-disk unit changed, so family-consumer regen can skip a bounce
 // when discover_family resolved to the same host list.
 func ensureCustomServiceQuadletDiff(svc *config.CustomService) (bool, error) {
+	if svc.External != nil {
+		return false, nil
+	}
 	// Generic port-ownership guard — the single place every service quadlet
 	// (DB presets, redis, meilisearch, custom) passes through. When this service
-	// has no published port recorded yet and its primary host port can't be bound,
-	// shift to the next free port and persist it. Port availability is the ONLY
-	// signal: lerd never inspects host files, sockets, or binaries. Persist FIRST,
-	// failing closed, so the quadlet never publishes a port the config doesn't
-	// record. Once a port is recorded it sticks (the published_port>0 apply below
-	// short-circuits the probe), never auto-reverting — `lerd service port` changes it.
+	// is down and the host port it would publish can't be bound, shift to the next
+	// free port and persist it. Port availability is the ONLY signal: lerd never
+	// inspects host files, sockets, or binaries. Persist FIRST, failing closed, so
+	// the quadlet never publishes a port the config doesn't record.
 	pp := config.ServicePublishedPort(svc.Name)
 	// The one exception: another installed service already publishes the recorded
 	// port. A removed service keeps its config entry, so its port can be handed on
@@ -946,20 +1045,22 @@ func ensureCustomServiceQuadletDiff(svc *config.CustomService) (bool, error) {
 		}
 		pp = 0
 	}
-	if pp == 0 {
-		primary := podman.PrimaryHostPort(svc.Ports)
-		if free := maybeShiftPublishedPort(svc.Name, primary, unitActive(svc.Name)); free > 0 {
+	shifted := false
+	primary := pp
+	if primary == 0 {
+		primary = podman.PrimaryHostPort(svc.Ports)
+	}
+	if pp == 0 || guardRecordedPorts {
+		if free := maybeShiftPublishedPort(svc.Name, primary, holdsItsPort(svc.Name)); free > 0 {
 			if err := persistPublishedPort(svc.Name, free); err != nil {
 				return false, fmt.Errorf("shifting lerd-%s off in-use port %d: %w", svc.Name, primary, err)
 			}
 			pp = free // use the just-persisted value directly — no second config read to diverge
-			// Stderr, never stdout: this path runs in-process inside the MCP stdio
-			// server, which reserves stdout for the JSON-RPC stream.
-			fmt.Fprintf(os.Stderr, "Note: 127.0.0.1:%d is in use; publishing lerd-%s on 127.0.0.1:%d instead.\n", primary, svc.Name, free)
-			fmt.Fprintf(os.Stderr, "      (override with: lerd service port %s <port>)\n", svc.Name)
+			notePortShift(svc.Name, primary, free)
 			// Host-proxy sites reach this service over the published loopback port,
 			// so their .env must follow the shift. The CLI registers the refresh hook.
 			firePublishedPortShift(svc.Name, free)
+			shifted = true
 		}
 	}
 	// Apply the recorded published port (guard-shifted or set via `lerd service
@@ -983,18 +1084,31 @@ func ensureCustomServiceQuadletDiff(svc *config.CustomService) (bool, error) {
 		if cport == 0 {
 			continue
 		}
-		if hport, ok := overrides[cport]; ok && hport > 0 {
-			svc.Ports = podman.SetHostPortForContainerPort(svc.Ports, cport, hport)
-			continue
-		}
 		host := podman.PrimaryHostPort([]string{spec})
-		if free := maybeShiftPublishedPort(svc.Name, host, unitActive(svc.Name)); free > 0 && free != host {
+		if hport, ok := overrides[cport]; ok && hport > 0 {
+			if !guardRecordedPorts {
+				svc.Ports = podman.SetHostPortForContainerPort(svc.Ports, cport, hport)
+				continue
+			}
+			host = hport
+		}
+		if free := maybeShiftPublishedPort(svc.Name, host, holdsItsPort(svc.Name)); free > 0 && free != host {
 			if err := persistPublishedPortFor(svc.Name, cport, free); err != nil {
 				return false, fmt.Errorf("shifting lerd-%s off in-use port %d: %w", svc.Name, host, err)
 			}
-			svc.Ports = podman.SetHostPortForContainerPort(svc.Ports, cport, free)
-			fmt.Fprintf(os.Stderr, "Note: 127.0.0.1:%d is in use; publishing lerd-%s on 127.0.0.1:%d instead.\n", host, svc.Name, free)
+			notePortShift(svc.Name, host, free)
+			host = free
+			shifted = true
 		}
+		if host > 0 && host != podman.PrimaryHostPort([]string{spec}) {
+			svc.Ports = podman.SetHostPortForContainerPort(svc.Ports, cport, host)
+		}
+	}
+	if shifted {
+		// lerd's own vhost names the mount of every dashboard served at a path of
+		// its own, and a service that just moved may be one the file predates.
+		syncDashboardVhost()
+		followPublishedPort(svc.Name)
 	}
 	// Extra published ports (set via `lerd service expose` / the Web UI ports
 	// modal) apply to any bundled preset, not just default-stack ones. Appended
@@ -1005,7 +1119,7 @@ func ensureCustomServiceQuadletDiff(svc *config.CustomService) (bool, error) {
 		svc.Ports = append(svc.Ports, extra...)
 	}
 	if svc.DataDir != "" {
-		if err := os.MkdirAll(config.DataSubDir(svc.Name), 0755); err != nil {
+		if err := config.EnsureServiceDataDir(svc.Name); err != nil {
 			return false, fmt.Errorf("creating data directory for %s: %w", svc.Name, err)
 		}
 	}
@@ -1049,20 +1163,30 @@ func ensureCustomServiceQuadletDiff(svc *config.CustomService) (bool, error) {
 	return changed, podman.DaemonReloadIfNeeded(changed)
 }
 
-// EnsureServiceRunning starts the service if it is not already active and
-// waits until it is ready. Recurses through depends_on for custom services.
-// Unlike StartService it does not mark the service manually started, start
-// reverse dependents, or regenerate discover_family consumers — those are
-// user-facing start side effects; this is the "bring it up for env/link/db"
-// helper.
+// EnsureServiceRunning brings a service and its depends_on up for env/link/db and
+// waits until it is ready. Unlike StartService it neither marks it manually started
+// nor starts reverse dependents, but a cold start does refresh discover_family consumers.
 func EnsureServiceRunning(name string) error {
+	if externalServiceFor(name) != nil {
+		return nil
+	}
 	unit := "lerd-" + name
+	// A site still naming a service the user removed must not bring it back.
+	if config.ServiceIsRemoved(name) {
+		return fmt.Errorf("%s was removed with `lerd service remove`; install it again to use it", name)
+	}
 	status, _ := podman.UnitStatus(unit)
 	if status == "active" {
-		if err := waitReadyFn(name, 30*time.Second); err != nil {
-			return fmt.Errorf("%s is active but not yet ready: %w", name, err)
+		// A running service is not paused, whatever started it; a stale pause
+		// would make the next lerd start skip it while a site still needs it.
+		_ = config.SetServicePaused(name, false)
+		// Probing readiness costs a container exec, a third of a second under
+		// WSL, on every php or composer run; once a run has answered, it stays
+		// ready until the service starts again under a new activation id.
+		if id := activationIDFn(unit); id != "" && readyActivation(name) == id {
+			return nil
 		}
-		return nil
+		return resume(name, func() error { return awaitActive(name, unit) })
 	}
 	if IsBuiltin(name) {
 		if err := EnsureDefaultPresetQuadlet(name); err != nil {
@@ -1083,23 +1207,87 @@ func EnsureServiceRunning(name string) error {
 			return err
 		}
 	}
-	// Starting a unit whose image is absent lets podman pull it silently in the
-	// middle of the start, with no size and no way to opt out. Pull it here
-	// instead, so the download is announced first and offline mode sees it.
-	if img, _ := serviceImageRefs(name); img != "" && !podman.ImageExists(img) {
-		bytes, _ := imagepull.Size(img)
-		fmt.Printf("  Pulling %s%s for %s\n", img, imagepull.Note(bytes), name)
-		if err := podman.PullImageTo(img, os.Stdout); err != nil {
+	started := false
+	err := resume(name, func() error {
+		// Another caller may have started it while this one set up its unit.
+		podman.InvalidateUnitStatusCache(unit)
+		if status, _ := podman.UnitStatus(unit); status == "active" {
+			return awaitActive(name, unit)
+		}
+		if err := pullStartImage(name); err != nil {
 			return err
 		}
-	}
-	if err := PrepareServiceData(name); err != nil {
+		if err := PrepareServiceData(name); err != nil {
+			return err
+		}
+		if err := startUnitRetry(unit); err != nil {
+			return err
+		}
+		started = true
+		_ = config.SetServicePaused(name, false)
+		return awaitReady(name, unit, 60*time.Second)
+	})
+	if err != nil {
 		return err
 	}
-	if err := startUnitRetry(unit); err != nil {
+	// A site's link or env can be what first starts a database, and Adminer and
+	// pgAdmin only list the members of a family that are running. Outside the
+	// resume, which holds only this service's lock.
+	if started {
+		regenConsumersFn(name)
+	}
+	return nil
+}
+
+// awaitActive waits for a service that is already up to answer its probe.
+func awaitActive(name, unit string) error {
+	if id := activationIDFn(unit); id != "" && readyActivation(name) == id {
+		return nil
+	}
+	if err := awaitReady(name, unit, 30*time.Second); err != nil {
+		return fmt.Errorf("%s is active but not yet ready: %w", name, err)
+	}
+	return nil
+}
+
+// awaitReady probes a started service and remembers the run that answered.
+// The activation id is read before probing, so a restart in between cannot
+// mark a run ready that never answered.
+func awaitReady(name, unit string, timeout time.Duration) error {
+	id := activationIDFn(unit)
+	if err := waitReadyFn(name, timeout); err != nil {
 		return err
 	}
-	return waitReadyFn(name, 60*time.Second)
+	rememberReady(name, id)
+	return nil
+}
+
+// activationIDFn names the current run of a service's unit, so a probe that
+// answered is not repeated within it; per platform, a seam for tests.
+var activationIDFn = activationID
+
+// regenConsumersFn refreshes the admin UIs that list a service's family after
+// a start; a seam for tests.
+var regenConsumersFn = RegenerateDynamicEnvConsumersForService
+
+func readyFile(name string) string {
+	return filepath.Join(config.DataDir(), "service-ready", name)
+}
+
+// readyActivation is the activation id of the service's last run that answered
+// its readiness probe.
+func readyActivation(name string) string {
+	b, _ := os.ReadFile(readyFile(name))
+	return strings.TrimSpace(string(b))
+}
+
+func rememberReady(name, id string) {
+	if id == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(readyFile(name)), 0o755); err == nil {
+		_ = os.WriteFile(readyFile(name), []byte(id+"\n"), 0o644)
+	}
 }
 
 // StartDependencies ensures every entry in svc.DependsOn is up and ready
@@ -1174,6 +1362,9 @@ func stopWithDependents(name string, seen map[string]bool) error {
 	return firstErr
 }
 
+// DependentsOf is dependentsOf for callers outside the package.
+func DependentsOf(name string) []string { return dependentsOf(name) }
+
 // dependentsOf returns installed custom services for which name can satisfy
 // some depends_on entry (literal, family, or env_role), whether or not it is
 // the current ResolveDependency pick.
@@ -1220,7 +1411,7 @@ func ServiceFamily(name string) string { return config.FamilyOfName(name) }
 
 // waitReadyFn is podman.WaitReady; tests stub it so RefreshDiscoverFamilyConsumers
 // does not need a live engine.
-var waitReadyFn = podman.WaitReady
+var waitReadyFn = waitReadyFirstStart
 
 // RegenerateFamilyConsumersForService wraps RegenerateFamilyConsumers. When
 // name is up it waits until ready first so discover_family includes this
@@ -1260,10 +1451,7 @@ func RegenerateDynamicEnvConsumersForService(name string) {
 // start with an empty PMA_HOSTS written during pre-start reconcile when no
 // engine was up yet, and RedisInsight can keep a stale RI_REDIS_HOST.
 func RefreshDiscoverFamilyConsumers() {
-	customs, err := config.ListCustomServices()
-	if err != nil {
-		return
-	}
+	customs := dynamicEnvConsumers()
 	seen := map[string]bool{}
 	var families []string
 	for _, c := range customs {
@@ -1294,10 +1482,7 @@ func RefreshDiscoverFamilyConsumers() {
 // dependency host name can satisfy, so RedisInsight picks up lerd-valkey when
 // Valkey starts (or drops it when the last redis-role engine stops).
 func RegenerateDependencyHostConsumers(name string) {
-	customs, err := config.ListCustomServices()
-	if err != nil {
-		return
-	}
+	customs := dynamicEnvConsumers()
 	for _, c := range customs {
 		if !consumesDependencyHostSatisfiedBy(c, name) {
 			continue
@@ -1405,16 +1590,46 @@ func waitUntilInactive(unit string, timeout time.Duration) {
 // bounced only when the rendered unit changed, so a bulk start that already
 // has the right host list does not restart phpMyAdmin on every lerd start.
 func RegenerateFamilyConsumers(family string) {
-	customs, err := config.ListCustomServices()
-	if err != nil {
-		return
-	}
+	customs := dynamicEnvConsumers()
 	for _, c := range customs {
 		if !consumesFamily(c, family) {
 			continue
 		}
 		bounceConsumerIfChanged(c, "updated "+family+" family members")
 	}
+}
+
+// dynamicEnvConsumers returns every service whose quadlet is computed from what
+// other services are running: the installed presets, plus any default-stack
+// preset that declares a family directive of its own (mailpit's spam endpoint).
+// Defaults are resolved through the install path rather than the preset cache,
+// which hands out a shared Environment map that resolution would write into.
+func dynamicEnvConsumers() []*config.CustomService {
+	customs, err := config.ListCustomServices()
+	if err != nil {
+		customs = nil
+	}
+	installed := map[string]bool{}
+	for _, c := range customs {
+		installed[c.Name] = true
+	}
+	for _, name := range config.DefaultPresetNames() {
+		// A removed or never-installed default has no unit to refresh, and
+		// writing one installs it.
+		if installed[name] || config.ServiceIsRemoved(name) || !ServiceInstalled(name) {
+			continue
+		}
+		meta, err := config.DefaultPresetMeta(name)
+		if err != nil || (len(meta.DynamicEnv) == 0 && len(meta.ExpandEnv) == 0) {
+			continue
+		}
+		svc, err := resolveDefaultPresetService(name, "")
+		if err != nil {
+			continue
+		}
+		customs = append(customs, svc)
+	}
+	return customs
 }
 
 func consumesFamily(svc *config.CustomService, family string) bool {
@@ -1453,7 +1668,7 @@ func consumerDiscoverFamilies(svc *config.CustomService) []string {
 		list := parts[1]
 		switch parts[0] {
 		case "discover_family":
-		case "repeat_family":
+		case "repeat_family", "discover_first":
 			// The family list comes ahead of "=<value>".
 			eq := strings.Index(list, "=")
 			if eq < 0 {

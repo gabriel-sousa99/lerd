@@ -1,6 +1,7 @@
 import { writable, derived } from 'svelte/store';
 import { apiJson, apiFetch, apiUrl } from '$lib/api';
 import { loadServices, serviceLabel } from './services';
+import { definitionLabels } from '$lib/serviceLabels.svelte';
 import { loadServiceIcons } from './serviceIcons';
 import { goToTab } from './route';
 import { m } from '../paraglide/messages.js';
@@ -14,6 +15,7 @@ export interface PresetVersion {
 
 export interface Preset {
   name: string;
+  label?: string;
   description?: string;
   image?: string;
   dashboard?: string;
@@ -21,9 +23,13 @@ export interface Preset {
   // Declared by the preset YAML: discovery category, icon-set key, brand
   // colour, and the services this preset's admin UI administers.
   category?: string;
+  family?: string;
+  env_role?: string;
   icon?: string;
   color?: string;
   admin_for?: string[];
+  admin_rank?: number;
+  suggest_for?: string[];
   missing_deps?: string[];
   installed?: boolean;
   installed_tags?: string[];
@@ -57,6 +63,7 @@ export async function loadPresets() {
       return enriched;
     });
     presets.set(next);
+    definitionLabels.presets = Object.fromEntries(next.filter((p) => p.label).map((p) => [p.name, p.label as string]));
     presetsLoaded.set(true);
   } catch {
     /* keep previous */
@@ -80,17 +87,28 @@ export const installablePresets = derived(presets, ($p) =>
   })
 );
 
-// Discovery promotes services you don't run at all yet. Unlike
-// installablePresets it hides any preset with an installed instance, so an
-// existing mysql / mariadb / postgres install never reappears here just to
-// offer its other versions — adding an alternate version stays in the modal.
-export const discoverablePresets = derived(presets, ($p) =>
-  $p.filter((p) => (p.missing_deps || []).length === 0 && !p.installed)
-);
+// presetsFillingRole lists the presets a site can take up for a suggested
+// role: the preset of that name and its drop-ins. Mirrors Go's Preset.FillsRole.
+export function presetsFillingRole(list: Preset[], role: string): Preset[] {
+  return list.filter((p) => p.name === role || p.env_role === role || (!p.env_role && p.family === role));
+}
+
+// hasVariantChoice is whether adding role means picking a preset or a version.
+export function hasVariantChoice(list: Preset[], role: string): boolean {
+  const fits = presetsFillingRole(list, role);
+  return fits.length > 1 || (fits[0]?.versions || []).length > 1;
+}
 
 export function availableVersions(p: Preset): PresetVersion[] {
   const installed = new Set(p.installed_tags || []);
   return (p.versions || []).filter((v) => !installed.has(v.tag));
+}
+
+// matchesExternalDb is the catalog search for the external server entry, which
+// is not a preset; the engine names find it as well as the words on its card.
+export function matchesExternalDb(query: string): boolean {
+  const text = `${m.externalDb_rowTitle()} ${m.externalDb_hint()} mysql mariadb postgres`;
+  return text.toLowerCase().includes(query.trim().toLowerCase());
 }
 
 // Text match for a preset against a free-text query (name, description, image).

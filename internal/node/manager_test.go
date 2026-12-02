@@ -12,8 +12,9 @@ func TestManagerByName(t *testing.T) {
 	cases := map[string]string{
 		"fnm":   "fnm",
 		"nvm":   "nvm",
-		"":      "fnm", // unset defaults to fnm
-		"bogus": "fnm", // unrecognised falls back to fnm
+		"mise":  "mise",
+		"":      "mise", // unset defaults to mise
+		"bogus": "mise", // unrecognised falls back to mise
 	}
 	for in, want := range cases {
 		if got := ManagerByName(in).Name(); got != want {
@@ -25,6 +26,9 @@ func TestManagerByName(t *testing.T) {
 func TestWritesPathShims(t *testing.T) {
 	if !WritesPathShims(fnmManager{}) {
 		t.Error("fnm should write PATH shims")
+	}
+	if WritesPathShims(fnmManager{path: "/home/me/.cargo/bin/fnm"}) {
+		t.Error("a user's own fnm must not get shims ahead of their shell hook")
 	}
 	if WritesPathShims(nvmManager{}) {
 		t.Error("nvm must not write PATH shims (user's nvm owns node/npm/npx)")
@@ -147,10 +151,7 @@ func TestFnmShellFragments(t *testing.T) {
 func TestNvmShellFragments(t *testing.T) {
 	m := nvmManager{}
 	prefix := m.ExecPrefix("20")
-	// Both checks are required: `nvm use` exit status catches a missing pin;
-	// non-empty $NVM_BIN catches the system-alias fall-through (use returns 0
-	// but deactivates and clears NVM_BIN).
-	for _, want := range []string{"nvm.sh", "nvm use", `[ -z "$NVM_BIN" ]`, `PATH="$NVM_BIN:$PATH"`, `exec "$@"`} {
+	for _, want := range []string{"nvm.sh", "nvm which", `"$NVM_DIR"/*/node`, `PATH="$NVM_BIN:$PATH"`, `exec "$@"`} {
 		if !strings.Contains(prefix, want) {
 			t.Errorf("nvm ExecPrefix missing %q:\n%s", want, prefix)
 		}
@@ -175,7 +176,7 @@ func TestNvmApplyEnv_ExportsAfterActivation(t *testing.T) {
 	if script == "" {
 		t.Fatal("no -c script on command")
 	}
-	useIdx := strings.Index(script, "nvm use")
+	useIdx := strings.Index(script, "nvm which")
 	exportIdx := strings.Index(script, "export npm_config_prefix=")
 	execIdx := strings.Index(script, `exec "$@"`)
 	if useIdx < 0 || exportIdx < 0 || execIdx < 0 {

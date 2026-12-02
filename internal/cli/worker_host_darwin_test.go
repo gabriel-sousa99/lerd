@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	"github.com/gabriel-sousa99/lerd/internal/nativephp"
+	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/services"
 )
 
@@ -33,11 +35,27 @@ func (m *trackingHostMgr) WriteServiceUnit(name, content string) error {
 	return nil
 }
 
-// withTempXDGAndBin redirects XDG_DATA_HOME so config.RunDir /
-// config.BinDir resolve under a throwaway tempdir, and seeds empty `fnm`
-// and `node` binaries at config.BinDir() so resolveNodeVersionForHostWorker
-// can find fnm and lerdManagesNode() reports true (the host worker only
-// pins via fnm when lerd manages Node). Returns the tempdir for assertions.
+// trackingRunnerWrite captures what writeWorkerHostUnit hands the runner.
+type trackingRunnerWrite struct {
+	unitName, unitBody string
+	called             bool
+}
+
+func swapRunnerWrite(t *testing.T, err error) *trackingRunnerWrite {
+	t.Helper()
+	tr := &trackingRunnerWrite{}
+	prev := writeRunnerUnit
+	writeRunnerUnit = func(name, content string) error {
+		tr.unitName, tr.unitBody, tr.called = name, content, true
+		return err
+	}
+	t.Cleanup(func() { writeRunnerUnit = prev })
+	return tr
+}
+
+// withTempXDGAndBin points HOME and XDG dirs at a tempdir and seeds empty fnm
+// and node binaries in BinDir, so lerdManagesNode() is true and the guard
+// pins Node via fnm. Returns the tempdir.
 func withTempXDGAndBin(t *testing.T) string {
 	t.Helper()
 	tmp := t.TempDir()
@@ -57,8 +75,8 @@ func withTempXDGAndBin(t *testing.T) string {
 // systemd-style service body; DaemonReloadFn fires once.
 func TestWriteWorkerHostUnit_writesGuardAndServiceUnit(t *testing.T) {
 	tmp := withTempXDGAndBin(t)
-	mgr := &trackingHostMgr{}
-	swapMgr(t, mgr)
+	swapMgr(t, &trackingHostMgr{})
+	mgr := swapRunnerWrite(t, nil)
 	reloadCalls := swapDaemonReload(t)
 
 	// Fake a node version pin so resolveNodeVersionForHostWorker is
@@ -108,10 +126,10 @@ func TestWriteWorkerHostUnit_writesGuardAndServiceUnit(t *testing.T) {
 		t.Errorf("guard script not executable: %v", info.Mode())
 	}
 
-	// services.Mgr.WriteServiceUnit was invoked with the unit name and a
-	// systemd-style body whose ExecStart points at our guard script.
+	// The runner got the unit name and a systemd-style body whose ExecStart
+	// points at our guard script.
 	if !mgr.called {
-		t.Fatalf("services.Mgr.WriteServiceUnit was not called")
+		t.Fatalf("writeRunnerUnit was not called")
 	}
 	if mgr.unitName != "lerd-vite-mysite" {
 		t.Errorf("unit name = %q, want lerd-vite-mysite", mgr.unitName)
@@ -128,19 +146,17 @@ func TestWriteWorkerHostUnit_writesGuardAndServiceUnit(t *testing.T) {
 	}
 }
 
-// TestWriteWorkerHostUnit_servicesMgrErrorPropagates pins that a
-// WriteServiceUnit failure surfaces — without this, the caller would
-// think the unit is in place but launchd has nothing to start, and
-// the watcher would heal-loop the missing plist forever.
+// A failed runner unit write must surface, or the caller believes the worker
+// is in place while nothing will ever start it.
 func TestWriteWorkerHostUnit_servicesMgrErrorPropagates(t *testing.T) {
 	withTempXDGAndBin(t)
-	mgr := &errorMgr{writeErr: errFake}
-	swapMgr(t, mgr)
+	swapMgr(t, &trackingHostMgr{})
+	swapRunnerWrite(t, errFake)
 	swapDaemonReload(t)
 
 	_, err := writeWorkerHostUnit("lerd-vite-mysite", "/site", "npm run dev", "always", "")
 	if err == nil {
-		t.Fatalf("expected error from services.Mgr.WriteServiceUnit; got nil")
+		t.Fatalf("expected error from writeRunnerUnit; got nil")
 	}
 }
 
@@ -246,5 +262,81 @@ func TestWriteWorkerHostUnit_writesProcessGroupReap(t *testing.T) {
 		if !strings.Contains(string(reap), want) {
 			t.Errorf("reap sidecar missing %q:\n%s", want, reap)
 		}
+	}
+}
+
+// A native site's worker runs the native php on the host, which loads no ini
+// files unless PHP_INI_SCAN_DIR points at lerd's conf.d set, so the CA bundle,
+// mail and dumps settings would all be missing from queued jobs.
+func TestWriteWorkerHostUnit_nativePHPGetsIniScanDir(t *testing.T) {
+	tmp := withTempXDGAndBin(t)
+	swapMgr(t, &trackingHostMgr{})
+	swapDaemonReload(t)
+
+	sitePath := filepath.Join(tmp, "site")
+	if err := os.MkdirAll(sitePath, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeWorkerHostUnit("lerd-queue-mysite", sitePath, "php artisan queue:work", "always", "8.5"); err != nil {
+		t.Fatalf("writeWorkerHostUnit: %v", err)
+	}
+
+	guard, err := os.ReadFile(filepath.Join(config.RunDir(), "workers", "lerd-queue-mysite.sh"))
+	if err != nil {
+		t.Fatalf("reading guard script: %v", err)
+	}
+	for _, want := range []string{
+		`export PATH="` + nativephp.ShimDir("8.5") + ":",
+		"export PHP_INI_SCAN_DIR=" + podman.ShellQuote(nativephp.IniScanDir("8.5")) + "\n",
+	} {
+		if !strings.Contains(string(guard), want) {
+			t.Errorf("guard script missing %q:\n%s", want, guard)
+		}
+	}
+}
+
+// A Rust site runs `cargo run`, which rustup installs into ~/.cargo/bin, a dir
+// the guard script's PATH would otherwise miss.
+func TestWriteWorkerHostUnit_rustAddsCargoBin(t *testing.T) {
+	tmp := withTempXDGAndBin(t)
+	swapMgr(t, &trackingHostMgr{})
+	swapDaemonReload(t)
+	t.Setenv("PATH", t.TempDir())
+	writeFiles(t, tmp, ".cargo/bin/cargo")
+	sitePath := filepath.Join(tmp, "site")
+	writeFiles(t, sitePath, "Cargo.toml")
+
+	if _, err := writeWorkerHostUnit("lerd-app-rusty", sitePath, "cargo run", "always", ""); err != nil {
+		t.Fatalf("writeWorkerHostUnit: %v", err)
+	}
+	guard, err := os.ReadFile(filepath.Join(config.RunDir(), "workers", "lerd-app-rusty.sh"))
+	if err != nil {
+		t.Fatalf("reading guard script: %v", err)
+	}
+	if want := `export PATH="` + config.BinDir() + ":" + filepath.Join(tmp, ".cargo", "bin") + ":"; !strings.Contains(string(guard), want) {
+		t.Errorf("guard script missing %q:\n%s", want, guard)
+	}
+}
+
+// A dev server's guard script writes its generated config back before the tool
+// starts, so a restart after npm ci deleted it does not fail.
+func TestWriteWorkerHostUnit_restoresDevServerFilesBeforeStart(t *testing.T) {
+	tmp := withTempXDGAndBin(t)
+	swapMgr(t, &trackingHostMgr{})
+	swapDaemonReload(t)
+
+	sitePath := filepath.Join(tmp, "site")
+	if err := os.MkdirAll(filepath.Join(sitePath, "node_modules", "vite"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeWorkerHostUnit("lerd-vite-mysite", sitePath, "npm run dev", "always", ""); err != nil {
+		t.Fatalf("writeWorkerHostUnit: %v", err)
+	}
+	body, err := os.ReadFile(filepath.Join(config.RunDir(), "workers", "lerd-vite-mysite.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "dev-server-files") {
+		t.Errorf("guard script does not restore the dev server files:\n%s", body)
 	}
 }

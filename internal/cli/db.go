@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
@@ -89,6 +91,20 @@ type dbEnv struct {
 	database   string
 	username   string
 	password   string
+	// external marks a server lerd does not run, reached through the machine's clients.
+	external bool
+}
+
+// externalDBEnv is the database of a project on an external server it chose,
+// reached through that service's client.
+func externalDBEnv(cwd string, svc *config.CustomService) *dbEnv {
+	env := serviceToDBEnv(svc.Name)
+	if config.ExternalDBFamily(svc.Family) == "postgres" {
+		env.connection = "pgsql"
+	}
+	env.database = config.DBEndpointFor(cwd).Database
+	env.username, env.password, env.external = svc.External.User, "", true
+	return env
 }
 
 // serviceToDBEnv returns dialect and default credentials for a given lerd service name.
@@ -132,6 +148,10 @@ func resolveDB(cwd, flagService, flagDatabase string) (*dbEnv, error) {
 		env = serviceToDBEnv(flagService)
 
 	default:
+		if svc := config.ExternalDBServiceFor(cwd); svc != nil {
+			env = externalDBEnv(cwd, svc)
+			break
+		}
 		// Try .lerd.yaml db: block
 		if pc, err := config.LoadProjectConfig(cwd); err == nil && pc.DB.Service != "" {
 			env = serviceToDBEnv(pc.DB.Service)
@@ -142,6 +162,9 @@ func resolveDB(cwd, flagService, flagDatabase string) (*dbEnv, error) {
 		}
 		// Try framework definition (reads the framework's own env file with its detect rules)
 		if env = resolveDBFromFramework(cwd); env != nil {
+			if err := refuseExternalDB(cwd, env.service); err != nil {
+				return nil, err
+			}
 			break
 		}
 		// Fall back to .env with generic key inference
@@ -155,6 +178,9 @@ func resolveDB(cwd, flagService, flagDatabase string) (*dbEnv, error) {
 			return nil, fmt.Errorf(
 				"no DB config found — use --service <name>, add a db: block to .lerd.yaml, or create a .env file with DB_CONNECTION and DB_DATABASE",
 			)
+		}
+		if err := refuseExternalDB(cwd, loaded.service); err != nil {
+			return nil, err
 		}
 		env = loaded
 	}
@@ -182,6 +208,17 @@ func resolveDBFromFramework(cwd string) *dbEnv {
 	return env
 }
 
+// refuseExternalDB stops a command read from the project's env from running in a
+// lerd container when the database that env names is somewhere else: a dump would
+// find nothing, or a same-named database, and a restore would overwrite that one.
+func refuseExternalDB(cwd, service string) error {
+	host, external := config.ExternalDBHost(cwd, service)
+	if !external {
+		return nil
+	}
+	return fmt.Errorf("this project's database is on %s, which lerd does not run, so lerd's database commands cannot reach it; to act on a lerd service instead, pass --service <name>", host)
+}
+
 // resolveDBLenient is like resolveDB but does not require a database name to be
 // present (used by db:shell and db:create where it is optional).
 func resolveDBLenient(cwd, flagService, flagDatabase string) (*dbEnv, error) {
@@ -192,6 +229,10 @@ func resolveDBLenient(cwd, flagService, flagDatabase string) (*dbEnv, error) {
 		env = serviceToDBEnv(flagService)
 
 	default:
+		if svc := config.ExternalDBServiceFor(cwd); svc != nil {
+			env = externalDBEnv(cwd, svc)
+			break
+		}
 		if pc, err := config.LoadProjectConfig(cwd); err == nil && pc.DB.Service != "" {
 			env = serviceToDBEnv(pc.DB.Service)
 			if pc.DB.Database != "" {
@@ -200,6 +241,9 @@ func resolveDBLenient(cwd, flagService, flagDatabase string) (*dbEnv, error) {
 			break
 		}
 		if env = resolveDBFromFramework(cwd); env != nil {
+			if err := refuseExternalDB(cwd, env.service); err != nil {
+				return nil, err
+			}
 			break
 		}
 		loaded, err := loadDBEnvLenient(cwd)
@@ -207,6 +251,9 @@ func resolveDBLenient(cwd, flagService, flagDatabase string) (*dbEnv, error) {
 			return nil, err
 		}
 		if loaded != nil {
+			if err := refuseExternalDB(cwd, loaded.service); err != nil {
+				return nil, err
+			}
 			env = loaded
 		} else {
 			env = serviceToDBEnv("mysql") // default to mysql when nothing is configured
@@ -219,7 +266,9 @@ func resolveDBLenient(cwd, flagService, flagDatabase string) (*dbEnv, error) {
 	return env, nil
 }
 
-func loadDBEnv(cwd string) (*dbEnv, error) {
+// readDBEnvValues reads the site's .env into a plain key/value map, quotes
+// stripped, for working out which database it talks to.
+func readDBEnvValues(cwd string) (map[string]string, error) {
 	envPath := filepath.Join(cwd, ".env")
 	f, err := os.Open(envPath)
 	if err != nil {
@@ -238,6 +287,32 @@ func loadDBEnv(cwd string) (*dbEnv, error) {
 		vals[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"'`)
 	}
 	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return vals, nil
+}
+
+// containerDBEnv points at the lerd service a site's .env names, using the
+// container's admin credentials rather than the app's DB_USERNAME/DB_PASSWORD,
+// which may name a role the container does not have (root against pgsql).
+func containerDBEnv(conn, db string, vals map[string]string) *dbEnv {
+	svcDefaults := serviceToDBEnv(connToService(conn))
+	service := connToService(conn)
+	if s := lerdServiceFromHost(vals["DB_HOST"]); s != "" {
+		service = s
+	}
+	return &dbEnv{
+		service:    service,
+		connection: conn,
+		database:   db,
+		username:   svcDefaults.username,
+		password:   svcDefaults.password,
+	}
+}
+
+func loadDBEnv(cwd string) (*dbEnv, error) {
+	vals, err := readDBEnvValues(cwd)
+	if err != nil {
 		return nil, err
 	}
 
@@ -262,21 +337,7 @@ func loadDBEnv(cwd string) (*dbEnv, error) {
 		return nil, fmt.Errorf("DB_DATABASE not set in .env")
 	}
 
-	// Always use container admin credentials. Ignoring app-level DB_USERNAME /
-	// DB_PASSWORD avoids authenticating as a role that doesn't exist in the
-	// container (e.g. DB_USERNAME=root against pgsql).
-	svcDefaults := serviceToDBEnv(connToService(conn))
-	service := connToService(conn)
-	if s := lerdServiceFromHost(vals["DB_HOST"]); s != "" {
-		service = s
-	}
-	return &dbEnv{
-		service:    service,
-		connection: conn,
-		database:   db,
-		username:   svcDefaults.username,
-		password:   svcDefaults.password,
-	}, nil
+	return containerDBEnv(conn, db, vals), nil
 }
 
 func runDbImport(file, service, database string, fresh bool) error {
@@ -362,6 +423,9 @@ func dbImportCmd(env *dbEnv) (*exec.Cmd, error) {
 // dbEntityCmd wraps a declared in-container command in the podman exec the CLI
 // streams through, carrying the fixed admin credentials in the env.
 func dbEntityCmd(service, shellCmd string) *exec.Cmd {
+	if svc, err := config.LoadCustomService(service); err == nil && svc.External != nil {
+		return serviceops.ExternalShell(context.Background(), svc, shellCmd)
+	}
 	args := []string{"exec", "-i"}
 	for _, kv := range serviceops.EntityExecEnv() {
 		args = append(args, "-e", kv)
@@ -423,7 +487,7 @@ func newDbCreateCmd(use string) *cobra.Command {
 	var service string
 	cmd := &cobra.Command{
 		Use:   use + " [name]",
-		Short: "Create a database (and testing database) for the current project",
+		Short: "Create a database for the current project, and its testing database unless the tests run elsewhere",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			return runDbCreate(service, args)
@@ -459,7 +523,7 @@ func runDbCreate(flagService string, args []string) error {
 	}
 
 	feedback.Begin()
-	for _, name := range []string{dbName, dbName + "_testing"} {
+	for _, name := range config.DatabasesToCreate(cwd, dbName, nil) {
 		created, err := createDatabase(env.service, name)
 		if err != nil {
 			return fmt.Errorf("creating %q: %w", name, err)
@@ -487,6 +551,77 @@ func newDbShellCmd(use string) *cobra.Command {
 	return cmd
 }
 
+var (
+	dbShellRun         = func(cmd *exec.Cmd) error { return cmd.Run() }
+	dbShellInteractive = isInteractive
+	dbShellConfirm     = feedback.Confirm
+)
+
+// openDbShell opens the client on env's database. Whether the database exists
+// is not asked first: the client says so when it is missing, so only then is
+// the user offered it, or told how to make it, and every other run saves a query.
+func openDbShell(env *dbEnv) error {
+	said, err := runDbShellOnce(env)
+	if err == nil || env.database == "" || !saysDatabaseMissing(said, env.database) {
+		return err
+	}
+	if !dbShellInteractive() {
+		return fmt.Errorf("database %q does not exist in %s — run 'lerd db:create %s'", env.database, env.service, env.database)
+	}
+	if !dbShellConfirm(fmt.Sprintf("Database %q does not exist in %s. Create it?", env.database, env.service), true) {
+		return fmt.Errorf("database %q does not exist", env.database)
+	}
+	if _, err := createDatabase(env.service, env.database); err != nil {
+		return fmt.Errorf("creating database %q: %w", env.database, err)
+	}
+	feedback.Done("created database " + feedback.Val(env.database))
+	_, err = runDbShellOnce(env)
+	return err
+}
+
+// runDbShellOnce runs the client and returns the end of what it printed. Both
+// streams are kept: under a pty the client's error comes back on stdout.
+func runDbShellOnce(env *dbEnv) (string, error) {
+	tail := &tailBuffer{max: 4096}
+	cmd := dbShellCmd(env, dbShellInteractive())
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = io.MultiWriter(os.Stdout, tail)
+	cmd.Stderr = io.MultiWriter(os.Stderr, tail)
+	err := dbShellRun(cmd)
+	return tail.String(), err
+}
+
+// saysDatabaseMissing reports whether a client's output is MySQL's, MariaDB's
+// or PostgreSQL's refusal of this very database for not existing.
+func saysDatabaseMissing(out, name string) bool {
+	return strings.Contains(out, "Unknown database '"+name+"'") ||
+		strings.Contains(out, `database "`+name+`" does not exist`)
+}
+
+// tailBuffer keeps the last max bytes written to it. The client's stdout and
+// stderr are copied on goroutines of their own, both into one tail.
+type tailBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf []byte
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if over := len(t.buf) - t.max; over > 0 {
+		t.buf = t.buf[over:]
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
+}
+
 func runDbShell(flagService, flagDatabase string) error {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -502,45 +637,81 @@ func runDbShell(flagService, flagDatabase string) error {
 		return fmt.Errorf("could not start %s: %w", env.service, err)
 	}
 
-	if env.database != "" {
-		exists, err := databaseExists(env.service, env.database)
-		if err != nil {
-			return fmt.Errorf("checking database %q: %w", env.database, err)
-		}
-		if !exists {
-			if !isInteractive() {
-				return fmt.Errorf("database %q does not exist in %s — run 'lerd db:create %s'", env.database, env.service, env.database)
-			}
-			if !feedback.Confirm(fmt.Sprintf("Database %q does not exist in %s. Create it?", env.database, env.service), true) {
-				return fmt.Errorf("database %q does not exist", env.database)
-			}
-			if _, err := createDatabase(env.service, env.database); err != nil {
-				return fmt.Errorf("creating database %q: %w", env.database, err)
-			}
-			feedback.Done("created database " + feedback.Val(env.database))
-		}
-	}
+	return openDbShell(env)
+}
 
-	container := "lerd-" + env.service
-	var cmd *exec.Cmd
-	switch env.connection {
-	case "pgsql", "postgres":
-		cmdArgs := []string{"exec", "--tty", "-i", container, "psql", "-U", env.username}
-		if env.database != "" {
-			cmdArgs = append(cmdArgs, env.database)
-		}
-		cmd = podman.Cmd(cmdArgs...)
-	default:
-		cmdArgs := []string{"exec", "--tty", "-i", container, "mysql", "-u" + env.username, "-p" + env.password}
-		if env.database != "" {
-			cmdArgs = append(cmdArgs, env.database)
-		}
-		cmd = podman.Cmd(cmdArgs...)
+// dbShellCmd opens the client: the machine's own for an external server, which
+// reads its credentials from the client file, and the container's otherwise.
+func dbShellCmd(env *dbEnv, tty bool) *exec.Cmd {
+	svc, err := config.LoadCustomService(env.service)
+	if err != nil || svc.External == nil {
+		return podman.Cmd(dbShellArgs(env, serviceFamily(env.service), tty)...)
 	}
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	binaries := mysqlClientBinaries(serviceFamily(env.service))
+	if config.ExternalDBFamily(svc.Family) == "postgres" {
+		binaries = []string{"psql"}
+	}
+	var args []string
+	if env.database != "" {
+		args = []string{env.database}
+	}
+	return serviceops.ExternalShell(context.Background(), svc, execFirstCommand(binaries), args...)
+}
+
+// dbShellArgs builds the podman exec behind db:shell. The MySQL-family client
+// is picked inside the container, and a pty is asked for only when stdin is a
+// terminal: with one, piped SQL runs and then waits at a prompt forever.
+func dbShellArgs(env *dbEnv, family string, tty bool) []string {
+	args := []string{"exec", "-i"}
+	if tty {
+		args = append(args, "--tty")
+	}
+	args = append(args, "lerd-"+env.service)
+	switch {
+	case env.connection == "pgsql" || env.connection == "postgres":
+		args = append(args, "psql", "-U", env.username)
+	default:
+		// Over TCP, like the preset's own commands: a server confined by a host
+		// AppArmor profile listens on a socket its client does not look at.
+		args = append(args, "sh", "-c", execFirstCommand(mysqlClientBinaries(family)), "sh",
+			"-h", "127.0.0.1", "-u"+env.username, "-p"+env.password)
+	}
+	if env.database != "" {
+		args = append(args, env.database)
+	}
+	return args
+}
+
+// serviceFamily is the engine family of a lerd service, or its own name when
+// the family can't be inferred.
+func serviceFamily(svc string) string {
+	if inferred := config.FamilyOfName(svc); inferred != "" {
+		return inferred
+	}
+	return svc
+}
+
+// mysqlClientBinaries orders the MySQL-family clients with the family's own
+// first: MariaDB 11 images ship only mariadb, MySQL images only mysql.
+// mysqlClientError names what the client printed last, which is the reason it
+// failed; the password warning it always prints comes before it.
+func mysqlClientError(err error) error {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return err
+	}
+	lines := strings.Split(strings.TrimSpace(string(exitErr.Stderr)), "\n")
+	if last := strings.TrimSpace(lines[len(lines)-1]); last != "" {
+		return fmt.Errorf("%s: %w", last, err)
+	}
+	return err
+}
+
+func mysqlClientBinaries(family string) []string {
+	if family == "mariadb" {
+		return []string{"mariadb", "mysql"}
+	}
+	return []string{"mysql", "mariadb"}
 }
 
 // escapeSQLLiteral makes name safe inside a '...' string literal. PostgreSQL
@@ -553,57 +724,6 @@ func escapeSQLLiteral(v string) string { return strings.ReplaceAll(v, "'", "''")
 // doubled first, so `\'` cannot escape the doubled quote and end the literal.
 func escapeMySQLLiteral(v string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(v, `\`, `\\`), "'", "''")
-}
-
-// mysqlDatabaseExistsQuery and pgDatabaseExistsQuery build the existence check
-// for one engine family. Separate so the escaping that keeps a name inside its
-// literal is asserted directly rather than through a container.
-func mysqlDatabaseExistsQuery(name string) string {
-	return fmt.Sprintf("SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='%s';", escapeMySQLLiteral(name))
-}
-
-func pgDatabaseExistsQuery(name string) string {
-	return fmt.Sprintf("SELECT 1 FROM pg_database WHERE datname='%s';", escapeSQLLiteral(name))
-}
-
-// databaseExists returns whether the named database exists in the given lerd
-// DB service's container. Uses the same admin credentials createDatabase uses.
-// The name comes from a project's .env, so it is escaped for the literal it
-// lands in rather than trusted.
-func databaseExists(svc, name string) (bool, error) {
-	container := "lerd-" + svc
-	family := svc
-	if inferred := config.FamilyOfName(svc); inferred != "" {
-		family = inferred
-	}
-	switch family {
-	case "mysql", "mariadb":
-		binaries := []string{"mysql", "mariadb"}
-		if family == "mariadb" {
-			binaries = []string{"mariadb", "mysql"}
-		}
-		var lastErr error
-		for _, bin := range binaries {
-			check := podman.Cmd("exec", container, bin, "-uroot", "-plerd",
-				"-sNe", mysqlDatabaseExistsQuery(name))
-			out, err := check.Output()
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			return strings.TrimSpace(string(out)) != "0", nil
-		}
-		return false, lastErr
-	case "postgres":
-		cmd := podman.Cmd("exec", container, "psql", "-U", "postgres", "-tAc",
-			pgDatabaseExistsQuery(name))
-		out, err := cmd.Output()
-		if err != nil {
-			return false, err
-		}
-		return strings.TrimSpace(string(out)) == "1", nil
-	}
-	return true, nil
 }
 
 // connToService maps a DB_CONNECTION value to the lerd service name.
@@ -711,24 +831,8 @@ func parseDBURL(rawURL string) *dbEnv {
 
 // loadDBEnvLenient reads DB connection info from .env without requiring DB_DATABASE.
 func loadDBEnvLenient(cwd string) (*dbEnv, error) {
-	envPath := filepath.Join(cwd, ".env")
-	f, err := os.Open(envPath)
+	vals, err := readDBEnvValues(cwd)
 	if err != nil {
-		return nil, fmt.Errorf("no .env found in %s", cwd)
-	}
-	defer f.Close()
-
-	vals := map[string]string{}
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
-			continue
-		}
-		k, v, _ := strings.Cut(line, "=")
-		vals[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"'`)
-	}
-	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
 
@@ -747,16 +851,5 @@ func loadDBEnvLenient(cwd string) (*dbEnv, error) {
 		db = urlEnv.database
 	}
 
-	svcDefaults := serviceToDBEnv(connToService(conn))
-	service := connToService(conn)
-	if s := lerdServiceFromHost(vals["DB_HOST"]); s != "" {
-		service = s
-	}
-	return &dbEnv{
-		service:    service,
-		connection: conn,
-		database:   db,
-		username:   svcDefaults.username,
-		password:   svcDefaults.password,
-	}, nil
+	return containerDBEnv(conn, db, vals), nil
 }

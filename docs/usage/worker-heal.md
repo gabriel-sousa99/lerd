@@ -1,6 +1,6 @@
 # Healing failed workers
 
-Framework workers (queue, schedule, horizon, reverb, custom) run as systemd user units on Linux and as launchd jobs wrapping `podman exec` on macOS. Both supervisors restart a worker that crashes, but both also stop trying after enough rapid failures and mark the unit `failed`. Once a unit is in `failed` state, neither systemd nor launchd will lift it out without an explicit reset.
+Framework workers (queue, schedule, horizon, reverb, custom) run as systemd user units on Linux and under lerd-supervisor on macOS. Both restart a worker that crashes. systemd stops trying after enough rapid failures and parks the unit in `failed` until something resets it; lerd-supervisor keeps retrying with a 15 second backoff and reports the worker `failed` while it waits.
 
 `lerd worker heal` is the recovery primitive: it reset-clears the failed state and starts the unit again, on every surface (CLI, dashboard, TUI, MCP).
 
@@ -56,6 +56,8 @@ When the detector finds any failed worker, an amber banner appears at the bottom
 The banner is the only in-page surface for a downed worker. The `worker_failed` notification still records itself in the bell and still reaches the desktop when the window is not focused, but it no longer raises a toast beside the banner saying the same thing.
 
 The banner refresh is event-driven: the dashboard reloads health on every `sites` WebSocket push (debounced 500ms), so heal results show up without polling.
+
+On macOS a worker's state is read from one `launchctl list` that lerd reuses for up to two seconds, instead of a `launchctl print` per worker on every refresh. Starting, stopping or healing a worker drops that list, so the change shows on the next read. A worker the list does not show, which is every lerd job when lerd runs from an SSH shell outside your GUI session, is still asked about with `launchctl print`.
 
 ## TUI
 

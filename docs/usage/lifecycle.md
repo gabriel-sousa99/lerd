@@ -18,6 +18,8 @@ Day-to-day lifecycle commands for the entire lerd stack: DNS, nginx, PHP-FPM con
 
 `lerd stop` is the everyday "give my laptop back its CPU" command. `lerd quit` is a full shutdown: use it before a reinstall, a system reboot without autostart, or when you really want lerd out of the way.
 
+Only one of `lerd start`, `lerd stop` and `lerd quit` runs at a time, whether it comes from the CLI, the Web UI or the tray. A second one waits for the first to finish. While one is running, the `php`, `composer` and other shims leave the Podman Machine alone, so a worker that calls `lerd php` during a start (a Vite dev server running Wayfinder, for example) cannot restart the VM under it.
+
 ---
 
 ## `lerd start`
@@ -38,8 +40,10 @@ Walks the install in dependency order:
 
 A live spinner shows the per-unit progress. If a single SSL vhost references a missing certificate file, lerd switches that site back to HTTP automatically and continues; one broken cert no longer blocks the whole nginx start.
 
+A container that is already running is left as it is, so starting lerd again (from the CLI, the dashboard or the tray) does not restart nginx or a service that was fine, and cannot lose a port that another process grabbed in the meantime. `lerd-dns` is the exception and always restarts.
+
 ::: info After a reinstall
-If you ran `lerd uninstall` and then reinstalled, worker units and service quadlets are recreated by `lerd start` from each site's `.lerd.yaml`. Sites with a committed `.lerd.yaml` come back fully wired up. Sites without one need their workers restarted manually.
+If you ran `lerd uninstall` and then reinstalled, worker units and service quadlets are recreated by `lerd start` from each site's `.lerd.yaml`, and so is the container of a site on the FrankenPHP runtime, also after a `lerd sites:restore`. Sites with a committed `.lerd.yaml` come back fully wired up. Sites without one need their workers restarted manually.
 :::
 
 ::: info After the binary moves
@@ -49,7 +53,7 @@ The `lerd-ui`, `lerd-watcher` and `lerd-tray` services and the shims on your `PA
 ::: info Deleted project directories are auto-cleaned
 `lerd-watcher` removes sites from `sites.yaml` whenever their project directory disappears on disk. Two paths do this:
 
-- **Instant**: fsnotify on every parked directory (configured via `lerd park`). When a direct subdirectory gets deleted, the corresponding site is unlinked within milliseconds.
+- **Instant**: fsnotify on every parked directory (configured via `lerd park`). When a direct subdirectory gets deleted, the corresponding site is unlinked within milliseconds. The watcher reads the parked list again every few seconds, so a directory parked or unparked while lerd is running is watched, or dropped, without a restart.
 - **Periodic**: every 30 seconds the watcher sweeps the full site registry (parked and non-parked) and removes any site whose path no longer exists. The UI refreshes via the sites eventbus so the dashboard reflects the removal without a manual page reload.
 
 Either way the site gets the same teardown `lerd unlink` performs: its workers are stopped, its shares closed, its vhost and certificates dropped, any per-site container removed, and its recorded request timings forgotten. Its worktrees go with it, so the branch subdomains stop being served and their workers, LAN shares and tunnels are released too. Isolated worktree databases are kept, as they are when you remove a worktree by hand, so nothing you have not backed up is deleted behind your back.
@@ -75,9 +79,15 @@ out. A registry that does not answer in time leaves the line without a number
 rather than holding the command up.
 
 `lerd install` reports the same block for the PHP versions it has to rebuild,
-usually after an upgrade that changed the image recipe. Each version then builds
+usually after an upgrade that changed the image recipe. It builds only the
+default PHP version and the ones your linked sites run; a project sitting in a
+parked directory gets its version built when the watcher links it. Each version then builds
 behind its own progress line instead of streaming the raw build log; press
 Ctrl+O while it runs to see the output.
+
+The nginx image is listed only when it is not in the local store yet. Install
+still pulls it on every run to pick up a newer image, but refreshing one that
+is already there moves little or nothing, so it is not announced.
 
 To see what a start would fetch without fetching it:
 
@@ -87,8 +97,9 @@ lerd start --dry-run
 
 ### In the dashboard
 
-Installing a service, updating, migrating, rolling back or reinstalling one, and
-installing or rebuilding a PHP version all ask first when the image they need is
+Installing a service, starting a built-in one for the first time, adding a
+suggested service to a site, updating, migrating, rolling back or reinstalling
+one, and installing or rebuilding a PHP version all ask first when the image they need is
 not already on the machine:
 
 > **Download required**
@@ -102,7 +113,8 @@ the usual case for that.
 
 ### From an assistant
 
-The MCP tools that would fetch an image (installing a service preset, updating,
+The MCP tools that would fetch an image (starting a service whose image is not
+here yet, installing a service preset, updating,
 migrating, rolling back or reinstalling a service, and adding a PHP extension,
 which rebuilds the image) report the image and its size back to the assistant
 and download nothing. It takes a second call carrying `confirm: true` to go
@@ -131,6 +143,10 @@ ask for them yourself:
 lerd php:rebuild
 ```
 
+That includes `lerd install` and the reinstall a `lerd update` runs: offline,
+they keep the PHP images you have and say so instead of rebuilding them, and
+the download list they print leaves out every pull offline mode skips.
+
 `lerd php:rebuild` and `lerd fetch` always run, offline or not: they exist
 because you asked for the download.
 
@@ -147,9 +163,10 @@ Stops everything `lerd start` started **except** the Web UI, watcher, tray, and 
 A few important details:
 
 - **The DNS forwarder stays up.** `lerd-dns` is treated as install-level plumbing: the system resolver keeps pointing `.test` at it until `lerd uninstall`, so stopping it would leave the resolver aimed at a dead port and make `.test` lookups stall. It is only torn down by `lerd quit` or `lerd uninstall`.
-- **Manually paused services are remembered.** If you stopped Mailpit earlier with `lerd service stop mailpit`, then `lerd stop` + `lerd start` will not bring Mailpit back. The pause flag survives the cycle.
+- **Manually paused services are remembered.** If you stopped Mailpit earlier with `lerd service stop mailpit`, then `lerd stop` + `lerd start` will not bring Mailpit back. The pause flag survives the cycle. Starting it again on purpose clears the flag, whether with `lerd service start` or because `lerd env` or `lerd link` brought it up for a site that needs it.
 - **Pinned services start anyway.** A `lerd service pin <name>` overrides auto-stop logic; pinned services are always started by `lerd start` regardless of which sites are active.
 - **Worker state is preserved.** Workers running before `lerd stop` are restarted by the next `lerd start`; workers you manually stopped stay stopped.
+- **Loaded SSH keys stay loaded.** The `lerd-ssh-agent` from `lerd auth ssh` keeps running, so a stop and start does not ask for your key passphrases again.
 
 ---
 
@@ -162,11 +179,12 @@ lerd quit
 The full off-switch:
 
 1. Runs everything `lerd stop` does.
-2. Stops `lerd-ui` (Web UI).
-3. Stops `lerd-watcher`.
-4. Kills the system tray process.
-5. Stops the `lerd-dns` forwarder. Unlike `lerd stop`, quit is a full teardown, so it takes DNS down too. The watcher is stopped first (step 3) because it is the only thing that would restart `lerd-dns`.
-6. **macOS only:** stops the Podman Machine VM.
+2. Stops the workers of every site's git worktrees, which `lerd stop` leaves running. Their units are kept, so the next `lerd start` brings them back. It also stops the `lerd-ssh-agent` started by [`lerd auth ssh`](../reference/commands.md), clearing the keys it held; run `lerd auth ssh` again to load them.
+3. Stops `lerd-ui` (Web UI).
+4. Stops `lerd-watcher`.
+5. Kills the system tray process.
+6. Stops the `lerd-dns` forwarder. Unlike `lerd stop`, quit is a full teardown, so it takes DNS down too. The watcher is stopped first (step 4) because it is the only thing that would restart `lerd-dns`.
+7. **macOS only:** stops the Podman Machine VM.
 
 After `lerd quit` there are no lerd processes left running. On macOS the Podman Machine VM is also shut down, so `lerd start` will bring it back up on the next run. This is the right command before a reinstall or before pulling a major update. Before a reboot it is optional on macOS, where the watcher now runs the same teardown for you.
 
@@ -216,6 +234,24 @@ None of this runs on Linux, and nothing is missing there. Podman runs natively, 
 
 ---
 
+## Several users on one machine (Linux)
+
+lerd is rootless, so every Linux user who runs it has their own stack: their own sites, config, containers and images. Only one of those stacks can serve at a time, because they all want ports 80, 443, 5300 and 7073. lerd turns on linger for the user who installs it, so that user's stack keeps those ports even after they switch user or log out.
+
+The simple way to take turns is `lerd quit` before the next user starts. `lerd stop` is not enough, because it leaves the dashboard and DNS running. When another user's lerd holds the ports, `lerd start` and `lerd install` name that user and say this.
+
+To have lerd hand the ports over on its own, every user turns on multi-user mode:
+
+```bash
+lerd multi-user enable
+```
+
+From then on each user's watcher follows who is on screen. When another user's desktop takes the screen, it stops everything `lerd quit` would, except the watcher itself. When your desktop is back, it starts the stack again once the other user's lerd has let go of the ports, which takes a few seconds. While another user's desktop is on screen, `lerd start` refuses to take their ports and says so. A locked screen still counts as yours. The login screen counts as nobody's, so whichever stack is running keeps running. A stack you stopped by hand stays down when your desktop is back, dashboard and DNS included, until you run `lerd start`. The watcher is what follows the screen, so after `lerd quit`, which stops the watcher too, nothing comes back until your next login or `lerd start`.
+
+On a machine with no screen session, such as a server you only reach over ssh, or WSL, there is nothing to follow, so multi-user mode does nothing there. `lerd multi-user disable` turns it off.
+
+---
+
 ## `lerd machine reset` (macOS)
 
 ```bash
@@ -248,6 +284,22 @@ It also caps the VM's systemd journal at 200 MB and vacuums whatever it had grow
 Nothing is deleted: containers, images, volumes and site data are all untouched. If you also want the images no container is using, that is `podman image prune` and it is not something lerd does for you.
 
 This command is macOS-only. On Linux podman writes to the host filesystem directly, so there is no image holding freed blocks.
+
+---
+
+## `lerd machine memory` (macOS)
+
+```bash
+lerd machine memory          # has the VM run out of memory since it booted?
+lerd machine memory 6        # restart the VM with 6 GB, asks for confirmation first
+lerd machine memory 6 --yes  # skip the prompt
+```
+
+When the Podman Machine VM runs out of memory, its kernel kills whatever is using the most, usually MySQL or a PHP worker, and commands that need them hang or fail. lerd reads the VM's console log on the host and counts those kills since the VM last booted, so checking costs nothing inside the VM.
+
+With no argument the command reports the kills and suggests a size: 2 GB more than the VM has, but never past half of the Mac's memory. With a size in GB it stops the VM, waits up to two minutes for it to report stopped, sets its memory and runs `lerd start`, so every container is stopped for the minute or so that takes. Site data and databases live on the host and are untouched.
+
+The dashboard shows the same finding as a banner while the VM has had kills, with a button that does the restart. The confirm stays open through the restart with its progress, and offers a retry at the same size if it fails. `lerd doctor` reports it under Containers & Images. A size you set this way is kept: `lerd start` only ever raises the VM to its default, never lowers it.
 
 ---
 
@@ -295,15 +347,15 @@ lerd status
 
 Shows a live snapshot: DNS reachability, nginx, PHP-FPM containers, watcher, host tools, services, certificate expiry, and LAN exposure. Run it after every `lerd start` to confirm everything is healthy. See [Troubleshooting](../troubleshooting.md) if anything is reported as down.
 
-The `[Tools]` section lists the host binaries lerd manages (Composer, fnm, mkcert) with their installed versions, and flags any that differ from the versions lerd currently pins. The same information appears in the web UI under System > Tools, where the pending version on a tool's card is a button that updates that one tool. Apply pending updates from the terminal with:
+The `[Tools]` section lists the host binaries lerd manages (Composer, mise) with their installed versions, and flags any that differ from the versions lerd currently pins. The same information appears in the web UI under System > Tools, where the pending version on a tool's card is a button that updates that one tool. Apply pending updates from the terminal with:
 
 ```bash
 lerd tools:update
 ```
 
-The pins are read from a manifest that is cached for a day, so a newly published pin can take that long to show up on its own. "Check for updates" on the Tools page re-reads it immediately, and a tool that falls behind also raises an `update_available` notification.
+The pins are read from a manifest that is cached for a day, so a newly published pin can take that long to show up on its own. "Check for updates" on the Tools page re-reads it immediately, and a tool that falls behind also raises an `update_available` notification. The dashboard's System health card counts the tools with an update in a **Tools · N updates** pill. Each card on the Tools page has its own **Update** button, and **Update all** in the page header, or that pill, lists the outdated tools with a switch each and updates the ones left on, one at a time, reporting a failure by tool name without stopping the rest.
 
-Tools that are already at their pinned version are left untouched, and tools that are deliberately absent (fnm on an nvm-managed setup) are skipped. A tool whose version shows as unknown, for example Composer after a `composer self-update`, is re-downloaded at the pinned version.
+Tools that are already at their pinned version are left untouched, and tools that are deliberately absent (mise on an nvm-managed setup) are skipped. A mise or nvm you installed yourself is listed when it is the Node manager lerd drives, shown with its version only in `lerd status` and on the Tools page, and is never updated: it has no pin, and `lerd tools:update` leaves it alone. A tool whose version shows as unknown, for example Composer after a `composer self-update`, is re-downloaded at the pinned version.
 
 Each tool is an independent download, so one that cannot be updated does not stop the others. The run carries on and closes with a count of what failed.
 
@@ -317,13 +369,13 @@ A pin may also carry a `digests` map alongside `assets`, giving the sha256 of ea
 
 ```yaml
 tools:
-  mkcert:
-    version: v1.4.4
-    url: https://github.com/FiloSottile/mkcert/releases/download/{version}/{asset}
+  mise:
+    version: v2026.9.12
+    url: https://github.com/jdx/mise/releases/download/{version}/{asset}
     assets:
-      linux/amd64: mkcert-{version}-linux-amd64
+      linux/amd64: mise-{version}-linux-x64.tar.gz
     digests:
-      linux/amd64: 6d31c65b03972c6dc4a14ab429f2928300518b26503f58723e532d1b0a3bbb52
+      linux/amd64: b4058dece685259910d3aba5782445996eea79dbdb3cf952a6eb81aadf0373ff
 ```
 
 Where a digest is given the download is checked against it and rejected on a mismatch. The field is optional, so a manifest without it installs exactly as before, and binaries that predate the field ignore it. Either way a download is written to a temporary file and moved into place only once it is complete, so a failed or rejected download never replaces a working binary.
@@ -342,8 +394,9 @@ Where a digest is given the download is checked against it and rejected on a mis
 | Full shutdown before a reinstall | `lerd quit` |
 | `lerd start` fails with an overlay / graph-driver storage error (macOS) | `lerd machine reset` |
 | lerd's VM is holding more host disk than it uses (macOS) | `lerd machine reclaim` |
+| lerd's VM keeps running out of memory (macOS) | `lerd machine memory` |
 | Verify everything's healthy | `lerd status` |
-| Update Composer / fnm / mkcert to their pinned versions | `lerd tools:update` |
+| Update Composer / mise to their pinned versions | `lerd tools:update` |
 | Uninstall a service entirely (data preserved) | `lerd service remove <name>` |
 | Uninstall and wipe data (snapshots the databases first) | `lerd service remove <name> --purge` |
 | Reinstall a service in place | `lerd service reinstall <name>` |

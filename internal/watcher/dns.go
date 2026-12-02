@@ -6,7 +6,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -195,7 +194,7 @@ func hasIPv6Loopback() bool {
 // HTTPS. If nginx can't rebind (e.g. that pending migration), the restart is a
 // no-op the next probe still sees as down, surfacing it for `lerd start`.
 func defaultRepairNginx() error {
-	return podman.RestartUnit("lerd-nginx")
+	return podman.RestartUnit(podman.WebServerUnit)
 }
 
 // defaultRepairDNS brings lerd-dns back. The reset-failed first is the point:
@@ -297,13 +296,9 @@ func defaultRepairExposeMapping(tld string) (bool, error) {
 	if primaryLANIP() == "" {
 		return false, nil
 	}
-	// Gate the restart on the rendered config actually changing, not on the live
-	// dnsmasq answer: a freshly restarted lerd-dns lags a tick or two before it
-	// serves the new IP, and keying off the answer would re-render and restart it
-	// again every failed tick until it settled. Comparing the on-disk config also
-	// covers the AAAA record (DnsmasqAnswer is IPv4-only, so an answer check would
-	// never heal an IPv6 drift), and makes the repair idempotent so it restarts
-	// exactly once per real drift.
+	// Gate on the rendered config, not the live answer: a restarted lerd-dns lags a
+	// tick before serving the new IP, so answer checks would restart it repeatedly.
+	// The config also covers AAAA, and restarts exactly once per real drift.
 	confPath := filepath.Join(config.DnsmasqDir(), "lerd.conf")
 	before, _ := os.ReadFile(confPath)
 	if err := dns.WriteDnsmasqConfig(config.DnsmasqDir()); err != nil {
@@ -384,30 +379,7 @@ func WatchDNS(interval time.Duration, tld string) {
 		},
 	}
 
-	// Container DNS re-sync recovers from aardvark-dns forwarder staleness,
-	// which is specific to Linux rootless podman. macOS containers get DNS
-	// from the podman machine VM (ReadContainerDNS is nil there), so there
-	// is nothing to re-sync and the detection stays off.
-	if runtime.GOOS == "linux" {
-		deps.dnsEnvFingerprint = defaultDNSEnvFingerprint
-		deps.resyncContainerDNS = defaultResyncContainerDNS
-		// Restart nginx after a host resume leaves rootless networking in a bad
-		// state so .test sites return "Secure Connection Failed" until a manual
-		// lerd restart (issue #665). DNS resolution is already repaired below.
-		deps.nginxHealthy = defaultNginxHealthy
-		deps.repairNginx = defaultRepairNginx
-		deps.dnsDaemonAnswering = func() bool { return dns.DaemonAnswering(tld) }
-		deps.repairDNS = defaultRepairDNS
-		deps.isStopped = config.IsStopped
-	}
-
-	// A host suspend can stall the shared podman machine VM (issue #715); the
-	// resume tick restarts it so the MCP/exec path is healed before the next
-	// agent call. isStopped keeps a deliberate `lerd stop` from resurrecting it.
-	if runtime.GOOS == "darwin" {
-		deps.healMachine = defaultHealMachine
-		deps.isStopped = config.IsStopped
-	}
+	wireOSDNSDeps(&deps, tld)
 
 	// Cross-platform: heal a stale lan:expose .tld mapping after the host LAN
 	// IP changes. Bind the configured TLD so the tick body stays no-arg.

@@ -16,8 +16,8 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/agentenv"
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/envpass"
+	"github.com/gabriel-sousa99/lerd/internal/execguard"
 	"github.com/gabriel-sousa99/lerd/internal/nativephp"
-	phpDet "github.com/gabriel-sousa99/lerd/internal/php"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 )
 
@@ -78,13 +78,9 @@ func RunTinker(ctx context.Context, sitePath, siteName, branch, code string) (Ti
 		return res, fmt.Errorf("code is empty")
 	}
 
-	version, err := phpDet.DetectVersion(sitePath)
+	version, err := phpVersionForDir(sitePath)
 	if err != nil {
-		cfg, cfgErr := config.LoadGlobal()
-		if cfgErr != nil {
-			return res, fmt.Errorf("cannot detect PHP version: %w", err)
-		}
-		version = cfg.PHP.DefaultVersion
+		return res, fmt.Errorf("cannot detect PHP version: %w", err)
 	}
 	container := fpmContainerForDir(sitePath, version)
 
@@ -111,16 +107,9 @@ func RunTinker(ctx context.Context, sitePath, siteName, branch, code string) (Ti
 	res.Mode = mode
 
 	home := os.Getenv("HOME")
-	composerHome := os.Getenv("COMPOSER_HOME")
-	if composerHome == "" {
-		xdgConfig := os.Getenv("XDG_CONFIG_HOME")
-		if xdgConfig == "" {
-			xdgConfig = filepath.Join(home, ".config")
-		}
-		composerHome = filepath.Join(xdgConfig, "composer")
-	}
+	composerHome := composerHomeDir()
 
-	dumpFn := detectDumpFunction(sitePath, mode)
+	dumpFn := detectDumpFunction(sitePath)
 	envArgs := tinkerEnvArgs(sitePath, home, composerHome)
 	// Forward AI agent detection vars so agent-detector (e.g. laravel/pao)
 	// still emits JSON when run inside the container.
@@ -178,7 +167,7 @@ func RunTinker(ctx context.Context, sitePath, siteName, branch, code string) (Ti
 	cmd.Stderr = &stderr
 
 	start := time.Now()
-	runErr := cmd.Run()
+	runErr := execguard.Run(ctx, cmd, container)
 	res.DurationMs = time.Since(start).Milliseconds()
 	res.Stdout = cleanTinkerOutput(stdout.String())
 	res.Stderr = cleanTinkerOutput(stderr.String())
@@ -212,7 +201,7 @@ func tinkerEnvArgs(sitePath, home, composerHome string) []string {
 	return []string{
 		"--env", "HOME=" + home,
 		"--env", "COMPOSER_HOME=" + composerHome,
-		"--env", "PATH=" + projectVendorBin + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:" + composerBin,
+		"--env", "PATH=" + withContainerNode(sitePath, projectVendorBin+":"+podman.ContainerPath+":"+composerBin),
 		"--env", "NO_COLOR=1",
 		"--env", "TERM=dumb",
 		"--env", "PSYSH_TRUST_PROJECT=1",
@@ -321,16 +310,10 @@ func transformWithSeparator(code, dumpFn string, captureQueries bool) string {
 	return sb.String()
 }
 
-// detectDumpFunction picks which PHP function we should wrap bare
-// expressions in to surface their values. Laravel sites always have
-// `dump()` via the framework. Symfony/plain PHP get `dump()` if Symfony
-// VarDumper is in vendor (any Symfony skeleton has it), else
-// `var_dump()` which is always available. Mode "php" means no
-// framework REPL was selected.
-func detectDumpFunction(sitePath, mode string) string {
-	if mode != "php" {
-		return "dump"
-	}
+// detectDumpFunction picks the function that surfaces a bare expression's
+// value. dump() needs Symfony VarDumper, which a framework REPL alone does
+// not guarantee (wp eval has none), so var_dump() is the fallback.
+func detectDumpFunction(sitePath string) string {
 	if fileExists(filepath.Join(sitePath, "vendor", "symfony", "var-dumper")) {
 		return "dump"
 	}
@@ -597,6 +580,7 @@ func tinkerCmd(ctx context.Context, sitePath, version string, argv, envArgs []st
 		// from the run with its usual message rather than from here.
 		return podman.CmdContext(ctx, argv...)
 	}
+	_ = ensureXdebugIni(nv)
 	_ = nativephp.WriteOverrides(nv)
 
 	phpArgs := phpArgsFromExecArgv(argv)

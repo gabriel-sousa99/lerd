@@ -51,6 +51,7 @@ type Target struct {
 	Desc  string // human description for the plan output
 	Owner string // OwnerLerd or OwnerOther
 	Bytes int64
+	image string // full image ID behind an image target, for layer accounting
 }
 
 // Plan is the set of lerd-owned resources that are safe to reclaim.
@@ -258,8 +259,8 @@ func Inspect(scope Scope) (Plan, error) {
 	prot, protErr := protectedImages()
 
 	var p Plan
-	add := func(id, desc string, owner string, bytes int64) {
-		p.Targets = append(p.Targets, Target{Kind: KindImage, ID: id, Desc: desc, Owner: owner, Bytes: bytes})
+	add := func(img image, id, desc string, owner string, bytes int64) {
+		p.Targets = append(p.Targets, Target{Kind: KindImage, ID: id, Desc: desc, Owner: owner, Bytes: bytes, image: img.ID})
 	}
 	var baseCandidates []image
 	for _, img := range imgs {
@@ -282,7 +283,7 @@ func Inspect(scope Scope) (Plan, error) {
 			// disk and strands nothing. Provable lerd orphans go in every tier;
 			// other dangling leftovers only when the deep tier is on.
 			if isLerd(img) || reapAllDangling {
-				add(shortID(img.ID), describeOrphan(img), ownerOf(img, repos, prot), reclaimable(img))
+				add(img, shortID(img.ID), describeOrphan(img), ownerOf(img, repos, prot), reclaimable(img))
 			}
 		default:
 			if baseName(img) != "" {
@@ -291,32 +292,35 @@ func Inspect(scope Scope) (Plan, error) {
 		}
 	}
 
-	// Only inspect layers when there is a base image whose in-use status must be
-	// decided; with none, skip the podman inspect calls entirely. If either the
-	// live-image set or the base layers can't be fully read, keep every base
-	// (an inspect failure must never make an in-use base look orphaned).
+	if reapUnused && repoErr == nil && protErr == nil {
+		// An image a tagged image is built on frees nothing when untagged and
+		// costs the next build a re-pull, so it is never "unused"; without the
+		// layers to tell, the unused reap is skipped rather than guessed.
+		if unbuilt, ok := withoutBuildBases(imgs, prot); ok {
+			p.Targets = append(p.Targets, deepTargets(unbuilt, repos, prot, canonPulled(), scope)...)
+		}
+	}
+	// Bases are decided against the live images minus what the deep tier reaps.
+	// If either layer set can't be read every base is kept, so an inspect
+	// failure never makes an in-use base look orphaned.
 	if len(baseCandidates) > 0 {
-		if live, ok := liveLayers(imgs); ok {
+		if live, ok := liveLayers(without(imgs, removedImages(p.Targets, imgs))); ok {
 			if baseLayers, err := imageLayers(imageIDs(baseCandidates)); err == nil {
 				for _, img := range baseCandidates {
 					if !builtUpon(baseLayers[img.ID], live) {
-						add(baseName(img), "orphaned PHP base image", OwnerLerd, reclaimable(img))
+						add(img, baseName(img), "orphaned PHP base image", OwnerLerd, reclaimable(img))
 					}
 				}
 			}
 		}
 	}
 
-	if reapUnused {
-		if repoErr == nil && protErr == nil {
-			p.Targets = append(p.Targets, deepTargets(imgs, repos, prot, canonPulled(), scope)...)
-		}
-	}
 	p.UsedTotal = usedTotal(imgs, repos, prot)
 	p.Targets = append(p.Targets, staleServiceFiles()...)
 	// podman lists a multi-tag image once per tag, so dedupe by ref/ID to avoid
 	// counting or trying to remove the same target twice.
 	p.Targets = dedupTargets(p.Targets)
+	creditFreedLayers(p.Targets, imgs)
 	return p, nil
 }
 
@@ -414,6 +418,61 @@ func liveLayers(imgs []image) (map[string]bool, bool) {
 		}
 	}
 	return set, true
+}
+
+// withoutBuildBases drops every image another tagged image is built on: one
+// whose top layer sits below the top of a longer tagged chain, or is the top of
+// a held image that adds no layer of its own (a FROM-and-CMD Containerfile).
+// The bool is false when the layers could not be read.
+func withoutBuildBases(imgs []image, prot map[string]bool) ([]image, bool) {
+	var tagged []image
+	for _, img := range imgs {
+		if !isOrphaned(img) {
+			tagged = append(tagged, img)
+		}
+	}
+	byID, err := imageLayers(imageIDs(tagged))
+	if err != nil {
+		return nil, false
+	}
+	below := map[string]bool{}
+	heldTop := map[string]string{} // top layer -> the held image's ID
+	for _, img := range tagged {
+		layers := byID[img.ID]
+		if len(layers) == 0 {
+			continue
+		}
+		for _, l := range layers[:len(layers)-1] {
+			below[l] = true
+		}
+		if held(img, prot) {
+			heldTop[layers[len(layers)-1]] = img.ID
+		}
+	}
+	out := make([]image, 0, len(imgs))
+	for _, img := range imgs {
+		if layers := byID[img.ID]; len(layers) > 0 {
+			top := layers[len(layers)-1]
+			if id, ok := heldTop[top]; below[top] || (ok && id != img.ID) {
+				continue
+			}
+		}
+		out = append(out, img)
+	}
+	return out, true
+}
+
+// held reports whether a container or lerd itself keeps an image.
+func held(img image, prot map[string]bool) bool {
+	if inUse(img) {
+		return true
+	}
+	for _, n := range img.Names {
+		if prot[n] {
+			return true
+		}
+	}
+	return false
 }
 
 // builtUpon reports whether a live image is built on a base, given the base's

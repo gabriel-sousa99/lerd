@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
+	"github.com/gabriel-sousa99/lerd/internal/lifecycle"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 // warningCapturingWriter forwards every write to the underlying writer while
@@ -77,61 +78,10 @@ func buildWorktreeAddGitArgs(req WorktreeAddRequest, checkoutPath string) ([]str
 	}
 }
 
-// ensureNestedWorktreeExclude appends "/<base>-*/" to .git/info/exclude in
-// sitePath (idempotent) so nested worktree dirs don't show up in git status
-// of the parent repo. No-op when .git isn't a dir or when basename
-// contains gitignore meta-chars we'd have to escape.
-func ensureNestedWorktreeExclude(sitePath string) error {
-	gitInfo, err := os.Stat(filepath.Join(sitePath, ".git"))
-	if err != nil || !gitInfo.IsDir() {
-		return nil
-	}
-	base := filepath.Base(sitePath)
-	if strings.ContainsAny(base, "[]?*!#\\") {
-		return nil
-	}
-	pattern := "/" + base + "-*/"
-	excludePath := filepath.Join(sitePath, ".git", "info", "exclude")
-	existing, _ := os.ReadFile(excludePath)
-	for _, line := range strings.Split(string(existing), "\n") {
-		if strings.TrimSpace(line) == pattern {
-			return nil
-		}
-	}
-	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(excludePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	prefix := ""
-	if len(existing) > 0 && existing[len(existing)-1] != '\n' {
-		prefix = "\n"
-	}
-	_, err = f.WriteString(prefix + pattern + "\n")
-	return err
-}
-
-// WorktreeCheckoutPath returns the directory a new worktree for branch should
-// be checked out into: a child of the parent site, "<sitePath>/<base>-<slug>"
-// where <base> is filepath.Base(sitePath). Bumps a numeric suffix if the
-// default path already exists. RunWorktreeAdd also writes a `/<base>-*/`
-// pattern into .git/info/exclude so git status doesn't show siblings.
-// Caveat: non-git tools (composer, IDEs, find/rsync/tar) walking the
-// parent tree DO descend into the worktree — gitignore doesn't hide it
-// from them. Most callers don't care; flag if you do.
-func WorktreeCheckoutPath(sitePath, branch string) string {
-	parentBase := filepath.Base(sitePath)
-	base := filepath.Join(sitePath, parentBase+"-"+gitpkg.SanitizeBranch(branch))
-	candidate := base
-	for i := 2; ; i++ {
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
-			return candidate
-		}
-		candidate = fmt.Sprintf("%s-%d", base, i)
-	}
+// ensureLocalOverrideExcluded keeps the worktree override file lerd writes out of
+// git status. The site's exclude file is shared by all its worktrees.
+func ensureLocalOverrideExcluded(sitePath string) error {
+	return gitpkg.ExcludeLocalOverride(sitePath)
 }
 
 // resolveBuildChoice maps a UI build request ("auto"|"skip"|"worker:<n>"|
@@ -227,13 +177,19 @@ func normalizeAddRequest(sitePath string, req WorktreeAddRequest) WorktreeAddReq
 func RunWorktreeAdd(site *config.Site, req WorktreeAddRequest, log io.Writer) (string, string, []string, error) {
 	capturer := &warningCapturingWriter{w: log}
 	log = capturer
+	if err := webserver.RefuseWorktree(*site); err != nil {
+		return "", "", capturer.warnings, err
+	}
 	req = normalizeAddRequest(site.Path, req)
 	branchInput := req.NewBranch
 	if branchInput == "" {
 		branchInput = req.ExistingBranch
 	}
 	branch := gitpkg.SanitizeBranch(branchInput)
-	checkoutPath := WorktreeCheckoutPath(site.Path, branchInput)
+	checkoutPath, err := gitpkg.WorktreeCheckoutPath(site.Path, branchInput)
+	if err != nil {
+		return "", "", capturer.warnings, err
+	}
 
 	release, err := gitpkg.LockInstall(checkoutPath, 30*time.Second)
 	if err != nil {
@@ -249,8 +205,14 @@ func RunWorktreeAdd(site *config.Site, req WorktreeAddRequest, log io.Writer) (s
 	if err := gitpkg.Run(site.Path, log, gitArgs...); err != nil {
 		return "", "", capturer.warnings, fmt.Errorf("git worktree add: %w", err)
 	}
-	if err := ensureNestedWorktreeExclude(site.Path); err != nil {
+	if err := gitpkg.EnsureNestedWorktreeExclude(site.Path); err != nil {
 		logf(log, "[WARN] writing .git/info/exclude: %v", err)
+	}
+
+	if seeded, err := SeedWorktreeSQLite(site, checkoutPath); err != nil {
+		logf(log, "[WARN] SQLite database: %v", err)
+	} else if seeded {
+		logf(log, "Copied the SQLite database from main.")
 	}
 
 	worktreeDomain := branch + "." + site.PrimaryDomain()
@@ -323,6 +285,10 @@ func dbChoiceYieldsEmptySchema(choice string) bool {
 	return choice == "empty" || choice == "reset"
 }
 
+// stopWorktreeUnitsFn stops a worktree's workers ahead of `git worktree
+// remove`; a seam so the ordering can be tested without systemd.
+var stopWorktreeUnitsFn = lifecycle.StopWorktreeWorkerUnits
+
 // RemoveWorktreeAndCleanup runs `git worktree remove [--force]` for branch,
 // stops its per-worktree worker units, and (when dropDB) drops the isolated
 // database and its registry entry. The daemon watcher still handles vhost and
@@ -339,6 +305,7 @@ func RemoveWorktreeAndCleanup(site *config.Site, branch string, force, dropDB bo
 		gitArgs = append(gitArgs, "--force")
 	}
 	gitArgs = append(gitArgs, wtPath)
+	stopWorktreeUnitsFn(site.Name, wtBase)
 	logf(log, "Running: git %s", strings.Join(gitArgs, " "))
 	if err := gitpkg.Run(site.Path, log, gitArgs...); err != nil {
 		return fmt.Errorf("git worktree remove: %w", err)
@@ -350,7 +317,7 @@ func RemoveWorktreeAndCleanup(site *config.Site, branch string, force, dropDB bo
 
 	if dropDB {
 		if entry, ok, _ := config.FindWorktreeDB(site.Name, branch); ok {
-			if _, err := DropDatabase(entry.Service, entry.DBName); err != nil {
+			if err := dropWorktreeDB(entry); err != nil {
 				logf(log, "[WARN] dropping database %q: %v", entry.DBName, err)
 			} else {
 				logf(log, "Dropped database %q.", entry.DBName)

@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 
@@ -20,12 +19,15 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/nativephp"
 	"github.com/gabriel-sousa99/lerd/internal/origin"
 	phpPkg "github.com/gabriel-sousa99/lerd/internal/php"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
+	"github.com/gabriel-sousa99/lerd/internal/portforward"
 	"github.com/gabriel-sousa99/lerd/internal/services"
 	lerdSystemd "github.com/gabriel-sousa99/lerd/internal/systemd"
 	"github.com/gabriel-sousa99/lerd/internal/tools"
 	lerdUpdate "github.com/gabriel-sousa99/lerd/internal/update"
 	"github.com/gabriel-sousa99/lerd/internal/version"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 	"github.com/gabriel-sousa99/lerd/internal/wsl"
 	"github.com/spf13/cobra"
 )
@@ -135,7 +137,7 @@ func runDoctorInto(w io.Writer, useColor bool) (DoctorReport, error) {
 		}
 	}
 
-	if runtime.GOOS == "linux" {
+	if !platform.Current.UsesMachineVM {
 		if _, lookErr := exec.LookPath("crun"); lookErr != nil {
 			warn("OCI runtime", "crun not found — recommended for rootless podman (install: sudo pacman -S crun / sudo apt install crun / sudo dnf install crun)")
 			rep.fixLast(manualFix)
@@ -154,10 +156,9 @@ func runDoctorInto(w io.Writer, useColor bool) (DoctorReport, error) {
 			ok("systemd user session")
 		}
 
-		// mkcert can only trust .test in the browser when certutil (nss-tools) is
-		// present. Without it lerd's mkcert step installs the CA to the system
-		// store only, so curl and PHP trust it but Firefox and Chrome warn, and
-		// the mkcert warning is swallowed. Only relevant when DNS/HTTPS is managed.
+		// The browser stores need certutil (nss-tools); without it the CA only
+		// reaches the system store, so curl and PHP trust .test but Firefox and
+		// Chrome warn. Only relevant when DNS/HTTPS is managed.
 		if cfg, cfgErr := config.LoadGlobal(); cfgErr == nil && cfg.DNSManaged() {
 			// certutil being installed says nothing about the store it writes
 			// into, so the CA itself has to be found there.
@@ -283,10 +284,9 @@ func runDoctorInto(w io.Writer, useColor bool) (DoctorReport, error) {
 	}
 
 	// ── WSL2 ─────────────────────────────────────────────────────────────────
-	// Only on WSL: the failure modes here (podman log driver, no tray host, slow
-	// 9P bind mounts) don't exist on a native Linux or macOS host. `lerd wsl:setup`
-	// fixes the first two in one shot.
-	if wsl.IsWSL() {
+	// Failure modes only WSL has: the podman log driver, kernels that break
+	// containers, no tray host, slow 9P mounts. wsl:setup fixes the first and third.
+	if platform.Current.WindowsSide {
 		section = "WSL2"
 		fmt.Fprintln(w, "\n[WSL2]")
 
@@ -299,23 +299,66 @@ func runDoctorInto(w io.Writer, useColor bool) (DoctorReport, error) {
 			rep.fixLast(manualFixWith("run `lerd wsl:setup` (it needs sudo to write the podman config)"))
 		}
 
-		out, _ := exec.Command("systemctl", "--user", "is-enabled", "lerd-tray.service").Output()
-		if strings.TrimSpace(string(out)) == "masked" {
-			ok("lerd-tray masked (no WSL tray host)")
+		if dns.ConfiguredTLD() != "localhost" && dns.WSLResolverMissing() {
+			warn("systemd-resolved running", "lerd routes ."+dns.ConfiguredTLD()+" inside the distro through it, so sites do not resolve from WSL shells or PHP")
+			if dns.HostOwnsResolver() {
+				rep.fixLast(manualFixWith("enable systemd-resolved in your configuration.nix (services.resolved.enable = true), then rebuild"))
+			} else {
+				rep.fixLast(manualFixWith("run `lerd install`, which installs or starts systemd-resolved"))
+			}
+		}
+
+		if dns.ConfiguredTLD() != "localhost" && windowsDNSIntercepted() {
+			warn("Windows DNS agent", "it receives no queries, so ."+dns.ConfiguredTLD()+" sites do not resolve in Windows; a DNS filter such as NextDNS is usually the cause")
+			rep.fixLast(manualFixWith("stop the DNS filter or add your sites to the Windows hosts file, see Known WSL2 quirks at lerd.sh"))
+		}
+
+		wslConf, _ := os.ReadFile("/etc/wsl.conf")
+		resolvTarget, _ := os.Readlink("/etc/resolv.conf")
+		if wsl.ResolvConfAwaitsRestart(string(wslConf), resolvTarget) {
+			warn("resolv.conf handed to systemd-resolved", "WSL has not restarted since lerd took it over, so .test may not resolve inside the distro")
+			rep.fixLast(manualFixWith("run `wsl --shutdown` from Windows, then reopen the distro"))
+		}
+
+		uid := strconv.Itoa(os.Getuid())
+		if ctl, readErr := os.ReadFile("/sys/fs/cgroup/user.slice/user-" + uid + ".slice/user@" + uid + ".service/cgroup.controllers"); readErr == nil {
+			if missing := wsl.MissingControllers(string(ctl), "pids"); len(missing) > 0 {
+				warn("cgroup controllers delegated", "systemd does not hand "+strings.Join(missing, ", ")+" to your user, so containers fail to start (podman#29749)")
+				rep.fixLast(manualFixWith("update WSL (`wsl --update`, then `wsl --shutdown`), or set cgroup_manager = \"cgroupfs\" under [engine] in ~/.config/containers/containers.conf"))
+			} else {
+				ok("cgroup controllers delegated")
+			}
+		}
+
+		if nv, nvErr := podman.Run("info", "--format", "{{.Host.NetworkBackendInfo.Version}}"); nvErr == nil {
+			kernel, _ := exec.Command("uname", "-r").Output()
+			if wsl.KernelTooOldForNetavark(strings.TrimSpace(string(kernel)), strings.TrimSpace(nv)) {
+				fail("WSL kernel supports netavark", strings.TrimSpace(nv)+" needs a WSL kernel from 6.18 on (NFT_FIB_INET), so containers get no network", "run `wsl --update` and then `wsl --shutdown` from Windows")
+			}
+		}
+
+		if self, selfErr := selfPath(); selfErr == nil && lerdExeMissing(self) {
+			warn("lerd.exe beside lerd", "the Windows side cannot be set up or refreshed without it, run lerd update")
+			rep.fixLast(manualFixWith("run `lerd update`, which fetches it from the release"))
+		}
+
+		if trayUnitOff(trayUnitState()) {
+			ok("lerd-tray off (no WSL tray host)")
 		} else {
 			warn("lerd-tray on WSL", "no tray host on WSL2 so the unit fails, run lerd wsl:setup")
-			rep.fixLast(manualFixWith("run `lerd wsl:setup` (it needs sudo to write the podman config)"))
+			rep.fixLast(manualFixWith("run `lerd wsl:setup`"))
 		}
 
 		if reg, regErr := config.LoadSites(); regErr == nil {
 			var onMnt []string
 			for _, s := range reg.Sites {
-				if strings.HasPrefix(s.Path, "/mnt/") {
+				if wsl.OnWindowsDrive(s.Path) {
 					onMnt = append(onMnt, s.Name)
 				}
 			}
 			if len(onMnt) > 0 {
 				warn("project paths on the WSL fs", "slow 9P mounts for: "+strings.Join(onMnt, ", ")+", move them under $HOME")
+				rep.fixLast(manualFixWith("copy each project under $HOME (`cp -a /mnt/c/... ~/`), `lerd unlink` the old one and `lerd link` the copy; open it from Windows at \\\\wsl.localhost\\" + wsl.Distro() + "\\home\\..."))
 			} else {
 				ok("project paths on the WSL fs")
 			}
@@ -349,10 +392,10 @@ func runDoctorInto(w io.Writer, useColor bool) (DoctorReport, error) {
 		}
 
 		// The shims dir is prepended to PATH once, at install. Anything that
-		// appends its own PHP to the rc afterwards wins, and the only symptom
-		// is container hostnames failing to resolve for CLI commands.
+		// appends its own PHP or Node to the rc afterwards wins, and so does a
+		// version manager switched inside the session (nvm use, fnm, volta).
 		if !cfg.Shims.PathDisabled {
-			for _, tool := range []string{"php", "composer"} {
+			for _, tool := range []string{"php", "composer", "node"} {
 				if !shimInstalled(tool) {
 					continue
 				}
@@ -371,6 +414,10 @@ func runDoctorInto(w io.Writer, useColor bool) (DoctorReport, error) {
 			fail("nginx ports", fmt.Sprintf("http=%d https=%d", cfg.Nginx.HTTPPort, cfg.Nginx.HTTPSPort), "set valid ports in "+cfgFile)
 		} else {
 			ok(fmt.Sprintf("nginx ports (%d / %d)", cfg.Nginx.HTTPPort, cfg.Nginx.HTTPSPort))
+		}
+		if wide := currentLANWideBindSummary(cfg.LAN.Exposed); wide != "" {
+			warn("loopback-only binds", wide)
+			rep.fixLast(manualFixWith(lanWideBindHint))
 		}
 
 		for _, dir := range cfg.ParkedDirectories {
@@ -461,7 +508,9 @@ func runDoctorInto(w io.Writer, useColor bool) (DoctorReport, error) {
 	switch {
 	case storeHost == "":
 		// A store base with no hostname leaves nothing to look up.
-	case !podman.ContainerRunningQuiet("lerd-nginx"):
+	case webserver.OnHost():
+		info("internet DNS from containers", "skipped: nginx runs on the host, so there is no nginx container to resolve from")
+	case !podman.ContainerRunningQuiet(podman.WebServerUnit):
 		warn("internet DNS from containers", "skipped — lerd-nginx not running (start lerd first)")
 	case podman.ResolvesFromNginx(storeHost):
 		ok(fmt.Sprintf("internet DNS from containers (%s)", storeHost))
@@ -479,11 +528,15 @@ func runDoctorInto(w io.Writer, useColor bool) (DoctorReport, error) {
 	// host that moved them, probing the defaults reports a conflict that no
 	// config change can resolve (#1544).
 	httpPort, httpsPort := config.NginxPorts()
-	nginxRunning, _ := podman.ContainerRunning("lerd-nginx")
-	nginxInstalled := services.Mgr.ContainerUnitInstalled("lerd-nginx")
+	nginxRunning := webserver.Running()
+	nginxInstalled := webserver.OnHost() || services.Mgr.ContainerUnitInstalled(podman.WebServerUnit)
+	redirected := portforward.Redirected()
 	for _, p := range []int{httpPort, httpsPort} {
 		port := strconv.Itoa(p)
 		switch {
+		case nginxRunning && redirected[p] && !portforward.Reaches(p):
+			fail("port "+port, fmt.Sprintf("nginx listens on 127.0.0.1:%d but nothing forwards %s to it", portforward.Target(p), port),
+				"lerd install, or lerd stop && lerd start if gvproxy still holds the port")
 		case nginxRunning:
 			ok(fmt.Sprintf("port %-4s (nginx running)", port))
 		case PortInUse(port):
@@ -565,6 +618,19 @@ func runDoctorInto(w io.Writer, useColor bool) (DoctorReport, error) {
 	section = "Containers & Images"
 	fmt.Fprintln(w, "\n[Containers & Images]")
 
+	if platform.Current.UsesMachineVM {
+		if st, err := MachineMemoryStatus(); err != nil {
+			warn("Podman Machine memory", "could not check: "+err.Error())
+		} else if len(st.Kills) > 0 {
+			fail("Podman Machine memory", st.Summary(), st.Hint())
+			if st.SuggestedMiB > 0 {
+				rep.fixLast(manualFixWith("run `" + st.Hint() + "` (it restarts every container)"))
+			}
+		} else {
+			ok("Podman Machine has not run out of memory")
+		}
+	}
+
 	if detail, hint, healthy := nginxServiceFinding(nginxInstalled, nginxRunning); healthy {
 		ok("lerd-nginx service running")
 	} else {
@@ -572,6 +638,9 @@ func runDoctorInto(w io.Writer, useColor bool) (DoctorReport, error) {
 		if !nginxInstalled {
 			rep.fixLast(autoFix(fixInstall, "", "install the lerd services (lerd install)"))
 		}
+	}
+	if why := webserver.HeldInContainer(); why != "" {
+		info("nginx kept off the host", why)
 	}
 
 	// The native runtime has no images, and the rebuild these findings point at
@@ -622,6 +691,10 @@ func runDoctorInto(w io.Writer, useColor bool) (DoctorReport, error) {
 		}
 	}
 
+	if msg, bad := phpMountsFinding(podman.StaleQuadletMounts()); bad {
+		fail("PHP container mounts", msg, "lerd start")
+	}
+
 	if plan, planErr := cleanup.Inspect(cleanupScope(false)); planErr == nil && plan.ReclaimBytes() > 0 {
 		info("Reclaimable disk", fmt.Sprintf("at least %s (run: lerd cleanup)", humanSize(plan.ReclaimBytes())))
 		rep.fixLast(autoFix(fixCleanup, "", "reclaim disk space (lerd cleanup)"))
@@ -637,7 +710,7 @@ func runDoctorInto(w io.Writer, useColor bool) (DoctorReport, error) {
 	// check surfaces the failure so the user gets a real diagnosis.
 	section = "Container → Host connectivity"
 	fmt.Fprintln(w, "\n[Container → Host connectivity]")
-	if !services.Mgr.IsActive("lerd-nginx") {
+	if !services.Mgr.IsActive(podman.WebServerUnit) {
 		warn("host reachability probe", "skipped — lerd-nginx not running (start lerd first)")
 	} else if !services.Mgr.IsActive("lerd-ui") {
 		warn("host reachability probe", "skipped — lerd-ui not running (the probe targets its :7073 listener)")
@@ -647,6 +720,12 @@ func runDoctorInto(w io.Writer, useColor bool) (DoctorReport, error) {
 		fail("host reachable from containers",
 			"no candidate routed back to the host (Xdebug, inter-container → host calls will time out)",
 			"check rootless podman / netavark / pasta routing; run: podman unshare --rootless-netns ip addr (expected: 169.254.1.2 on podman bridge or DNAT for it)")
+	}
+
+	if podman.RootlessNetnsLacksDefaultRoute() {
+		fail("container network route",
+			"podman's rootless network was set up before the host had a route out, so containers have no internet",
+			"lerd start (it rebuilds the network)")
 	}
 
 	if reg, regErr := config.LoadSites(); regErr == nil {
@@ -760,4 +839,14 @@ func printNativePHPFindings(versions []string, pins *tools.Manifest,
 		}
 		ok("PHP " + v)
 	}
+}
+
+// phpMountsFinding words the doctor failure for PHP quadlets that bind-mount a
+// folder that has gone: podman refuses to start such a container, so every site
+// on that version answers 502 until lerd start rewrites the quadlet.
+func phpMountsFinding(stale []string) (string, bool) {
+	if len(stale) == 0 {
+		return "", false
+	}
+	return "mounts folders that no longer exist, so PHP-FPM cannot start: " + strings.Join(stale, ", "), true
 }

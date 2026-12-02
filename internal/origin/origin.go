@@ -10,6 +10,7 @@
 package origin
 
 import (
+	"fmt"
 	"net/url"
 	"os"
 	"strings"
@@ -48,14 +49,40 @@ func StoreHost() string {
 	return u.Hostname()
 }
 
-// ServiceStoreBaseURLs returns the service-preset-store base, nested under a
-// services/ subdir.
+// StoreSchema is the definition schema this binary reads. The store publishes a
+// rendered tree per schema, and the unprefixed path is schema 1: every binary up
+// to 1.35.0 computes that URL for itself and cannot be taught another, so it has
+// to keep meaning what those binaries expect. A newer schema lives under its own
+// prefix, which only a binary that knows the schema asks for.
+const StoreSchema = 3
+
+// schemaBases lists a store's trees from the given schema down to the
+// unprefixed path, which is schema 1 and has no prefix of its own.
+//
+// Every tree in between is named, not just the ends. A definition a schema
+// introduced lives in that schema's tree alone and is deliberately absent from
+// the ones below, so a binary that jumped straight from its own schema to the
+// unprefixed path would 404 twice over a preset it is perfectly able to run.
+func schemaBases(base string, schema int, leaf string) []string {
+	out := make([]string, 0, schema)
+	for v := schema; v > 1; v-- {
+		out = append(out, fmt.Sprintf("%s/schema/%d/%s", base, v, leaf))
+	}
+	return append(out, base+"/"+leaf)
+}
+
+// ServiceStoreBaseURLs returns the service-preset-store bases, newest schema
+// first, down to the legacy unprefixed path. A binary running against a store
+// that has not published its schema yet resolves through the ones below.
 func ServiceStoreBaseURLs() []string {
 	if list := splitList(os.Getenv("LERD_SERVICES_BASE_URL")); len(list) > 0 {
 		return list
 	}
-	return []string{"https://raw.githubusercontent.com/" + servicesRepo + "/main/services"}
+	return schemaBases("https://raw.githubusercontent.com/"+servicesRepo+"/main", StoreSchema, "services")
 }
+
+// RepoURL is the project's home on GitHub, as lerd about shows it.
+func RepoURL() string { return "https://github.com/" + mainRepo }
 
 // ReleaseBaseURLs lists GitHub releases bases.
 func ReleaseBaseURLs() []string {

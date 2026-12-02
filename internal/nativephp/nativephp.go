@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -79,7 +80,7 @@ func OverrideDir(version string) string {
 // The capture socket is reached over loopback rather than the container's host
 // gateway, since here PHP is already on the host.
 func overrideIni(version string) string {
-	return overrideIniWith(DevtoolsExtensionPath(version))
+	return overrideIniWith(DevtoolsExtensionPath(version)) + xdebugLines(XdebugExtensionPath(version)) + caLines(CABundlePath())
 }
 
 // DevtoolsExtensionPath is where a native build's query-capture extension lives
@@ -144,12 +145,93 @@ func devtoolsLine(path string) string {
 	return "extension=" + path + "\n"
 }
 
+// xdebugLines loads the build's xdebug.so and points it at the IDE on loopback.
+// They live here, not in 99-xdebug.ini, because the containers mount that file
+// and can neither load a host .so nor reach the host on 127.0.0.1.
+func xdebugLines(path string) string {
+	if path == "" {
+		return ""
+	}
+	return "zend_extension=" + path + "\n" + "xdebug.client_host=127.0.0.1\n"
+}
+
+// systemCABundle is the macOS root store the native build's OpenSSL reads by
+// default. A var so tests can point it at a fixture.
+var systemCABundle = "/etc/ssl/cert.pem"
+
+// CABundlePath is the system roots plus the lerd CA, shared by every version.
+func CABundlePath() string {
+	return filepath.Join(config.RunDir(), "native", "ca-bundle.pem")
+}
+
+// caLines points curl and the openssl stream wrapper at the bundle when one was
+// written. Naming a missing file would fail every HTTPS call, public ones too.
+func caLines(bundle string) string {
+	if _, err := os.Stat(bundle); err != nil {
+		return ""
+	}
+	return "curl.cainfo=" + bundle + "\n" + "openssl.cafile=" + bundle + "\n"
+}
+
+// writeCABundle joins the system roots and the lerd CA, as update-ca-certificates
+// does in the containers. A missing half leaves any earlier bundle alone, since
+// running FPM pools still read it; the rename keeps readers off a partial file.
+func writeCABundle() error {
+	path := CABundlePath()
+	config.GuardRealWrite(path)
+	caRoot, err := config.CARootDir()
+	if err != nil {
+		return err
+	}
+	lerdCA, err := os.ReadFile(filepath.Join(caRoot, "rootCA.pem"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	system, err := os.ReadFile(systemCABundle)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	body := strings.TrimRight(string(system), "\n") + "\n" + string(lerdCA)
+	if existing, err := os.ReadFile(path); err == nil && string(existing) == body {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	// A temp file per writer: two native commands starting together both land here.
+	tmp, err := os.CreateTemp(filepath.Dir(path), "ca-bundle-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.WriteString(body); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
 // WriteOverrides materialises the override fragment for a version.
 func WriteOverrides(version string) error {
 	dir := OverrideDir(version)
 	config.GuardRealWrite(dir)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
+	}
+	if err := writeCABundle(); err != nil {
+		return fmt.Errorf("writing the native CA bundle: %w", err)
 	}
 	return os.WriteFile(filepath.Join(dir, "zz-native.ini"), []byte(overrideIni(version)), 0644)
 }
@@ -185,7 +267,10 @@ func FPMConfig(version, errorLog string) (string, error) {
 	// time. The master owns the opcache shared memory, so a pool that has
 	// fallen to zero costs a fork on the next request and nothing more.
 	b.WriteString("pm = ondemand\n")
-	b.WriteString("pm.max_children = 20\n")
+	// nginx keeps up to 8 connections per worker open to this pool, each holding
+	// a child, so this leaves room for 16 workers. ondemand forks only for a
+	// connection that arrives, so a quiet pool still sits at zero.
+	b.WriteString("pm.max_children = 128\n")
 	b.WriteString("pm.process_idle_timeout = 60s\n")
 	b.WriteString("clear_env = no\n")
 	return b.String(), nil
@@ -347,8 +432,13 @@ func ListInstalled() []string {
 	return out
 }
 
-// poolJobLoaded is the launchd lookup behind Loaded, injectable for tests.
-var poolJobLoaded = unitLoaded
+// Installed reports whether a version has a usable native runtime on disk.
+func Installed(version string) bool {
+	return slices.Contains(ListInstalled(), version)
+}
+
+// poolJobLoaded is the supervisor lookup behind Loaded, injectable for tests.
+var poolJobLoaded = func(label string) bool { return ActiveUnitFn != nil && ActiveUnitFn(label) }
 
 // Loaded reports whether a version's pool job is up, without connecting to it.
 // It answers the same question the container runtime answers with "is the
@@ -362,7 +452,7 @@ func Loaded(version string) bool {
 
 // Running reports whether a version's pool is accepting connections on its
 // port, which is the same question nginx asks of it before proxying. Cheaper
-// and more honest than asking launchd: a job can be loaded and not yet serving.
+// and more honest than asking the supervisor: a pool can be up and not yet serving.
 func Running(version string) bool {
 	port, err := PortFor(version)
 	if err != nil {

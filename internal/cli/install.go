@@ -7,7 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,9 +19,9 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
 	"github.com/gabriel-sousa99/lerd/internal/imagepull"
 	"github.com/gabriel-sousa99/lerd/internal/lifecycle"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
 	nodeDet "github.com/gabriel-sousa99/lerd/internal/node"
 	phpDet "github.com/gabriel-sousa99/lerd/internal/php"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/serviceops"
 	"github.com/gabriel-sousa99/lerd/internal/services"
@@ -31,7 +31,10 @@ import (
 	lerdSystemd "github.com/gabriel-sousa99/lerd/internal/systemd"
 	"github.com/gabriel-sousa99/lerd/internal/tray"
 	"github.com/gabriel-sousa99/lerd/internal/version"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
+	"github.com/gabriel-sousa99/lerd/internal/wsl"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 // disableTrayUnit stops the tray and takes it out of the autostart set, then
@@ -85,20 +88,6 @@ func NewInstallCmd() *cobra.Command {
 func step(label string) { fmt.Printf(" %s %s ", feedback.Dim("→"), feedback.Dim(label+"…")) }
 func ok()               { fmt.Println(feedback.Green("✓")) }
 
-// fileChangedBy runs mutate and reports whether the file at path differs
-// before vs after. A read error on either side is treated as empty content,
-// so a file that didn't exist before and does after counts as a change. Used
-// by the install pass to bounce a unit only when its on-disk config actually
-// moved, rather than on every reinstall.
-func fileChangedBy(path string, mutate func() error) (bool, error) {
-	before, _ := os.ReadFile(path)
-	if err := mutate(); err != nil {
-		return false, err
-	}
-	after, _ := os.ReadFile(path)
-	return string(after) != string(before), nil
-}
-
 // portPreflightConflicts returns the core host ports lerd needs to bind first
 // (nginx HTTP/HTTPS and DNS) that are already held by a foreign process.
 // portList is the host listener dump from PortListOutput; the seams mirror
@@ -106,7 +95,7 @@ func fileChangedBy(path string, mutate func() error) (bool, error) {
 // dnsmasq, and the macOS gvproxy forward are not reported as conflicts.
 func portPreflightConflicts(portList string, containerRunning func(string) bool, dnsAnswering func() bool) []PortCheck {
 	var conflicts []PortCheck
-	for _, c := range CollectPortChecks([]string{"lerd-nginx", "lerd-dns"}) {
+	for _, c := range CollectPortChecks([]string{podman.WebServerUnit, "lerd-dns"}) {
 		if isPortConflict(c, portList, containerRunning, dnsAnswering) {
 			conflicts = append(conflicts, c)
 		}
@@ -119,24 +108,106 @@ func portPreflightConflicts(portList string, containerRunning func(string) bool,
 // local-dev stack such as Laravel Herd or a system nginx/Apache holding 80/443.
 // It is advisory only: install continues so a user who knows the conflict (or
 // plans to remap lerd's ports) isn't blocked.
-func ensurePortsAvailable() {
+func ensurePortsAvailable() []PortCheck {
 	step("Checking required host ports")
 	portList := PortListOutput()
 	if portList == "" {
 		ok()
-		return
+		return nil
 	}
 	conflicts := portPreflightConflicts(portList, podmanContainerRunning, lerdDNSAnswering)
-	if len(conflicts) == 0 {
+	// Checked even with no conflict: another user's dashboard and DNS outlive
+	// their lerd stop, and their DNS answering looks like ours to the check above.
+	other := OtherUserLerd()
+	if len(conflicts) == 0 && other == "" {
 		ok()
-		return
+		return nil
 	}
 	fmt.Println()
 	for _, c := range conflicts {
 		feedback.Warn("port %s (%s) is already in use, %s may fail to start", c.Port, c.Label, c.Container)
 		feedback.Note("find it: " + FindListenerCmd(c.Port))
 	}
+	if other != "" {
+		feedback.Warn("%s", otherUserLerdNote(other))
+		return conflicts
+	}
 	feedback.Note("another local stack such as Laravel Herd may be hosting sites; stop it to free these ports, then re-run lerd install")
+	return conflicts
+}
+
+// otherUserLerdNote tells a second user on the machine how to get the ports
+// back. lerd quit, not stop, because stop leaves the dashboard and DNS running.
+func otherUserLerdNote(name string) string {
+	return fmt.Sprintf("the lerd of user %s is running and holds these ports; lerd serves one user at a time, so %s has to run lerd quit first", name, name)
+}
+
+// nginxStartError turns a failed lerd-nginx start into the install's final
+// error, so the run no longer ends on "installation complete" with no site
+// served. A port the preflight found busy is the likely cause, so it is named.
+func nginxStartError(startErr error, conflicts []PortCheck, holder string) error {
+	if startErr == nil {
+		return nil
+	}
+	var ports []string
+	for _, c := range conflicts {
+		if c.Container == podman.WebServerUnit {
+			ports = append(ports, c.Port)
+		}
+	}
+	if len(ports) == 0 {
+		return fmt.Errorf("lerd-nginx did not start, so no site is served; run lerd doctor to see why")
+	}
+	if holder == "" {
+		holder = "another process"
+	}
+	// Without sudo, ss and lsof hide a root-owned listener such as a system nginx.
+	return fmt.Errorf("lerd-nginx did not start, so no site is served: port %s is already in use by %s (find it: sudo %s); stop it, then run lerd install again",
+		strings.Join(ports, "/"), holder, FindListenerCmd(ports[0]))
+}
+
+// Seams for tests.
+var (
+	installIsWSL         = wsl.IsWSL
+	installSystemdBooted = wsl.SystemdBooted
+	enableSystemd        = func() error { _, err := enableWSLConfSystemd(os.Stderr); return err }
+	systemdInstalled     = func() bool {
+		for _, p := range []string{"/usr/lib/systemd/systemd", "/lib/systemd/systemd"} {
+			if _, err := os.Stat(p); err == nil {
+				return true
+			}
+		}
+		return false
+	}
+	shutdownWSL = func() error { return exec.Command(wsl.WindowsTool("wsl.exe"), "--shutdown").Run() }
+)
+
+// enableWSLSystemd turns systemd on in a WSL distro that runs without it, which
+// lerd's user services need. WSL has to restart for that, taking this install
+// with it, so it always ends the run with what to do next.
+func enableWSLSystemd(unattended bool) error {
+	if !installIsWSL() || installSystemdBooted() {
+		return nil
+	}
+	if unattended {
+		return errors.New("systemd is not running in this WSL distro, and lerd runs as systemd user services: set [boot] systemd=true in /etc/wsl.conf, run `wsl --shutdown` from Windows, then install again")
+	}
+	// WSL boots its own init when systemd=true has no systemd to start, so
+	// turning it on and restarting would loop.
+	if !systemdInstalled() {
+		return errors.New("systemd is not installed in this WSL distro, and lerd runs as systemd user services: install the systemd package, then run `lerd install` again")
+	}
+	feedback.Sudo("Turning on systemd in /etc/wsl.conf, which lerd's user services need")
+	if err := enableSystemd(); err != nil {
+		return fmt.Errorf("turning on systemd in /etc/wsl.conf: %w", err)
+	}
+	feedback.Note("Restarting WSL so systemd starts. Reopen your distro and run `lerd install` again.")
+	// Installing the systemd package without it running clears WSL's interop
+	// registration, and with it wsl.exe, until WSL restarts.
+	if err := shutdownWSL(); err != nil {
+		return errors.New("systemd is turned on, and WSL has to restart for it: run `wsl --shutdown` from Windows, reopen your distro and run `lerd install` again")
+	}
+	return errors.New("WSL is restarting: reopen your distro and run `lerd install` again")
 }
 
 func runInstall(cmd *cobra.Command, _ []string) error {
@@ -156,16 +227,17 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 	// dns:disable rather than by re-prompting.
 	_, cfgStatErr := os.Stat(config.GlobalConfigFile())
 	configExisted := cfgStatErr == nil
-	// Unattended runs are driven by a package maintainer script: reuse the
-	// non-interactive update path for prompts. The sudo-gated system steps are
-	// skipped here because `lerd bootstrap --system` performs them as root
-	// beforehand, and the mkcert CA's system-trust is done afterward by
-	// `lerd bootstrap --trust-ca`, so managed .test DNS works with no prompts.
+	// A package maintainer script drives unattended runs and does the sudo
+	// steps itself, `lerd bootstrap --system` before and `--trust-ca` after,
+	// so this path only reuses the non-interactive prompts.
 	if err := checkUnattendedSupported(unattended); err != nil {
 		return err
 	}
 	if unattended {
 		fromUpdate = true
+	}
+	if err := enableWSLSystemd(unattended); err != nil {
+		return err
 	}
 	if noIPv6 {
 		podman.MarkIPv6Disabled("lerd")
@@ -181,7 +253,7 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 	}
 	healMachineRestartIfNeeded(preEnsureLastUp)
 
-	ensurePortsAvailable()
+	portConflicts := ensurePortsAvailable()
 
 	// Resolved before the root pass below, which needs to know whether to
 	// install the resolver sudoers grant. The side effects of a changed answer
@@ -208,13 +280,15 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 		config.NginxDir(), config.NginxConfD(), config.NginxCustomD(), config.CertsDir(),
 		filepath.Join(config.CertsDir(), "sites"),
 		config.DnsmasqDir(), config.QuadletDir(), config.SystemdUserDir(),
-		config.DataSubDir("mysql"), config.DataSubDir("redis"),
-		config.DataSubDir("postgres"), config.DataSubDir("meilisearch"),
-		config.DataSubDir("rustfs"), config.DataSubDir("mailpit"),
 	}
 	for _, d := range dirs {
 		if err := os.MkdirAll(d, 0755); err != nil {
 			return fmt.Errorf("creating %s: %w", d, err)
+		}
+	}
+	for _, svc := range []string{"mysql", "redis", "postgres", "meilisearch", "rustfs", "mailpit"} {
+		if err := config.EnsureServiceDataDir(svc); err != nil {
+			return fmt.Errorf("creating the %s data directory: %w", svc, err)
 		}
 	}
 	ok()
@@ -272,7 +346,7 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 	ok()
 
 	// Resolve Node management and which version manager to drive BEFORE
-	// downloadBinaries, which skips the fnm zip when node.manager is "nvm".
+	// downloadBinaries, which skips mise when node.manager is "nvm".
 	bunPath := nodeDet.BunPath()
 	if bunPath != "" {
 		feedback.Line(fmt.Sprintf("bun detected at %s, lerd will use it automatically for projects that use bun", bunPath))
@@ -289,18 +363,22 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 		savedNvmDir = nodeCfg.NodeNvmDir()
 	}
 	systemNode := detectSystemNode()
-	nvmDetected := detectNvm()
-	wantLerdNode, promptNode, nodeDefault := nodeManageDecision(fromUpdate, unattended, savedNode, systemNode != "", nvmDetected, lerdManagesNode())
+	userManager := detectUserManager()
+	wantLerdNode, promptNode, nodeDefault := nodeManageDecision(fromUpdate, unattended, savedNode, systemNode != "", userManager != "", lerdManagesNode())
 	if promptNode {
 		if systemNode != "" {
 			feedback.Line("Node.js detected at " + systemNode)
 		} else {
-			feedback.Line("nvm detected at " + nodeDet.DiscoverNvmDir())
+			at := nodeDet.UserFnm()
+			if userManager == "nvm" {
+				at = nodeDet.DiscoverNvmDir()
+			}
+			feedback.Line(userManager + " detected at " + at)
 		}
 		prompt := "Let lerd manage Node.js versions (installs shims, may override system node)?"
 		switch {
-		case nvmDetected:
-			prompt += " Decline to leave Node to your existing nvm."
+		case userManager != "":
+			prompt += " Decline to leave Node to your existing " + userManager + "."
 		case bunPath != "":
 			prompt += " Decline to keep your system Node and use bun."
 		}
@@ -309,18 +387,12 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 
 	// Only on the run that actually makes the choice: once persisted, savedManager
 	// is set and neither line comes back.
-	nodeManager := nodeManagerChoice(savedManager, wantLerdNode, nvmDetected)
-	if savedManager == "" && nvmDetected {
-		if nodeManager == "nvm" {
-			feedback.Line("leaving Node to your nvm, lerd will run npm and npx through it")
-		} else {
-			feedback.Line("using the bundled fnm for lerd-managed Node, switch with: lerd node:manager nvm")
+	nodeManager := nodeManagerChoice(savedManager, wantLerdNode, userManager, nodeDet.FnmBinary() != "", nodeDet.UserFnm() != "")
+	if savedManager == "" && userManager != "" {
+		if notice := nodeManagerNotice(nodeManager, userManager); notice != "" {
+			feedback.Line(notice)
 		}
 	}
-
-	// Captured before the save below: a flip either way leaves existing host
-	// worker units routing through the old manager until they are regenerated.
-	nodeStateChanged := nodeStateFlipped(lerdManagesNode(), savedManager, wantLerdNode, nodeManager)
 
 	nvmDirToSave := savedNvmDir
 	if nodeManager == "nvm" {
@@ -341,6 +413,9 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 			nodeCfg.SetNodeManager(nodeManager)
 			changed = true
 		}
+		if nodeDet.RecordFnm(nodeCfg) {
+			changed = true
+		}
 		if nodeCfg.NodeNvmDir() != nvmDirToSave {
 			nodeCfg.SetNodeNvmDir(nvmDirToSave)
 			changed = true
@@ -352,8 +427,34 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 		}
 	}
 
-	// 3. Binaries (composer, fnm, mkcert) — after manager is persisted so an
-	// nvm choice skips the fnm download.
+	if cfg, err := config.LoadGlobal(); err == nil && cfg != nil && cfg.AdoptOmarchyTheme() {
+		step("Dressing the dashboard in the Omarchy theme")
+		if err := config.SaveGlobal(cfg); err != nil {
+			fmt.Printf("\n    WARN: persist the Omarchy theme: %v\n", err)
+		} else {
+			ok()
+		}
+	}
+
+	if found, err := installNoctaliaTemplate(); found {
+		step("Registering the Noctalia theme template")
+		if err != nil {
+			fmt.Printf("\n    WARN: register the Noctalia template: %v\n", err)
+		} else {
+			ok()
+		}
+	}
+
+	// Before the first download: a distro whose resolved package relinked
+	// resolv.conf has no working DNS until resolved gets WSL's proxy upstream.
+	if platform.Current.WindowsSide && wantDNS && !dns.HostOwnsResolver() {
+		if err := dns.EnsureWSLResolver(); err != nil {
+			feedback.Warn("%v", err)
+		}
+	}
+
+	// 3. Binaries (composer, mise) — after manager is persisted so an
+	// nvm choice skips the mise download.
 	step("Downloading binaries")
 	if err := downloadBinaries(os.Stdout); err != nil {
 		return err
@@ -451,40 +552,12 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 		teardownDNS()
 	}
 
-	// Tracks whether the dnsmasq config or the lerd-dns quadlet actually
-	// changed this run. A no-op reinstall (the common case after a version
-	// bump) then leaves the running container alone instead of bouncing it,
-	// which used to drop .test resolution for a few seconds.
-	dnsChanged := false
-
-	// 4. mkcert CA — installed regardless of DNS choice. HTTPS works for
-	// .localhost sites (loopback by RFC 6761) without dnsmasq, so the CA
-	// must be trusted by the system even when the user picks the DNS-off
-	// path. Without this, browsers reject every per-site cert as "not
-	// trusted" even though the cert is technically valid.
-	ensureMkcertCA(unattended)
-
-	// mkcert only adds the CA to the browser NSS stores when certutil is
-	// present, and it exits 0 with a warning otherwise (which the discard
-	// path above hides). Surface it ourselves so the user knows HTTPS works
-	// for tooling but not the browser, and how to fix or side-step it.
+	// DNS-off sites can also use the local CA over .localhost.
+	ensureCA(unattended)
 	if !certs.BrowserTrustAvailable() {
 		feedback.Note(browserTrustGuidance(ostreeBootedFn()))
 	}
-
 	if wantDNS {
-		// 5. DNS config + sudoers
-		step("Writing DNS configuration")
-		dnsConfPath := filepath.Join(config.DnsmasqDir(), "lerd.conf")
-		confChanged, err := fileChangedBy(dnsConfPath, func() error {
-			return dns.WriteDnsmasqConfig(config.DnsmasqDir())
-		})
-		if err != nil {
-			return err
-		}
-		dnsChanged = dnsChanged || confChanged
-		ok()
-
 		// Platform-dependent: on Linux the root pass already installed the grant
 		// and this is a no-op, while macOS writes it here because its rule names
 		// the TLD, which is only settled once the choice above was persisted.
@@ -492,21 +565,29 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 			ensureResolverSudoers()
 		}
 	} else {
-		feedback.Line("DNS disabled, skipping dnsmasq and sudoers (mkcert CA still installed)")
+		feedback.Line("DNS disabled, skipping lerd-dns and sudoers")
 	}
 
 	// 6. Nginx
+	// Before any nginx file is written, so each is written for the nginx that runs it.
+	nginxMoved, err := placeNginxForInstall()
+	if err != nil {
+		return fmt.Errorf("placing nginx: %w", err)
+	}
+	if !nginxMoved {
+		noteNginxHeld()
+	}
 	step("Writing nginx configuration")
-	if err := nginx.EnsureNginxConfig(); err != nil {
+	if err := webserver.EnsureConfig(); err != nil {
 		return err
 	}
-	if err := nginx.EnsureDefaultVhost(); err != nil {
+	if err := webserver.EnsureDefaultSite(); err != nil {
 		return err
 	}
-	if err := nginx.EnsureLerdVhost(); err != nil {
+	if err := webserver.EnsureDashboard(); err != nil {
 		return err
 	}
-	if err := nginx.EnsureProfilerVhost(); err != nil {
+	if err := webserver.EnsureProfiler(); err != nil {
 		return err
 	}
 	// The lerd-nginx quadlet bind-mounts RunDir so the lerd.localhost vhost
@@ -530,67 +611,23 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 	step("Regenerating vhosts")
 	reg, err := config.LoadSites()
 	if err == nil {
-		cfg, _ := config.LoadGlobal()
 		for _, site := range reg.Sites {
 			// Skip paused and ignored sites — they have their own vhosts
 			// (landing page or none) that should not be overwritten.
 			if site.Paused || site.Ignored {
 				continue
 			}
-			switch {
-			case site.IsHostProxy():
-				if site.Secured {
-					if err := nginx.GenerateHostProxySSLVhost(site); err != nil {
-						fmt.Printf("\n    WARN %s: %v", site.PrimaryDomain(), err)
-						continue
-					}
-					nginx.InstallSSLVhost(site.PrimaryDomain()) //nolint:errcheck
-				} else {
-					if err := nginx.GenerateHostProxyVhost(site); err != nil {
-						fmt.Printf("\n    WARN %s: %v", site.PrimaryDomain(), err)
-					}
-				}
-			case site.IsCustomContainer():
-				if site.Secured {
-					if err := nginx.GenerateCustomSSLVhost(site); err != nil {
-						fmt.Printf("\n    WARN %s: %v", site.PrimaryDomain(), err)
-						continue
-					}
-					nginx.InstallSSLVhost(site.PrimaryDomain()) //nolint:errcheck
-				} else {
-					if err := nginx.GenerateCustomVhost(site); err != nil {
-						fmt.Printf("\n    WARN %s: %v", site.PrimaryDomain(), err)
-					}
-				}
-			case site.IsFrankenPHP():
-				if site.Secured {
-					if err := nginx.GenerateFrankenPHPSSLVhost(site); err != nil {
-						fmt.Printf("\n    WARN %s: %v", site.PrimaryDomain(), err)
-						continue
-					}
-					nginx.InstallSSLVhost(site.PrimaryDomain()) //nolint:errcheck
-				} else {
-					if err := nginx.GenerateFrankenPHPVhost(site); err != nil {
-						fmt.Printf("\n    WARN %s: %v", site.PrimaryDomain(), err)
-					}
-				}
-			default:
-				phpVer := site.PHPVersion
-				if phpVer == "" && cfg != nil {
-					phpVer = cfg.PHP.DefaultVersion
-				}
-				if site.Secured {
-					if err := nginx.GenerateSSLVhost(site, phpVer); err != nil {
-						fmt.Printf("\n    WARN %s: %v", site.PrimaryDomain(), err)
-						continue
-					}
-					nginx.InstallSSLVhost(site.PrimaryDomain()) //nolint:errcheck
-				} else {
-					if err := nginx.GenerateVhost(site, phpVer); err != nil {
-						fmt.Printf("\n    WARN %s: %v", site.PrimaryDomain(), err)
-					}
-				}
+			if err := webserver.ApplySite(site); err != nil {
+				fmt.Printf("\n    WARN %s: %v", site.PrimaryDomain(), err)
 			}
+		}
+		rewakeSleepingSites(reg.Sites)
+		// A move leaves no file in the old home's form: one worktree, paused page or
+		// service domain that kept it stops the host's nginx starting.
+		if nginxMoved {
+			followNginxMove(reg.Sites)
+		} else if webserver.OnHost() {
+			rewriteUnmovedConfigs(reg.Sites)
 		}
 	}
 	ok()
@@ -637,32 +674,40 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 		return nil
 	}
 
-	step("Writing nginx quadlet")
-	if err := rewriteEmbedded("lerd-nginx"); err != nil {
-		return err
+	if webserver.OnHost() {
+		step("Writing nginx service unit")
+		changed, err := webserver.RewriteUnit()
+		if err != nil {
+			return err
+		}
+		if changed {
+			changedQuadlets = append(changedQuadlets, podman.WebServerUnit)
+		}
+	} else {
+		step("Writing nginx quadlet")
+		if err := rewriteEmbedded(podman.WebServerUnit); err != nil {
+			return err
+		}
 	}
 	ok()
 
 	if wantDNS {
 		step("Writing DNS service unit")
-		dnsUnitPath := filepath.Join(config.QuadletDir(), "lerd-dns.container")
-		unitChanged, err := fileChangedBy(dnsUnitPath, func() error {
-			return writeDNSUnit(os.Stdout)
-		})
-		if err != nil {
+		if err := installDNSService(); err != nil {
 			return err
 		}
-		dnsChanged = dnsChanged || unitChanged
 		ok()
 	}
 
 	step("Refreshing service quadlets")
-	for _, svc := range config.DefaultPresetNames() {
-		if !podman.QuadletInstalled("lerd-" + svc) {
-			continue
-		}
+	kept := map[string]bool{}
+	for _, svc := range config.KeptServices() {
+		kept[svc] = true
+	}
+	for _, svc := range defaultPresetsToRefresh(config.DefaultPresetNames(), podman.QuadletInstalled, kept, config.ServiceIsRemoved) {
 		_ = rewriteDefaultPreset(svc)
 	}
+	_ = config.ClearKeptServices()
 	ok()
 
 	// Always ensure the default PHP-FPM is available (needed for lerd new on fresh installs).
@@ -690,6 +735,9 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 						continue
 					}
 					seenSvc[svc.Name] = true
+					if config.ServiceIsRemoved(svc.Name) {
+						continue // removed on purpose; a site listing it does not undo that
+					}
 					// Diff the quadlet so the safety net restarts a running
 					// custom service whose content changed this run, e.g. a
 					// family/tuning service gaining the new tuning Volume= mount
@@ -699,7 +747,7 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 					path := filepath.Join(config.QuadletDir(), "lerd-"+svc.Name+".container")
 					before, _ := os.ReadFile(path)
 					if svc.Custom != nil {
-						ensureCustomServiceQuadlet(installedServiceDefinition(svc.Name, svc.Custom)) //nolint:errcheck
+						restoreInlineService(svc.Name, svc.Custom) //nolint:errcheck
 					} else {
 						ensureServiceQuadlet(svc.Name) //nolint:errcheck
 					}
@@ -742,21 +790,13 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 	// lerd-dns; doing pulls first ensures the system DNS is intact for all
 	// registry traffic (docker.io, ghcr.io, etc.).
 	// The nginx image is declared once, in the quadlet template.
-	nginxImage := podman.ServiceImage("lerd-nginx")
-	pullJobs := []BuildJob{
-		{
-			Label: "Pulling " + nginxImage,
-			Run: func(w io.Writer) error {
-				return podman.PullImageTo(nginxImage, w)
-			},
-		},
+	nginxImage := podman.ServiceImage(podman.WebServerUnit)
+	var pullJobs []BuildJob
+	// The host's nginx comes from Homebrew, so there is no image to pull.
+	if !webserver.OnHost() {
+		pullJobs = append(pullJobs, BuildJob{Label: "Pulling " + nginxImage, Run: podman.PullNginxImage})
+		webServerPullPlan(nginxImage).Fill().Report(os.Stdout)
 	}
-	plan := imagepull.Plan{imagepull.Pull(nginxImage, "the lerd web server image")}
-	if wantDNS {
-		pullJobs = append(pullJobs, pullDNSImages()...)
-		plan = append(plan, dnsImagePlan()...)
-	}
-	plan.Fill().Report(os.Stdout)
 	for _, job := range pullJobs {
 		step(job.Label)
 		if err := job.Run(io.Discard); err != nil {
@@ -772,28 +812,6 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 	// forward non-.test queries correctly on a fresh install.
 	if lerdSystemd.IsAutostartEnabled() {
 		ensureImages()
-	}
-
-	// On macOS, DNS runs natively (no container image needed) and DaemonReload
-	// is a no-op, so we can start lerd-dns and configure the resolver here.
-	if wantDNS && !isDNSContainerUnit() {
-		step("Starting lerd-dns")
-		if err := services.Mgr.Restart("lerd-dns"); err != nil {
-			fmt.Printf("    WARN: %v\n", err)
-		}
-		ok()
-
-		step("Waiting for lerd-dns to be ready")
-		if err := dns.WaitReady(15 * time.Second); err != nil {
-			fmt.Printf("    WARN: %v\n", err)
-		}
-		ok()
-
-		feedback.Line("configuring DNS resolver")
-		dns.NoteNixOSOwnsResolver()
-		if err := dns.ConfigureResolver(); err != nil {
-			fmt.Printf("    WARN: %v\n", err)
-		}
 	}
 
 	// 8. Systemd / services
@@ -820,7 +838,7 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 	// actually changed during this install run, EXCEPT lerd-nginx /
 	// lerd-dns (handled separately) and anything we just started above.
 	for _, name := range changedQuadlets {
-		if name == "lerd-nginx" || name == "lerd-dns" || migratedSet[name] {
+		if name == podman.WebServerUnit || name == "lerd-dns" || migratedSet[name] {
 			continue
 		}
 		if running, _ := podman.ContainerRunning(name); !running {
@@ -834,23 +852,12 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 		}
 	}
 
-	// On Linux, DNS is a container — start it after images are pulled.
-	// On macOS it was already started before RunParallel above.
-	if wantDNS && isDNSContainerUnit() {
-		// Only bounce the running container when its config or quadlet
-		// actually changed. Otherwise Start is a no-op against the live
-		// unit, so a routine reinstall doesn't drop .test resolution.
-		dnsRunning, _ := podman.ContainerRunning("lerd-dns")
-		if dnsChanged || !dnsRunning {
-			step("Starting lerd-dns")
-			if err := services.Mgr.Restart("lerd-dns"); err != nil {
-				fmt.Printf("    WARN: %v\n", err)
-			}
-		} else {
-			step("Checking lerd-dns")
-			if err := services.Mgr.Start("lerd-dns"); err != nil {
-				fmt.Printf("    WARN: %v\n", err)
-			}
+	if wantDNS {
+		// Always restart: lerd-dns runs the lerd binary, so this is what moves it
+		// onto the version just installed, and a native restart takes milliseconds.
+		step("Starting lerd-dns")
+		if err := services.Mgr.Restart("lerd-dns"); err != nil {
+			fmt.Printf("    WARN: %v\n", err)
 		}
 		ok()
 
@@ -875,12 +882,35 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 	// path, so existing users see no behaviour change.
 	autostartOn := lerdSystemd.IsAutostartEnabled()
 
-	if autostartOn {
-		step("Starting lerd-nginx")
-		if err := services.Mgr.Restart("lerd-nginx"); err != nil {
-			fmt.Printf("    WARN: %v\n", err)
+	var nginxErr error
+	if autostartOn || nginxRestartOwed {
+		running := webserver.Running()
+		unitChanged := loopbackRedirectAdded || slices.Contains(changedQuadlets, podman.WebServerUnit)
+		// The host's nginx has no image to fall behind, only a unit to rewrite.
+		restart := !running || unitChanged
+		if !webserver.OnHost() {
+			restart = nginxNeedsRestart(running, unitChanged, podman.ContainerImageID(podman.WebServerUnit), podman.LocalImageID(nginxImage))
 		}
-		ok()
+		if restart {
+			step("Starting lerd-nginx")
+			if nginxErr = services.Mgr.Restart(podman.WebServerUnit); nginxErr != nil {
+				fmt.Printf("    WARN: %v\n", nginxErr)
+			} else {
+				ok()
+			}
+		} else {
+			step("Reloading lerd-nginx")
+			if err := webserver.Reload(); err != nil {
+				fmt.Printf("    WARN: %v\n", err)
+			} else {
+				ok()
+			}
+		}
+	}
+	if nginxMoved {
+		if err := podman.WriteContainerHosts(); err != nil {
+			feedback.Warn("pointing containers at nginx: %v", err)
+		}
 	}
 
 	step("Writing watcher service")
@@ -902,6 +932,12 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 			fmt.Printf("    WARN: %v\n", err)
 		}
 		ok()
+	}
+
+	if platform.Current.WorkerSupervisor {
+		if err := installSupervisor(autostartOn); err != nil {
+			return err
+		}
 	}
 
 	step("Writing UI service")
@@ -934,10 +970,14 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 		// absent, which an immutable image can't install without layering a
 		// package and rebooting. Leave the unit on disk but don't run it, or
 		// the failures drag the whole systemd user session to "degraded".
-		if missing := tray.MissingLibs(tray.HelperPath()); len(missing) > 0 {
+		if !trayEnabled() {
+			// Turned off on purpose, or on WSL, where the Windows desktop app
+			// owns the tray: why it couldn't run is not worth a note.
 			disableTrayUnit()
-			feedback.Note("system tray unavailable: this host has no " + strings.Join(missing, ", "))
-		} else if autostartOn && trayEnabled() {
+		} else if reason := tray.Unavailable(tray.HelperPath()); reason != "" {
+			disableTrayUnit()
+			feedback.Note("system tray unavailable: " + reason)
+		} else if autostartOn {
 			if err := services.Mgr.Enable("lerd-tray"); err != nil {
 				fmt.Printf("    WARN: %v\n", err)
 			}
@@ -1000,31 +1040,20 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 		// every install into a full rebuild of the ones just built.
 		if lifecycle.FPMContainersWanted() &&
 			(podman.NeedsFPMRebuild(ensuredFPMVersions()) || podman.NeedsFrankenPHPRebuild(activeFrankenPHPVersions())) {
-			feedback.Header("Rebuilding PHP images")
-			self, err := os.Executable()
-			if err != nil {
-				fmt.Printf("  WARN: locating lerd binary for php:rebuild: %v\n", err)
-			} else {
-				rebuildCmd := exec.Command(self, "php:rebuild")
-				rebuildCmd.Stdout = os.Stdout
-				rebuildCmd.Stderr = os.Stderr
-				rebuildCmd.Stdin = os.Stdin
-				if err := rebuildCmd.Run(); err != nil {
-					fmt.Printf("  WARN: php:rebuild failed: %v\n", err)
-				}
-			}
+			rebuildStalePHPImages(runPHPRebuild)
 		}
 
-		// Start installed PHP FPM containers whose images are now available.
-		if len(activeFPM) > 0 {
+		// Start the installed PHP FPM containers whose images are now available,
+		// or take them down where PHP runs on the host and they serve nothing.
+		fpmStart, fpmStop := fpmVersionsToSettle(activeFPM, lifecycle.FPMContainersWanted())
+		if len(fpmStart) > 0 {
 			var fpmJobs []BuildJob
-			for _, v := range activeFPM {
-				ver := v
-				short := strings.ReplaceAll(ver, ".", "")
+			for _, v := range fpmStart {
+				short := strings.ReplaceAll(v, ".", "")
 				if podman.RunSilent("image", "exists", "lerd-php"+short+"-fpm:local") != nil {
 					continue // image still missing, skip
 				}
-				unit := "lerd-php" + short + "-fpm"
+				unit := podman.FPMUnitName(v)
 				fpmJobs = append(fpmJobs, BuildJob{
 					Label: "php" + short + "-fpm",
 					Run:   func(_ io.Writer) error { return podman.StartUnit(unit) },
@@ -1035,9 +1064,24 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 				RunParallel(fpmJobs) //nolint:errcheck
 			}
 		}
+		// Left running by an install that predates this, and revived by the
+		// quadlet's restart policy ever since.
+		for _, v := range fpmStop {
+			unit := podman.FPMUnitName(v)
+			if !podman.ContainerRunningQuiet(unit) {
+				continue
+			}
+			if err := podman.StopUnit(unit); err != nil {
+				feedback.Warn("stopping %s: %v", unit, err)
+			}
+		}
 
 		startRestoredServices()
 		startPerSiteContainers()
+		// Same pin as lerd start: an install brings the bridge up fresh.
+		if err := podman.PinBridgeMAC("lerd"); err != nil {
+			feedback.Warn("pin the lerd bridge address: %v", err)
+		}
 	}
 
 	// Pull the current preset for every installed service and re-render what it
@@ -1074,6 +1118,11 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 	if err := shims.Reconcile(clientShimPrompter()); err != nil {
 		fmt.Printf("    WARN: %v\n", err)
 	}
+	if platform.Current.WindowsSide {
+		if err := refreshWindowsSide(); err != nil {
+			fmt.Printf("    WARN: Windows side: %v\n", err)
+		}
+	}
 	ok()
 	noteShadowedComposer()
 
@@ -1087,13 +1136,16 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 	// management question move existing workers onto the manager that answer
 	// selects, the way node:manage / node:unmanage already do. Gated on autostart
 	// (don't start units the user disabled); change-detection inside means only
-	// workers whose command actually changes get restarted.
-	if autostartOn && (bunPath != "" || nodeStateChanged) {
+	// workers whose command actually changes get restarted. It runs on every
+	// install because a unit written by another binary, 1.35.0 after a rollback,
+	// can still name the fnm this install just removed.
+	if autostartOn {
 		regenerateHostWorkers()
 	}
 
 	refreshStoreFrameworks(storeIndex)
 	refreshGlobalMCPSkills()
+	offerGlobalMCP(unattended, defaultGlobalMCPOffer())
 	refreshProjectMCPSkills()
 
 	// A service whose preset declares a domain takes it here as well as at start.
@@ -1106,14 +1158,16 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 	// package manager swaps underneath it is recognised on the next command.
 	writeInstalledVersion(version.Version)
 
-	// Every other step still reports success when this one build fails, so the
-	// install reads as complete while lerd-dns crash-loops on a missing image
-	// and no .test name ever resolves (#1537). Say so instead.
-	if wantDNS && isDNSContainerUnit() && !podman.ImageExists(podman.DNSMasqImage) {
-		feedback.Begin()
-		feedback.Warn("the dnsmasq image did not build, so lerd-dns cannot start and .test names will not resolve. Check the container's network access with `lerd doctor`, then run `lerd install` again")
+	if nginxErr != nil {
+		if other := OtherUserLerd(); other != "" {
+			feedback.Begin()
+			return fmt.Errorf("lerd-nginx did not start, so no site is served: %s, then run lerd install again", otherUserLerdNote(other))
+		}
 	}
-
+	if err := nginxStartError(nginxErr, portConflicts, nginxPortHolder(portConflicts)); err != nil {
+		feedback.Begin()
+		return err
+	}
 	feedback.Begin()
 	feedback.Done("lerd installation complete")
 	feedback.Begin()
@@ -1121,6 +1175,140 @@ func runInstall(cmd *cobra.Command, _ []string) error {
 	feedback.Note("Terminal:  " + feedback.Val("lerd tui"))
 	feedback.Begin()
 	return nil
+}
+
+// rebuildStalePHPImages force-rebuilds the PHP images after the ensure pass.
+// Offline it only says how to: the ensure pass already built any image that was
+// missing, and a forced rebuild skips the offline gate and re-downloads each base.
+func rebuildStalePHPImages(rebuild func() error) {
+	if imagepull.Offline() {
+		feedback.Note("offline: keeping the current PHP images, run `lerd php:rebuild` to refresh them")
+		return
+	}
+	feedback.Header("Rebuilding PHP images")
+	if err := rebuild(); err != nil {
+		fmt.Printf("  WARN: php:rebuild failed: %v\n", err)
+	}
+}
+
+// runPHPRebuild runs `lerd php:rebuild` in a child, so the rebuild happens with
+// the binary install just put in place.
+func runPHPRebuild() error {
+	self, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("locating lerd binary for php:rebuild: %w", err)
+	}
+	rebuildCmd := exec.Command(self, "php:rebuild")
+	rebuildCmd.Stdout = os.Stdout
+	rebuildCmd.Stderr = os.Stderr
+	rebuildCmd.Stdin = os.Stdin
+	return rebuildCmd.Run()
+}
+
+// nginxNeedsRestart reports whether install must restart lerd-nginx. A restart
+// drops the ports, which may not come back if something else grabbed :80, so a
+// container already running the local image (whoever pulled it) gets a reload.
+func nginxNeedsRestart(running, quadletChanged bool, containerImage, localImage string) bool {
+	return !running || quadletChanged || localImage == "" || containerImage != localImage
+}
+
+var installImageInStore = podman.ImageExists
+
+// loopbackRedirectAdded is set when this run installed the pf redirect. The
+// quadlet is unchanged then, but nginx must re-publish on its loopback ports.
+var loopbackRedirectAdded bool
+
+// nginxRestartOwed is set when this run stopped a running nginx or moved its
+// publish, so it starts again even with autostart off.
+var nginxRestartOwed bool
+
+// Seams so a test places nginx without touching the developer's own.
+var (
+	installNginxRunningFn = webserver.Running
+	installPlaceNginxFn   = webserver.Place
+)
+
+// placeNginxForInstall decides where nginx runs. A move removes the nginx that
+// was serving, so one that was up is owed its start on the new home even with
+// autostart off, or every site stays down until it is started by hand.
+func placeNginxForInstall() (bool, error) {
+	wasRunning := installNginxRunningFn()
+	moved, err := installPlaceNginxFn()
+	if err == nil && moved && wasRunning {
+		nginxRestartOwed = true
+	}
+	return moved, err
+}
+
+// webServerPullPlan is the disclosure for install's nginx pull. The pull still
+// runs to refresh a local image, but that moves few or no bytes, so only a
+// first download is announced.
+func webServerPullPlan(image string) imagepull.Plan {
+	plan := imagepull.Plan{imagepull.Pull(image, "the lerd web server image")}
+	return withoutKeptImages(plan, installImageInStore)
+}
+
+// withoutKeptImages drops the pulls of images already in the store, so the
+// disclosure names only the downloads that really happen.
+func withoutKeptImages(plan imagepull.Plan, kept func(string) bool) imagepull.Plan {
+	var out imagepull.Plan
+	for _, it := range plan {
+		if !it.Build && kept(it.Ref) {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
+// installSupervisor writes lerd-supervisor, the macOS job workers run under,
+// and restarts it onto the new binary; its workers ride the restart.
+func installSupervisor(autostartOn bool) error {
+	step("Writing supervisor service")
+	if content, err := lerdSystemd.GetUnit(services.SupervisorUnit); err == nil {
+		if err := writeUserServiceWithReload(services.SupervisorUnit, content); err != nil {
+			return err
+		}
+		if autostartOn {
+			if err := services.Mgr.Enable(services.SupervisorUnit); err != nil {
+				fmt.Printf("    WARN: %v\n", err)
+			}
+		}
+	}
+	ok()
+	if shouldRestartDaemon(services.SupervisorUnit, autostartOn) {
+		step("Restarting supervisor service")
+		if err := services.Mgr.Restart(services.SupervisorUnit); err != nil {
+			fmt.Printf("    WARN: %v\n", err)
+		}
+		ok()
+	}
+	return nil
+}
+
+// EnsureSupervisor installs and starts lerd-supervisor when it is missing or
+// down, for the watcher's boot on macOS: an upgrade that only swaps the binary
+// (make install, brew) never runs install, and workers would have no supervisor.
+func EnsureSupervisor() error {
+	content, err := lerdSystemd.GetUnit(services.SupervisorUnit)
+	if err != nil {
+		return err
+	}
+	changed, err := services.Mgr.WriteServiceUnitIfChanged(services.SupervisorUnit, content)
+	if err != nil {
+		return err
+	}
+	// launchd keeps running the plist it loaded; a changed one needs a reload.
+	if changed && services.Mgr.IsActive(services.SupervisorUnit) {
+		return services.Mgr.Restart(services.SupervisorUnit)
+	}
+	if config.IsStopped() || services.Mgr.IsActive(services.SupervisorUnit) {
+		return nil
+	}
+	if lerdSystemd.IsAutostartEnabled() {
+		return services.Mgr.Enable(services.SupervisorUnit)
+	}
+	return services.Mgr.Start(services.SupervisorUnit)
 }
 
 // shouldRestartDaemon reports whether install has to bounce one of the
@@ -1262,19 +1450,6 @@ func ensureSystemdLinger() error {
 	return nil
 }
 
-// checkUnattendedSupported refuses --unattended where the other half of the
-// arrangement does not exist. The flag skips the sudo-gated steps because
-// `lerd bootstrap --system` and `--trust-ca` do them as root around it, and
-// bootstrap is Linux-only; anywhere else the flag would silently leave the
-// resolver grant unwritten and the CA untrusted, which reads as broken HTTPS
-// and a watcher asking for a password rather than as a missing feature.
-func checkUnattendedSupported(unattended bool) error {
-	if !unattended || runtime.GOOS == "linux" {
-		return nil
-	}
-	return fmt.Errorf("--unattended is for package installs on Linux, where `lerd bootstrap` applies the root-level setup around it; run `lerd install` without it")
-}
-
 // currentUserName resolves the login name the per-user setup steps apply to.
 func currentUserName() string {
 	if u := os.Getenv("USER"); u != "" {
@@ -1354,14 +1529,7 @@ func ensureUnprivilegedPorts() error {
 // home is bind-mounted into the FPM container, so the package files live
 // on the host and can be detected with a plain stat.
 func laravelInstallerPresent() bool {
-	composerHome := os.Getenv("COMPOSER_HOME")
-	if composerHome == "" {
-		xdgConfig := os.Getenv("XDG_CONFIG_HOME")
-		if xdgConfig == "" {
-			xdgConfig = filepath.Join(os.Getenv("HOME"), ".config")
-		}
-		composerHome = filepath.Join(xdgConfig, "composer")
-	}
+	composerHome := composerHomeDir()
 	_, err := os.Stat(filepath.Join(composerHome, "vendor", "laravel", "installer"))
 	return err == nil
 }
@@ -1410,14 +1578,7 @@ func installLaravelInstaller() error {
 	}
 
 	home := os.Getenv("HOME")
-	composerHome := os.Getenv("COMPOSER_HOME")
-	if composerHome == "" {
-		xdgConfig := os.Getenv("XDG_CONFIG_HOME")
-		if xdgConfig == "" {
-			xdgConfig = filepath.Join(home, ".config")
-		}
-		composerHome = filepath.Join(xdgConfig, "composer")
-	}
+	composerHome := composerHomeDir()
 
 	composerPhar := composer.PharPath()
 	// --no-interaction prevents composer from blocking on plugin trust prompts
@@ -1439,24 +1600,10 @@ func lerdManagesNode() bool {
 	return nodeDet.Managed()
 }
 
-// nodeManageDecision resolves whether lerd should manage Node.js for this
-// install run. The choice is asked once and then remembered: an explicit saved
-// preference always wins silently, and a config predating the field adopts the
-// current on-disk shim state as that choice without asking. Only a genuine
-// first-time install (no saved preference and no shim) prompts, and then only
-// when the user already has a Node setup of their own; with none it defaults to
-// managed. An nvm install counts as one even when no version is installed into
-// it yet, which the system-node probe cannot see. Update never prompts. When
-// needPrompt is true the caller runs the prompt and overrides want with the
-// answer.
-//
-// A package install cannot ask, so it answers by detection instead: an existing
-// nvm drives Node, otherwise lerd manages it through fnm. It must not fall
-// through to the update branch, which reads the answer off the shim state. On a
-// first install there is no shim yet, so that recorded "unmanaged" and left the
-// package to provision no Node at all, deferring it to whenever something first
-// needed one.
-func nodeManageDecision(fromUpdate, unattended bool, saved *bool, systemNodeDetected, nvmDetected, shimPresent bool) (want, needPrompt, promptDefault bool) {
+// nodeManageDecision reports whether lerd manages Node and whether to ask. A saved
+// choice or an existing shim wins silently, an update keeps what it finds, and an
+// unattended install, with nobody to ask, defers only to a user's own manager.
+func nodeManageDecision(fromUpdate, unattended bool, saved *bool, systemNodeDetected, userManagerDetected, shimPresent bool) (want, needPrompt, promptDefault bool) {
 	if saved != nil {
 		return *saved, false, *saved
 	}
@@ -1464,43 +1611,49 @@ func nodeManageDecision(fromUpdate, unattended bool, saved *bool, systemNodeDete
 		return true, false, true
 	}
 	if unattended {
-		return !nvmDetected, false, !nvmDetected
+		return !userManagerDetected, false, !userManagerDetected
 	}
 	if fromUpdate {
 		return false, false, false
 	}
-	if systemNodeDetected || nvmDetected {
+	if systemNodeDetected || userManagerDetected {
 		return true, true, true
 	}
 	return true, false, true
 }
 
 // nodeManagerChoice picks the Node version manager to drive. A saved choice is
-// never revisited. Otherwise it follows the one management question: lerd-managed
-// Node uses the bundled fnm, since managing means owning the versions in lerd's
-// own tool, and declining hands Node back to an existing nvm so `lerd npm`, npx
-// and setup runs follow it instead of an fnm no version is ever installed into.
-// Users who want lerd to manage Node through their nvm switch with
-// `lerd node:manager nvm` or the dashboard.
-func nodeManagerChoice(saved string, wantLerdNode, nvmDetected bool) string {
-	if saved != "" {
+// never revisited, except an fnm that is gone. Otherwise lerd-managed Node uses
+// mise, and declining hands Node back to the user's nvm or fnm.
+func nodeManagerChoice(saved string, wantLerdNode bool, userManager string, fnmPresent, fnmIsUsers bool) string {
+	if saved != "" && (saved != "fnm" || fnmPresent) {
 		return saved
 	}
-	if !wantLerdNode && nvmDetected {
-		return "nvm"
+	if !wantLerdNode && userManager != "" {
+		return userManager
 	}
-	return "fnm"
+	// An fnm already in lerd's bin dir is an install from before node.manager
+	// existed, and it was driving fnm. Updates leave it there; moving it to mise
+	// is the user's call, with `lerd node:manager mise`.
+	if fnmPresent && !fnmIsUsers {
+		return "fnm"
+	}
+	// New installs get mise: it is signed under a stable Developer ID, so macOS
+	// keeps a folder grant across version bumps where fnm loses it (#1906). A
+	// config that already names a manager is left alone above.
+	return "mise"
 }
 
-// nodeStateFlipped reports whether this install run changed which Node host
-// workers should run: the management answer moved, or the version manager did.
-// An empty prevManager is a config predating the setting, which meant fnm, so a
-// first-time write of "fnm" is not a flip.
-func nodeStateFlipped(prevManaged bool, prevManager string, managed bool, manager string) bool {
-	if prevManager == "" {
-		prevManager = "fnm"
+// nodeManagerNotice is the line an install next to the user's own manager prints
+// about the one it chose. An fnm kept from an older install is not news.
+func nodeManagerNotice(manager, userManager string) string {
+	switch manager {
+	case userManager:
+		return "leaving Node to your " + manager + ", lerd will run npm and npx through it"
+	case "fnm":
+		return ""
 	}
-	return prevManaged != managed || prevManager != manager
+	return "using " + manager + " for lerd-managed Node, switch with: lerd node:manager " + userManager
 }
 
 // ensureNodeManaged is called by the node:install/use/uninstall commands to
@@ -1597,13 +1750,16 @@ func detectSystemNode() string {
 	return ""
 }
 
-// detectNvm reports whether a user-installed nvm is present, so declining
-// lerd-managed Node can hand Node back to it instead of the bundled fnm. Both
-// layouts count: the script install's $NVM_DIR/nvm.sh, and Homebrew's, which
-// keeps nvm.sh under its own prefix and leaves NVM_DIR holding only the
-// versions.
-func detectNvm() bool {
-	return nodeDet.ScriptPresent()
+// detectUserManager names the version manager the user installed themselves, so
+// declining lerd-managed Node can hand Node back to it. An nvm wins over an fnm.
+func detectUserManager() string {
+	if nodeDet.ScriptPresent() {
+		return "nvm"
+	}
+	if nodeDet.UserFnm() != "" {
+		return "fnm"
+	}
+	return ""
 }
 
 // confirmInstallPrompt asks a [Y/n] question.
@@ -1676,8 +1832,8 @@ func resolveDNSChoice(fromUpdate, configExisted bool, dnsFlag string) (want, hav
 	want, needPrompt := dnsManageDecision(fromUpdate, configExisted, flagDNS, prevEnabled)
 	if needPrompt {
 		want = confirmInstallPromptDefault(
-			"Let lerd manage DNS for local sites (No: use *.localhost, no dnsmasq, no sudo — HTTPS still works)?",
-			false,
+			"Let lerd manage DNS for local sites (No: use *.localhost, no lerd-dns, no HTTPS)?",
+			true,
 		)
 	}
 	return want, true, prevEnabled, prevTLD
@@ -1715,6 +1871,25 @@ func promptSource() (io.Reader, io.Closer, bool) {
 		return tty, tty, true
 	}
 	return nil, nil, false
+}
+
+// askGlobalMCP asks only on a real terminal: promptSource takes any character
+// device, and /dev/null's EOF would read as the default yes.
+func askGlobalMCP(question string) (yes, answered bool) {
+	r := io.Reader(os.Stdin)
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		tty, err := os.Open("/dev/tty")
+		if err != nil {
+			return false, false
+		}
+		defer tty.Close()
+		if !term.IsTerminal(int(tty.Fd())) {
+			return false, false
+		}
+		r = tty
+	}
+	feedback.Prompt(question, true)
+	return readGlobalMCPAnswer(r)
 }
 
 func readConfirmAnswer(r io.Reader, question string, defaultYes bool) bool {
@@ -1781,27 +1956,15 @@ func addShellShims(manageNode bool) error {
 	}
 
 	// Write laravel shim (laravel/installer global package)
-	composerHome := os.Getenv("COMPOSER_HOME")
-	if composerHome == "" {
-		xdgConfig := os.Getenv("XDG_CONFIG_HOME")
-		if xdgConfig == "" {
-			xdgConfig = filepath.Join(home, ".config")
-		}
-		composerHome = filepath.Join(xdgConfig, "composer")
-	}
+	composerHome := composerHomeDir()
 	laravelShim := shimPreamble(lerdBin) + fmt.Sprintf("exec \"$LERD\" php %s/vendor/bin/laravel \"$@\"\n", composerHome)
 	if err := os.WriteFile(filepath.Join(binDir, "laravel"), []byte(laravelShim), 0755); err != nil {
 		return fmt.Errorf("writing laravel shim: %w", err)
 	}
 
-	// Write node/npm/npx PATH shims only when the active manager needs them.
-	// fnm has no shell hook, so the shims are how `node` on PATH reaches fnm.
-	// nvm is already loaded by the user's shell; putting lerd wrappers ahead of
-	// it makes `nvm ls` / `nvm use` hang, so managed-nvm only removes any stale
-	// shims and leaves PATH to nvm. CLI (`lerd node`/`npm`) and host workers
-	// still drive nvm through Active() either way.
-	// When manageNode is false, existing shims are removed so a prior managed
-	// install stops masking the user's node.
+	// Shims only where the manager needs them: lerd ones ahead of nvm make `nvm ls`
+	// hang, and a user's own fnm owns PATH too. Otherwise stale shims are removed, so
+	// a prior managed install stops masking the user's node.
 	if manageNode && nodeDet.WritesPathShims(nodeDet.Active()) {
 		mgr := nodeDet.Active()
 		for _, bin := range []string{"node", "npm", "npx"} {
@@ -1912,16 +2075,6 @@ func installShellCompletions(home, lerdBin string) {
 	}
 }
 
-// bashRCPath picks the bash startup file lerd should write its PATH line to.
-// macOS Terminal launches bash as a login shell that reads .bash_profile (not
-// .bashrc); Linux interactive bash reads .bashrc.
-func bashRCPath(home string) string {
-	if runtime.GOOS == "darwin" {
-		return filepath.Join(home, ".bash_profile")
-	}
-	return filepath.Join(home, ".bashrc")
-}
-
 func appendShellRC(rcFile, binDir string) error {
 	data, _ := os.ReadFile(rcFile)
 	line := fmt.Sprintf("export PATH=\"%s:$PATH\"", binDir)
@@ -1992,3 +2145,29 @@ func frankenPHPBuildJobs(versions []string) []BuildJob {
 }
 
 var needsFrankenPHPRebuild = podman.NeedsFrankenPHPRebuild
+
+// defaultPresetsToRefresh picks the built-in services whose unit install writes:
+// the installed ones, plus those a keep-data uninstall recorded and nobody has
+// removed since.
+func defaultPresetsToRefresh(names []string, installed func(unit string) bool, kept map[string]bool, removed func(string) bool) []string {
+	var out []string
+	for _, n := range names {
+		if installed("lerd-"+n) || (kept[n] && !removed(n)) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// nginxPortHolder names the first process found on one of lerd-nginx's busy ports.
+func nginxPortHolder(conflicts []PortCheck) string {
+	for _, c := range conflicts {
+		if c.Container != podman.WebServerUnit {
+			continue
+		}
+		if h := PortHolder(c.Port); h != "" {
+			return h
+		}
+	}
+	return ""
+}

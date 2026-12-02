@@ -48,6 +48,11 @@
   // Ticked to match how the pair was created, since dropping one half and
   // leaving the other is almost never what was meant.
   let dropPaired = $state(true);
+  // Unticked: snapshots are the way back, so deleting them is opted into.
+  let dropSnapshots = $state(false);
+  const dropSnapshotCount = $derived(
+    (active.snapshots?.length ?? 0) + (dropTesting && dropPaired ? (dropTesting.snapshots?.length ?? 0) : 0)
+  );
   let fileInput = $state<HTMLInputElement | null>(null);
   // The dump being imported, from the first byte uploaded to the confirmation
   // or the engine's error; null whenever no import has run on this card.
@@ -180,13 +185,14 @@
   function openDrop() {
     dropError = '';
     dropPaired = true;
+    dropSnapshots = false;
     showDrop = true;
   }
 
   async function confirmDrop() {
     dropBusy = true;
     dropError = '';
-    const res = await dropDatabase(engine.service, active.name, Boolean(dropTesting) && dropPaired);
+    const res = await dropDatabase(engine.service, active.name, Boolean(dropTesting) && dropPaired, dropSnapshots && dropSnapshotCount > 0);
     dropBusy = false;
     if (!res.ok) {
       dropError = res.error || m.common_failed();
@@ -201,7 +207,7 @@
     <Icon name="database" class="w-4 h-4 mt-0.5 shrink-0 text-gray-300 dark:text-gray-600" />
     <div class="min-w-0 flex-1">
       <p class="truncate text-sm font-semibold text-gray-800 dark:text-gray-100" title={active.name}>{active.name}</p>
-      <p class="flex flex-wrap items-center gap-x-1.5 text-xs text-gray-400 dark:text-gray-500">
+      <p class="flex flex-wrap items-center gap-x-1.5 text-xs text-gray-500 dark:text-gray-400">
         <span class="shrink-0 tabular-nums">{formatBytes(active.size_bytes)}</span>
         {#if scheduled}
           <button
@@ -253,7 +259,7 @@
         use:tooltip={m.databases_openIn({ name: serviceLabel(admin.name) })}
         aria-label={m.databases_openIn({ name: serviceLabel(admin.name) })}
         onclick={() => openDatabaseAdmin(engine.service, active.name)}
-        class="flex items-center justify-center w-7 h-7 rounded-md text-gray-400 dark:text-gray-500 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
+        class="flex items-center justify-center w-7 h-7 rounded-md text-gray-500 dark:text-gray-400 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
       >
         <Icon name="external" class="w-3.5 h-3.5" />
       </button>
@@ -263,7 +269,7 @@
       use:tooltip={copied ? m.databases_copied() : m.databases_copyDsn()}
       aria-label={m.databases_copyDsn()}
       onclick={copyDsn}
-      class="flex items-center justify-center w-7 h-7 rounded-md text-gray-400 dark:text-gray-500 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
+      class="flex items-center justify-center w-7 h-7 rounded-md text-gray-500 dark:text-gray-400 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
     >
       <Icon name={copied ? 'check' : 'clipboard'} class="w-3.5 h-3.5" />
     </button>
@@ -273,7 +279,7 @@
         href={exportUrl(engine.service, active.name)}
         use:tooltip={m.databases_export()}
         aria-label={m.databases_export()}
-        class="flex items-center justify-center w-7 h-7 rounded-md text-gray-400 dark:text-gray-500 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
+        class="flex items-center justify-center w-7 h-7 rounded-md text-gray-500 dark:text-gray-400 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
       >
         <Icon name="download" class="w-3.5 h-3.5" />
       </a>
@@ -286,7 +292,7 @@
         aria-label={m.databases_import()}
         onclick={() => fileInput?.click()}
         disabled={importBusy}
-        class="flex items-center justify-center w-7 h-7 rounded-md text-gray-400 dark:text-gray-500 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
+        class="flex items-center justify-center w-7 h-7 rounded-md text-gray-500 dark:text-gray-400 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
       >
         <Icon name={importBusy ? 'spinner' : 'upload'} class="w-3.5 h-3.5 {importBusy ? 'animate-spin' : ''}" />
       </button>
@@ -299,7 +305,7 @@
         use:tooltip={m.databases_snapshots()}
         aria-label={m.databases_snapshots()}
         onclick={() => (showSnapshots = true)}
-        class="relative flex items-center justify-center w-7 h-7 rounded-md text-gray-400 dark:text-gray-500 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
+        class="relative flex items-center justify-center w-7 h-7 rounded-md text-gray-500 dark:text-gray-400 hover:text-lerd-red hover:bg-gray-100 dark:hover:bg-white/5 transition-colors"
       >
         <Icon name="camera" class="w-3.5 h-3.5" />
         {#if snapshotCount > 0}
@@ -316,7 +322,7 @@
         use:tooltip={m.databases_drop()}
         aria-label={m.databases_drop()}
         onclick={openDrop}
-        class="ml-auto flex items-center justify-center w-7 h-7 rounded-md text-gray-400 dark:text-gray-500 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors"
+        class="ml-auto flex items-center justify-center w-7 h-7 rounded-md text-gray-500 dark:text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors"
       >
         <Icon name="trash" class="w-3.5 h-3.5" />
       </button>
@@ -390,6 +396,12 @@
         <label class="flex items-start gap-2 text-sm text-gray-700 dark:text-gray-300">
           <input type="checkbox" bind:checked={dropPaired} class="mt-0.5 accent-lerd-red" />
           <span>{m.databases_dropTesting({ name: dropTesting.name })}</span>
+        </label>
+      {/if}
+      {#if dropSnapshotCount > 0}
+        <label class="flex items-start gap-2 text-sm text-gray-700 dark:text-gray-300">
+          <input type="checkbox" bind:checked={dropSnapshots} class="mt-0.5 accent-lerd-red" />
+          <span>{m.databases_dropSnapshots({ count: dropSnapshotCount })}</span>
         </label>
       {/if}
       {#if dropError}

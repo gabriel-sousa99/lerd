@@ -1,55 +1,25 @@
 <script lang="ts">
+  import type { ConfigFile } from '$lib/configFile.svelte';
   import { m } from '../paraglide/messages.js';
 
   interface Props {
-    path: string;
-    dirty: boolean;
-    loading: boolean;
-    error: string;
-    backupCount: number;
-    latestBackupName?: string;
-    backupsError: string;
-    actionError: string;
-    canRevert: boolean;
-    canReset: boolean;
-    canSave: boolean;
-    hasBackup: boolean;
-    restoring: boolean;
-    copied: boolean;
-    onCopy: () => void;
-    onRevert: () => void;
+    file: ConfigFile;
     onReset: () => void;
     onRestore: () => void;
     onSave: () => void;
   }
-  let {
-    path,
-    dirty,
-    loading,
-    error,
-    backupCount,
-    latestBackupName = '',
-    backupsError,
-    actionError,
-    canRevert,
-    canReset,
-    canSave,
-    hasBackup,
-    restoring,
-    copied,
-    onCopy,
-    onRevert,
-    onReset,
-    onRestore,
-    onSave
-  }: Props = $props();
+  let { file, onReset, onRestore, onSave }: Props = $props();
+  const { path, dirty, loading, error, backupsError, actionError, canRevert, canReset, canSave, hasBackup, copied } = $derived(file);
+  const backupCount = $derived(file.backups.length);
+  const latestBackupName = $derived(file.latestBackup?.name ?? '');
+  const restoring = $derived(file.restoring || file.applying);
 </script>
 
 <div class="sticky top-0 z-10">
   <div class="flex items-center justify-between bg-gray-50 dark:bg-white/3 px-3 py-1.5 border-b border-gray-200 dark:border-lerd-border">
     <div class="flex items-center gap-2 min-w-0">
       {#if path}
-        <span class="text-[10px] text-gray-400 dark:text-gray-600 font-mono truncate" title={path}>{path}</span>
+        <span class="text-[10px] text-gray-500 dark:text-gray-400 font-mono truncate" title={path}>{path}</span>
       {/if}
       {#if dirty && !loading && !error}
         <span class="text-[10px] font-medium text-amber-600 dark:text-amber-400">{m.nginxEditor_unsaved()}</span>
@@ -69,7 +39,7 @@
     <div class="flex items-center gap-2 shrink-0">
       <button
         type="button"
-        onclick={onCopy}
+        onclick={() => file.copy()}
         disabled={loading || !!error}
         class="text-xs px-2 py-1 rounded-sm border border-gray-300 dark:border-lerd-border text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-white/5 disabled:opacity-40"
       >
@@ -78,7 +48,7 @@
       {#if canRevert}
         <button
           type="button"
-          onclick={onRevert}
+          onclick={() => file.revert()}
           class="text-xs px-2 py-1 rounded-sm border border-gray-300 dark:border-lerd-border text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-white/5"
         >
           {m.nginxEditor_revert()}
@@ -107,7 +77,7 @@
         <button
           type="button"
           onclick={onSave}
-          class="text-xs px-3 py-1 rounded-sm bg-lerd-red hover:bg-lerd-redhov text-white transition-colors"
+          class="text-xs px-3 py-1 rounded-sm bg-lerd-red hover:bg-lerd-redhov text-lerd-onred transition-colors"
         >
           {m.common_save()}
         </button>

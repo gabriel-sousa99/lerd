@@ -4,8 +4,13 @@ import (
 	"net"
 	"net/url"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/envfile"
 )
@@ -32,6 +37,25 @@ type DBEnvBinding struct {
 	Format  string
 	HostKey string
 	NameKey string
+	// URLKey holds the whole connection, for a framework with no separate keys:
+	// Symfony's DATABASE_URL, or Yii's PDO dsn.
+	URLKey string
+}
+
+// Database is the database name this binding reads from an env.
+func (b DBEnvBinding) Database(read func(string) string) string {
+	if b.URLKey != "" {
+		return DBNameInURL(read(b.URLKey))
+	}
+	return read(b.NameKey)
+}
+
+// NameUpdate is the env change that points this binding at another database.
+func (b DBEnvBinding) NameUpdate(read func(string) string, name string) map[string]string {
+	if b.URLKey != "" {
+		return map[string]string{b.URLKey: DBURLWithName(read(b.URLKey), name)}
+	}
+	return map[string]string{b.NameKey: name}
 }
 
 // DBTarget is a database a project points at: the lerd service holding it and
@@ -42,14 +66,12 @@ type DBTarget struct {
 }
 
 // dbServiceBinding is one declared database service and how the framework
-// addresses it. urlKey stands in for the host/name pair when the service is
-// wired through a single connection string (Symfony's DATABASE_URL), which
-// carries both.
+// addresses it.
 type dbServiceBinding struct {
 	DBEnvBinding
 	service string
 	detect  []FrameworkServiceDetect
-	urlKey  string
+	keys    []string
 }
 
 // defaultDBEnvBinding is the shape Laravel gave everyone, and what a project
@@ -58,9 +80,47 @@ func defaultDBEnvBinding() DBEnvBinding {
 	return DBEnvBinding{File: ".env", Format: "dotenv", HostKey: "DB_HOST", NameKey: "DB_DATABASE"}
 }
 
+// frameworkForCache keeps frameworkFor answers for frameworkForTTL: the services
+// snapshot asks per site per service, and each miss reads every definition from
+// disk. A changed definition shows once its entry expires.
+var frameworkForCache struct {
+	sync.Mutex
+	entries map[string]frameworkForEntry
+}
+
+type frameworkForEntry struct {
+	fw *Framework
+	at time.Time
+}
+
+const frameworkForTTL = 3 * time.Second
+
 // frameworkFor returns the framework definition governing a project directory,
-// or nil when none is detected.
+// or nil when none is detected. Callers must not modify the result.
 func frameworkFor(projectDir string) *Framework {
+	frameworkForCache.Lock()
+	e, ok := frameworkForCache.entries[projectDir]
+	frameworkForCache.Unlock()
+	if ok && time.Since(e.at) < frameworkForTTL {
+		return e.fw
+	}
+	// Detected unlocked: a definition download must not stall other sites' lookups.
+	fw := detectFrameworkFor(projectDir)
+	frameworkForCache.Lock()
+	defer frameworkForCache.Unlock()
+	if frameworkForCache.entries == nil {
+		frameworkForCache.entries = map[string]frameworkForEntry{}
+	}
+	for dir, old := range frameworkForCache.entries {
+		if time.Since(old.at) >= frameworkForTTL {
+			delete(frameworkForCache.entries, dir)
+		}
+	}
+	frameworkForCache.entries[projectDir] = frameworkForEntry{fw: fw, at: time.Now()}
+	return fw
+}
+
+func detectFrameworkFor(projectDir string) *Framework {
 	name, ok := DetectFrameworkForDir(projectDir)
 	if !ok {
 		return nil
@@ -85,8 +145,13 @@ func dbEnvBindings(projectDir string) (bindings []dbServiceBinding, file, format
 		return nil, file, format
 	}
 	file, format = fw.Env.Resolve(projectDir)
-	if len(fw.Env.Services) == 0 {
-		return nil, file, format
+	return dbBindingsIn(fw, file, format), file, format
+}
+
+// dbBindingsIn is dbEnvBindings against an env file named by the caller.
+func dbBindingsIn(fw *Framework, file, format string) []dbServiceBinding {
+	if fw == nil || len(fw.Env.Services) == 0 {
+		return nil
 	}
 	var out []dbServiceBinding
 	for name, def := range fw.Env.Services {
@@ -103,13 +168,14 @@ func dbEnvBindings(projectDir string) (bindings []dbServiceBinding, file, format
 			if !found {
 				continue
 			}
+			b.keys = append(b.keys, key)
 			switch {
 			case val == "{{site}}":
 				b.NameKey = key
 			case strings.HasPrefix(val, "lerd-"):
 				b.HostKey = key
 			case strings.Contains(val, "{{site}}") && strings.Contains(val, "lerd-"):
-				b.urlKey = key
+				b.URLKey = key
 			}
 		}
 		out = append(out, b)
@@ -121,7 +187,7 @@ func dbEnvBindings(projectDir string) (bindings []dbServiceBinding, file, format
 		}
 		return out[i].service < out[j].service
 	})
-	return out, file, format
+	return out
 }
 
 // dbServiceRank orders the database services a framework may declare, so a
@@ -136,21 +202,21 @@ func dbServiceRank(name string) int {
 	return len(families)
 }
 
-// DBEnvBindingFor returns how a project addresses the database it uses: the
-// declared service whose detect rules match its env file wins, then the first
-// database service the framework declares, and finally the default shape, so a
-// writer always has a file and a pair of keys to aim at. A framework that
-// encodes its database in a DSN has no standalone name key, so it too yields
-// the default and the caller reports the site as unmanaged.
+// DBEnvBindingFor returns how a project addresses its database: the declared
+// service its env matches, then the first declared, then the default shape. A
+// framework encoding its database in a DSN has only the URLKey.
 func DBEnvBindingFor(projectDir string) DBEnvBinding {
 	bindings, file, format := dbEnvBindings(projectDir)
+	return pickDBBinding(bindings, envfile.Values(filepath.Join(projectDir, file), format))
+}
+
+func pickDBBinding(bindings []dbServiceBinding, vals map[string]string) DBEnvBinding {
 	if len(bindings) == 0 {
 		return defaultDBEnvBinding()
 	}
-	vals := envfile.Values(filepath.Join(projectDir, file), format)
 	var first *DBEnvBinding
 	for _, b := range bindings {
-		if b.NameKey == "" || b.HostKey == "" {
+		if b.URLKey == "" && (b.NameKey == "" || b.HostKey == "") {
 			continue
 		}
 		if serviceDetectedIn(b.detect, vals) {
@@ -186,6 +252,11 @@ func DBTargetFor(projectDir string) (DBTarget, bool) {
 // aimed at a lerd engine, so a project whose framework lerd doesn't recognise
 // still shows as the owner of its database.
 func DBTargetsFor(projectDir string) []DBTarget {
+	if svc := ExternalDBServiceFor(projectDir); svc != nil {
+		if name := DBEndpointFor(projectDir).Database; name != "" {
+			return []DBTarget{{Service: svc.Name, Database: name}}
+		}
+	}
 	bindings, file, format := dbEnvBindings(projectDir)
 	vals := envfile.Values(filepath.Join(projectDir, file), format)
 
@@ -217,6 +288,10 @@ func DBTargetsFor(projectDir string) []DBTarget {
 	return out
 }
 
+// IsServerDBDriver reports whether a driver value names a database an engine
+// serves rather than a file, for callers outside this package.
+func IsServerDBDriver(v string) bool { return serverDBDriver(v) }
+
 // serverDBDriver reports whether a driver value names a database served by an
 // engine, the only kind a lerd service can hold. An unset value counts: a
 // project that names no driver is read by its host and database keys as before.
@@ -238,8 +313,8 @@ func declaredDBTargets(projectDir string, bindings []dbServiceBinding, vals map[
 		}
 		t := DBTarget{}
 		switch {
-		case b.urlKey != "":
-			t = dsnTarget(vals[b.urlKey])
+		case b.URLKey != "":
+			t = dsnTarget(vals[b.URLKey])
 		case b.NameKey != "" && b.HostKey != "":
 			t = DBTarget{
 				Service:  dbServiceFor(projectDir, vals[b.HostKey], b.service),
@@ -319,6 +394,204 @@ func dbServiceFor(projectDir, host, declared string) string {
 	return ""
 }
 
+// WorktreeDBService is the lerd service holding a project's database, or "" when
+// no lerd service does, read from the project's env.
+func WorktreeDBService(projectDir string) string {
+	if svc := ExternalDBServiceFor(projectDir); svc != nil {
+		return svc.Name
+	}
+	binding := DBEnvBindingFor(projectDir)
+	read := envfile.Reader(filepath.Join(projectDir, binding.File), binding.Format)
+	host := read(binding.HostKey)
+	if binding.URLKey != "" {
+		host = endpointFromURL(read(binding.URLKey)).Host
+	}
+	service := DBServiceFor(projectDir, host)
+	if service == "" {
+		return ""
+	}
+	if _, external := ExternalDBHost(projectDir, service); external {
+		return ""
+	}
+	return service
+}
+
+// DBEndpoint is where a project's env says its database lives, whichever way the
+// framework spells it: separate keys, a host:port, or one connection string.
+type DBEndpoint struct {
+	Host     string
+	Port     string
+	Database string
+}
+
+// DBEndpointFor reads a project's database endpoint from its env.
+func DBEndpointFor(projectDir string) DBEndpoint {
+	bindings, file, format := dbEnvBindings(projectDir)
+	return dbEndpointIn(projectDir, bindings, file, format)
+}
+
+// dbEndpointIn is DBEndpointFor against an env file named by the caller.
+func dbEndpointIn(projectDir string, bindings []dbServiceBinding, file, format string) DBEndpoint {
+	vals := envfile.Values(filepath.Join(projectDir, file), format)
+	for _, b := range bindings {
+		if b.URLKey != "" && serviceDetectedIn(b.detect, vals) {
+			return endpointFromURL(vals[b.URLKey])
+		}
+	}
+	binding := pickDBBinding(bindings, vals)
+	read := envfile.Reader(filepath.Join(projectDir, binding.File), binding.Format)
+	e := DBEndpoint{Host: strings.TrimSpace(read(binding.HostKey)), Port: read("DB_PORT"), Database: read(binding.NameKey)}
+	if host, port, err := net.SplitHostPort(e.Host); err == nil {
+		e.Host, e.Port = host, port
+	}
+	return e
+}
+
+// DBURLFor is the key a framework keeps its whole connection in and the value a
+// project has there, read from the file the framework declares. The key is "" for
+// a framework that spells the connection out in separate keys.
+func DBURLFor(projectDir string) (key, value string) {
+	bindings, file, format := dbEnvBindings(projectDir)
+	for _, b := range bindings {
+		if b.URLKey != "" {
+			return b.URLKey, envfile.Values(filepath.Join(projectDir, file), format)[b.URLKey]
+		}
+	}
+	return "", ""
+}
+
+// DBURLConnection is the values a URL-keyed framework declares for its database
+// that a project holds literally: the URL, and for Yii the login beside it.
+func DBURLConnection(projectDir string) map[string]string {
+	bindings, file, format := dbEnvBindings(projectDir)
+	vals := envfile.Values(filepath.Join(projectDir, file), format)
+	for _, b := range bindings {
+		if b.URLKey == "" || !serviceDetectedIn(b.detect, vals) {
+			continue
+		}
+		out := map[string]string{}
+		for _, k := range b.keys {
+			if v, ok := vals[k]; ok {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// SameDBURLHost reports whether two connection values reach the same server, a
+// port left out meaning the driver's default.
+func SameDBURLHost(a, b string) bool {
+	x, y := endpointFromURL(a), endpointFromURL(b)
+	return x.Host == y.Host && effectivePort(a, x) == effectivePort(b, y)
+}
+
+func effectivePort(raw string, e DBEndpoint) string {
+	if e.Port != "" {
+		return e.Port
+	}
+	raw = strings.ToLower(strings.TrimLeft(raw, `"'`))
+	switch {
+	case strings.HasPrefix(raw, "mysql"), strings.HasPrefix(raw, "maria"):
+		return "3306"
+	case strings.HasPrefix(raw, "pgsql"), strings.HasPrefix(raw, "postgres"):
+		return "5432"
+	}
+	return ""
+}
+
+// DBNameInURL is the database a connection URL names.
+func DBNameInURL(raw string) string {
+	return endpointFromURL(raw).Database
+}
+
+var pdoDBName = regexp.MustCompile(`dbname=[^;"']*`)
+
+// DBURLWithName swaps the database in a connection URL by hand, since a rebuilt
+// URL would re-encode a password the framework reads as written.
+func DBURLWithName(raw, name string) string {
+	_, rest, ok := strings.Cut(raw, "://")
+	if !ok {
+		return pdoDBName.ReplaceAllLiteralString(raw, "dbname="+name)
+	}
+	schemeEnd := len(raw) - len(rest)
+	slash := strings.Index(rest, "/")
+	if slash < 0 {
+		return raw
+	}
+	start := schemeEnd + slash + 1
+	end := len(raw)
+	if i := strings.IndexAny(raw[start:], `?#"'`); i >= 0 {
+		end = start + i
+	}
+	return raw[:start] + url.PathEscape(name) + raw[end:]
+}
+
+func endpointFromURL(raw string) DBEndpoint {
+	raw = strings.Trim(raw, `"'`)
+	if !strings.Contains(raw, "://") {
+		return endpointFromPDO(raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return DBEndpoint{}
+	}
+	return DBEndpoint{Host: u.Hostname(), Port: u.Port(), Database: strings.TrimPrefix(u.Path, "/")}
+}
+
+// endpointFromPDO reads a PDO DSN, mysql:host=h;port=3306;dbname=shop.
+func endpointFromPDO(raw string) DBEndpoint {
+	var e DBEndpoint
+	_, params, ok := strings.Cut(raw, ":")
+	if !ok {
+		return e
+	}
+	for _, part := range strings.Split(params, ";") {
+		key, value, _ := strings.Cut(part, "=")
+		switch strings.TrimSpace(key) {
+		case "host":
+			e.Host = value
+		case "port":
+			e.Port = value
+		case "dbname":
+			e.Database = value
+		}
+	}
+	return e
+}
+
+// ExternalDBHost returns the host a project's env names when its database is not
+// on the lerd service given. Loopback only reaches lerd through a port lerd
+// publishes for that service; on any other it is a server on the machine.
+func ExternalDBHost(projectDir, service string) (string, bool) {
+	endpoint := DBEndpointFor(projectDir)
+	host := endpoint.Host
+	if host == "" {
+		return "", false
+	}
+	if _, marked := envfile.ReadOverride(projectDir); marked[service] {
+		return host, true
+	}
+	if strings.HasPrefix(host, "lerd-") {
+		return "", false
+	}
+	if !isLoopbackHost(host) {
+		return host, true
+	}
+	port := endpoint.Port
+	published := ServiceConfigFor(service).HostPorts()
+	if port == "" || len(published) == 0 || slices.Contains(published, atoiOr(port)) {
+		return "", false
+	}
+	return net.JoinHostPort(host, port), true
+}
+
+func atoiOr(s string) int {
+	n, _ := strconv.Atoi(strings.TrimSpace(s))
+	return n
+}
+
 // isLoopbackHost reports whether a host value from an env file points back at
 // this machine, in any of the spellings a project writes: with or without a
 // port, and IPv6 in brackets.
@@ -366,19 +639,15 @@ func dsnTarget(value string) DBTarget {
 	if !strings.Contains(value, "lerd-") {
 		return DBTarget{}
 	}
-	u, err := url.Parse(value)
-	if err != nil {
-		return DBTarget{}
-	}
-	service, ok := strings.CutPrefix(u.Hostname(), "lerd-")
+	e := endpointFromURL(value)
+	service, ok := strings.CutPrefix(e.Host, "lerd-")
 	if !ok || service == "" || !dsnServiceHoldsDatabases(service) {
 		return DBTarget{}
 	}
-	db := strings.TrimPrefix(u.Path, "/")
-	if db == "" || strings.Contains(db, "/") {
+	if e.Database == "" || strings.Contains(e.Database, "/") {
 		return DBTarget{}
 	}
-	return DBTarget{Service: service, Database: db}
+	return DBTarget{Service: service, Database: e.Database}
 }
 
 // dsnServiceHoldsDatabases keeps a cache or queue connection string out of the
@@ -393,4 +662,48 @@ func dsnServiceHoldsDatabases(service string) bool {
 		return true
 	}
 	return IsDBServiceName(service)
+}
+
+// dbBlock is the db block of a project's .lerd.yaml, which lerd's database
+// commands read before the env unless the project is on an external server.
+func dbBlock(projectDir string) (ProjectDB, bool) {
+	if ExternalDBServiceFor(projectDir) != nil {
+		return ProjectDB{}, false
+	}
+	pc, err := LoadProjectConfig(projectDir)
+	if err != nil || pc.DB.Service == "" {
+		return ProjectDB{}, false
+	}
+	return pc.DB, true
+}
+
+// SiteDatabases returns the server databases a project points at, in the order
+// lerd's database commands read them: the .lerd.yaml db block, which names none
+// when it names only a service, and otherwise what DBTargetsFor finds.
+func SiteDatabases(projectDir string) []DBTarget {
+	if block, ok := dbBlock(projectDir); ok {
+		if block.Database == "" {
+			return nil
+		}
+		return []DBTarget{{Service: block.Service, Database: block.Database}}
+	}
+	return DBTargetsFor(projectDir)
+}
+
+// HasDatabase reports whether a project points at a database of any kind: a
+// server database SiteDatabases finds, or a SQLite file its framework's own
+// detect rules recognise. A .lerd.yaml db block decides it on its own.
+func HasDatabase(projectDir string) bool {
+	if _, ok := dbBlock(projectDir); ok {
+		return len(SiteDatabases(projectDir)) > 0
+	}
+	if len(DBTargetsFor(projectDir)) > 0 {
+		return true
+	}
+	fw := frameworkFor(projectDir)
+	if fw == nil || fw.Env.SQLite == nil {
+		return false
+	}
+	file, format := fw.Env.Resolve(projectDir)
+	return serviceDetectedIn(fw.Env.SQLite.Detect, envfile.Values(filepath.Join(projectDir, file), format))
 }

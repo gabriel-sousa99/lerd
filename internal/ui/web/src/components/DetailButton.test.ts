@@ -3,6 +3,15 @@ import { describe, it, expect, vi } from 'vitest';
 import Harness from './DetailButton.test.svelte';
 
 describe('DetailButton', () => {
+  // Squeezed by a paragraph beside it, a label broke onto two lines and the
+  // button turned into a tall block.
+  it('keeps its label on one line and its width', () => {
+    render(Harness, { props: { label: 'Import theme' } });
+    const cls = screen.getByText('Import theme').closest('button')!.className;
+    expect(cls).toContain('whitespace-nowrap');
+    expect(cls).toContain('shrink-0');
+  });
+
   it('renders a button by default', () => {
     render(Harness, { props: { label: 'Click' } });
     const btn = screen.getByText('Click').closest('button');
@@ -37,6 +46,12 @@ describe('DetailButton', () => {
   it('hides children when loading so the button does not grow', () => {
     render(Harness, { props: { label: 'Start', loading: true } });
     expect(screen.queryByText('Start')).not.toBeInTheDocument();
+  });
+
+  // A bare 12px spinner made the button shorter than its labelled neighbours.
+  it('keeps the spinner in a line-high box so the height holds', () => {
+    const { container } = render(Harness, { props: { label: 'x', loading: true } });
+    expect(container.querySelector('svg.animate-spin')!.parentElement!.className).toContain('h-4');
   });
 
   it('is disabled when disabled=true', () => {

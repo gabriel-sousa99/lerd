@@ -42,7 +42,7 @@ func TestPickLANIP_NoInterfacesReturnsEmpty(t *testing.T) {
 }
 
 func TestHostCandidates_OrderAndDedup(t *testing.T) {
-	got := hostCandidates("172.20.0.1", "172.20.0.1") // getent == lan: dedup
+	got := hostCandidates("172.20.0.1", "", "172.20.0.1") // getent == lan: dedup
 	want := []string{"172.20.0.1", "10.0.2.2"}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Errorf("hostCandidates = %v, want %v", got, want)

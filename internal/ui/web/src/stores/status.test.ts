@@ -35,6 +35,41 @@ describe('status store', () => {
     expect(get(status).php_default).toBe('8.5');
   });
 
+  // A VPN-degraded resolver is not an outage, so it never names DNS as down.
+  it('coreDown names only the components that are really down', async () => {
+    const { status, statusLoaded, coreDown } = await import('./status');
+    expect(get(coreDown)).toEqual([]);
+    statusLoaded.set(true);
+    status.update((s) => ({
+      ...s,
+      dns: { ok: false, status: 'degraded', enabled: true, tld: 'test' },
+      nginx: { running: false },
+      watcher_running: true
+    }));
+    expect(get(coreDown)).toEqual(['Nginx']);
+    status.update((s) => ({ ...s, dns: { ...s.dns, status: 'down' }, watcher_running: false }));
+    expect(get(coreDown)).toEqual(['DNS', 'Nginx', 'Watcher']);
+  });
+
+  // lerd stops a PHP version no site uses, so that one being down is not lerd
+  // being down: counting it made the dashboard start lerd on every page load.
+  it('allCoreRunning ignores a PHP version lerd stopped as unused', async () => {
+    const { status, allCoreRunning } = await import('./status');
+    status.update((s) => ({
+      ...s,
+      dns: { ok: true, status: 'ok', enabled: true, tld: 'test' },
+      nginx: { running: true },
+      php_fpms: [
+        { version: '8.5', running: true, xdebug_enabled: false },
+        { version: '8.6', running: false, xdebug_enabled: false }
+      ],
+      watcher_running: true
+    }));
+    expect(get(allCoreRunning)).toBe(true);
+    status.update((s) => ({ ...s, nginx: { running: false } }));
+    expect(get(allCoreRunning)).toBe(false);
+  });
+
   it('lerdStatusColor is gray before load', async () => {
     const { lerdStatusColor } = await import('./status');
     expect(get(lerdStatusColor)).toBe('gray');
@@ -167,5 +202,15 @@ describe('server restart reload', () => {
     applyStatus({ instance: 'first' }, reload);
     applyStatus({}, reload);
     expect(reload).not.toHaveBeenCalled();
+  });
+
+  // An older server encodes an empty version list as null. Every PHP view reads
+  // it as an array, so one null took the whole System PHP section down.
+  it('keeps php_fpms a list when the server sends null', async () => {
+    const { applyStatus, status } = await import('./status');
+    const { get } = await import('svelte/store');
+
+    applyStatus({ php_fpms: null }, vi.fn());
+    expect(get(status).php_fpms).toEqual([]);
   });
 });

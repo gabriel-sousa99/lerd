@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
+
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 )
 
 // handleOpenFolder opens a directory in the host's file manager (xdg-open on
@@ -58,16 +58,11 @@ func handleOpenFolder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	opener := "xdg-open"
-	if runtime.GOOS == "darwin" {
-		opener = "open"
-	}
-	bin, err := exec.LookPath(opener)
-	if err != nil {
+	cmd := platform.OpenCommand(path)
+	if cmd == nil {
 		http.Error(w, "no file manager opener found", http.StatusInternalServerError)
 		return
 	}
-	cmd := exec.Command(bin, path)
 	if err := cmd.Start(); err != nil {
 		http.Error(w, fmt.Sprintf("launching file manager: %v", err), http.StatusInternalServerError)
 		return

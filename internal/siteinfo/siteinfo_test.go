@@ -4,10 +4,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	"github.com/gabriel-sousa99/lerd/internal/podman"
 )
 
 func setDataDir(t *testing.T) {
@@ -198,6 +200,83 @@ func TestLaravelAppName_CachesByModTime(t *testing.T) {
 	pin("APP_NAME=A different and clearly longer app name\n", t2)
 	if got := LaravelAppName("laravel", dir); got != "A different and clearly longer app name" {
 		t.Errorf("a same-mod-time size change should refresh the cache, got %q", got)
+	}
+}
+
+func TestAppName_ProjectConfigWins(t *testing.T) {
+	writeFile := func(dir, name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	plain := t.TempDir()
+	writeFile(plain, ".lerd.yaml", "app_name: RocketCode Site\n")
+	writeFile(plain, ".env", "APP_NAME=Ignored\n")
+	if got := AppName("", plain); got != "RocketCode Site" {
+		t.Errorf("site with no framework: AppName = %q, want \"RocketCode Site\"", got)
+	}
+
+	laravel := t.TempDir()
+	writeFile(laravel, ".lerd.yaml", "app_name: \"  From yaml  \"\n")
+	writeFile(laravel, ".env", "APP_NAME=From env\n")
+	if got := AppName("laravel", laravel); got != "From yaml" {
+		t.Errorf("app_name should win over APP_NAME, got %q", got)
+	}
+
+	fallback := t.TempDir()
+	writeFile(fallback, ".lerd.yaml", "app_name: \"   \"\n")
+	writeFile(fallback, ".env", "APP_NAME=From env\n")
+	if got := AppName("laravel", fallback); got != "From env" {
+		t.Errorf("blank app_name should fall back to APP_NAME, got %q", got)
+	}
+
+	local := t.TempDir()
+	writeFile(local, ".lerd.yaml", "app_name: Shared\n")
+	writeFile(local, ".lerd.local.yaml", "app_name: Mine\n")
+	if got := AppName("", local); got != "Mine" {
+		t.Errorf(".lerd.local.yaml should override app_name, got %q", got)
+	}
+
+	if got := AppName("", t.TempDir()); got != "" {
+		t.Errorf("no app_name and no framework: AppName = %q, want empty", got)
+	}
+	if got := AppName("", ""); got != "" {
+		t.Errorf("empty path: AppName = %q, want empty", got)
+	}
+}
+
+func TestEnrich_SetsHasDatabase(t *testing.T) {
+	setDataDir(t)
+	stubPodman(t)
+
+	withDB := t.TempDir()
+	if err := os.WriteFile(filepath.Join(withDB, ".lerd.yaml"), []byte("db:\n  service: postgres\n  database: shop\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	e := Enrich(config.Site{Name: "shop", Path: withDB}, 0)
+	if !e.HasDatabase {
+		t.Error("a site with a database should say so")
+	}
+	if len(e.Databases) != 1 || e.Databases[0] != (config.DBTarget{Service: "postgres", Database: "shop"}) {
+		t.Errorf("Databases = %+v, want the one its .lerd.yaml names", e.Databases)
+	}
+	if Enrich(config.Site{Name: "static", Path: t.TempDir()}, 0).HasDatabase {
+		t.Error("a site with no database should not claim one")
+	}
+}
+
+func TestEnrich_SetsAppNameFromProjectConfig(t *testing.T) {
+	setDataDir(t)
+	stubPodman(t)
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".lerd.yaml"), []byte("app_name: Plain PHP\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if e := Enrich(config.Site{Name: "plain", Path: dir}, EnrichFramework); e.AppName != "Plain PHP" {
+		t.Errorf("Enrich AppName = %q, want \"Plain PHP\"", e.AppName)
 	}
 }
 
@@ -661,6 +740,25 @@ func TestEnrichServices(t *testing.T) {
 		t.Errorf("services = %v, want mysql detected from wp-config.php", e.Services)
 	})
 
+	// Only a .lerd.yaml entry is the dashboard's to remove; one the .env
+	// reaches would come straight back on the next read.
+	t.Run("marks the services .lerd.yaml declares", func(t *testing.T) {
+		installQuadlets(t, "mysql")
+		dir := t.TempDir()
+		os.WriteFile(filepath.Join(dir, ".lerd.yaml"), []byte("services:\n  - redis\n"), 0644)
+		os.WriteFile(filepath.Join(dir, ".env"), []byte("DB_HOST=lerd-mysql\n"), 0644)
+
+		e := &EnrichedSite{Path: dir}
+		e.enrichServices()
+
+		if len(e.Services) != 2 {
+			t.Fatalf("services = %v, want redis and mysql", e.Services)
+		}
+		if len(e.DeclaredServices) != 1 || e.DeclaredServices[0] != "redis" {
+			t.Errorf("declared = %v, want only redis", e.DeclaredServices)
+		}
+	})
+
 	t.Run("no .env file returns empty", func(t *testing.T) {
 		dir := t.TempDir()
 		e := &EnrichedSite{Path: dir}
@@ -670,6 +768,43 @@ func TestEnrichServices(t *testing.T) {
 			t.Errorf("expected no services, got %v", e.Services)
 		}
 	})
+}
+
+// A native env reaches the service at 127.0.0.1, so the container name is
+// only in the registry record the last `lerd env` wrote.
+func TestEnrich_RecognisesWiredServices(t *testing.T) {
+	installQuadlets(t, "mailpit")
+	fwDir := config.StoreFrameworksDir()
+	if err := os.MkdirAll(fwDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	def := "name: acme\nlabel: Acme\nversion: \"1\"\npublic_dir: public\nenv:\n  services:\n    mailpit:\n      detect:\n        - key: MAIL_HOST\n"
+	if err := os.WriteFile(filepath.Join(fwDir, "acme@1.yaml"), []byte(def), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("MAIL_HOST=127.0.0.1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	site := config.Site{Name: "shop", Path: dir, Framework: "acme"}
+
+	if e := Enrich(site, EnrichFramework|EnrichServices); len(e.SuggestedServices) != 1 {
+		t.Fatalf("unwired site should be offered mailpit, got %v", e.SuggestedServices)
+	}
+
+	site.WiredServices = []string{"mailpit"}
+	e := Enrich(site, EnrichFramework|EnrichServices)
+	if !slices.Equal(e.Services, []string{"mailpit"}) {
+		t.Errorf("services = %v, want mailpit", e.Services)
+	}
+	if len(e.SuggestedServices) != 0 {
+		t.Errorf("a wired service must not be suggested, got %v", e.SuggestedServices)
+	}
+
+	site.DeclinedServices = []string{"mailpit"}
+	if e := Enrich(site, EnrichServices); len(e.Services) != 0 {
+		t.Errorf("a declined service must stay off, got %v", e.Services)
+	}
 }
 
 // ── Node version filtering ──────────────────────────────────────────────────
@@ -896,6 +1031,22 @@ func TestEnrichStripe(t *testing.T) {
 		if !e.StripeSecretSet {
 			t.Error("expected StripeSecretSet = true for STRIPE_SECRET_KEY")
 		}
+		if e.StripeSecretEnvKey != "STRIPE_SECRET_KEY" {
+			t.Errorf("StripeSecretEnvKey = %q, want STRIPE_SECRET_KEY", e.StripeSecretEnvKey)
+		}
+	})
+
+	t.Run("a saved CLI project with no .env key sets flag", func(t *testing.T) {
+		dir := t.TempDir()
+		os.WriteFile(filepath.Join(dir, ".lerd.local.yaml"), []byte("stripe:\n  project_name: acme\n"), 0644)
+		e := &EnrichedSite{Path: dir, Name: "shop"}
+		e.enrichStripe()
+		if !e.StripeSecretSet {
+			t.Error("expected StripeSecretSet = true for a saved CLI project")
+		}
+		if e.StripeProjectName != "acme" {
+			t.Errorf("StripeProjectName = %q, want acme", e.StripeProjectName)
+		}
 	})
 }
 
@@ -1054,6 +1205,12 @@ func TestEnrichWorkers(t *testing.T) {
 // ── FPM enrichment ──────────────────────────────────────────────────────────
 
 func TestEnrichFPM(t *testing.T) {
+	// These cover the container runtime; the host's own lerd config must not
+	// switch them onto the native pool check.
+	prevMode := nativeRuntimeFn
+	nativeRuntimeFn = func() bool { return false }
+	t.Cleanup(func() { nativeRuntimeFn = prevMode })
+
 	t.Run("no PHP version means no FPM check", func(t *testing.T) {
 		e := &EnrichedSite{PHPVersion: ""}
 		e.enrichFPM()
@@ -1162,4 +1319,47 @@ func TestEnrichFPM(t *testing.T) {
 			t.Error("expected FPMRunning = true from the active worker unit")
 		}
 	})
+}
+
+func TestEnrich_ContainerBuildFailed(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	dir := t.TempDir() // no Containerfile, so the build fails before podman runs
+	if err := podman.BuildCustomImage("app", dir, nil); err == nil {
+		t.Fatal("expected the build to fail")
+	}
+	for _, c := range []struct {
+		site config.Site
+		want bool
+	}{
+		{config.Site{Name: "app", Path: dir, ContainerPort: 80}, true},
+		{config.Site{Name: "app", Path: dir, Runtime: "fpm-custom"}, true},
+		{config.Site{Name: "app", Path: dir}, false},
+		{config.Site{Name: "other", Path: dir, ContainerPort: 80}, false},
+	} {
+		if got := Enrich(c.site, 0).ContainerBuildFailed; got != c.want {
+			t.Errorf("%s port %d runtime %q: %v, want %v", c.site.Name, c.site.ContainerPort, c.site.Runtime, got, c.want)
+		}
+	}
+}
+
+// Listing sites must not move the registry's PHP version: the vhost is only
+// regenerated where the watcher records the change, so a write here left nginx
+// serving the old version while the registry named the new one.
+func TestPersistVersionChanges_leavesPHPToTheWatcher(t *testing.T) {
+	setDataDir(t)
+	if err := config.AddSite(config.Site{Name: "app", Domains: []string{"app.test"}, Path: t.TempDir(), PHPVersion: "8.3", NodeVersion: "20"}); err != nil {
+		t.Fatal(err)
+	}
+
+	err := PersistVersionChanges([]EnrichedSite{{Name: "app", PHPVersion: "8.5", PHPVersionChanged: true, NodeVersion: "22", NodeVersionChanged: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := config.FindSite("app")
+	if s.PHPVersion != "8.3" {
+		t.Errorf("registry PHP = %q, want 8.3 until the vhost moves with it", s.PHPVersion)
+	}
+	if s.NodeVersion != "22" {
+		t.Errorf("registry Node = %q, want 22", s.NodeVersion)
+	}
 }

@@ -6,11 +6,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
-	"github.com/gabriel-sousa99/lerd/internal/hostbin"
 )
 
 // nvmManager drives nvm-sh/nvm. Unlike fnm, nvm is not a binary: it is a bash
@@ -50,16 +48,7 @@ func (nvmManager) Available() bool { return ScriptPresent() }
 // brewNvmScripts lists where a Homebrew nvm keeps nvm.sh: <prefix>/opt/nvm,
 // derived from the same prefixes everything else here resolves tools in. A var
 // so tests can point it at a fixture.
-var brewNvmScripts = func() []string {
-	if runtime.GOOS != "darwin" {
-		return nil
-	}
-	var out []string
-	for _, binDir := range hostbin.ExtraDirs() {
-		out = append(out, filepath.Join(filepath.Dir(binDir), "opt", "nvm", "nvm.sh"))
-	}
-	return out
-}
+var brewNvmScripts = osBrewNvmScripts
 
 // nvmScript resolves the nvm.sh to source. $NVM_DIR/nvm.sh is the script
 // install's layout and wins. Homebrew is the other common one: it keeps the
@@ -82,6 +71,22 @@ func nvmScript() string {
 // either layout. Install and the manager switch ask through here so a Homebrew
 // nvm counts as one.
 func ScriptPresent() bool { return nvmScript() != "" }
+
+// nvmSelfVersionRe matches the version nvm.sh prints for `nvm --version`.
+var nvmSelfVersionRe = regexp.MustCompile(`"--version" \| "-v"\)\s+nvm_echo '([0-9.]+)'`)
+
+// NvmVersion reads nvm's version out of nvm.sh, since status is polled and
+// sourcing the script for it costs a shell each time. Empty when unreadable.
+func NvmVersion() string {
+	data, err := os.ReadFile(nvmScript())
+	if err != nil {
+		return ""
+	}
+	if match := nvmSelfVersionRe.FindSubmatch(data); match != nil {
+		return string(match[1])
+	}
+	return ""
+}
 
 // scriptToSource is nvmScript with $NVM_DIR/nvm.sh as the fallback. A fragment
 // generated on a host with no nvm still has to name a real path: the `[ -s ]`
@@ -116,11 +121,10 @@ func (nvmManager) shellCmd(args ...string) *exec.Cmd {
 	return exec.Command("bash", full...)
 }
 
-// listFull returns every installed full version (v stripped). --no-alias is
-// essential: without it `nvm ls` also prints alias lines like
-// "lts/iron -> v20.20.2 (-> N/A)" that reference versions which are not actually
-// installed, which would otherwise be miscounted as present.
-func (m nvmManager) listFull() []string {
+// ListFull returns every installed full version (v stripped). --no-alias keeps
+// out alias lines like "lts/iron -> v20.20.2 (-> N/A)", whose versions may not
+// be installed and would otherwise be miscounted as present.
+func (m nvmManager) ListFull() []string {
 	out, err := m.shellCmd("ls", "--no-colors", "--no-alias").Output()
 	if err != nil {
 		return nil
@@ -129,7 +133,7 @@ func (m nvmManager) listFull() []string {
 }
 
 func (m nvmManager) List() []string {
-	return dedupeMajors(m.listFull())
+	return dedupeMajors(m.ListFull())
 }
 
 func (m nvmManager) Install(version string) error {
@@ -140,7 +144,7 @@ func (m nvmManager) Install(version string) error {
 }
 
 func (m nvmManager) Uninstall(version string) error {
-	return uninstallVersions(version, m.listFull(), func(v string) error {
+	return uninstallVersions(version, m.ListFull(), func(v string) error {
 		if out, err := m.shellCmd("uninstall", v).CombinedOutput(); err != nil {
 			return fmt.Errorf("nvm uninstall %s: %s", v, strings.TrimSpace(string(out)))
 		}
@@ -175,13 +179,12 @@ func nvmDefaultUsable(raw string) bool {
 	return v != "" && v != "N/A" && v != "system"
 }
 
-// nvmActivate returns the shell prelude that sources nvm, selects version, and
-// puts that version's bin dir at the front of PATH. Both checks are required:
-// nvm use can return 0 on the system branch (default alias "system" with a
-// host node) while running nvm deactivate and unsetting NVM_BIN, and an empty
-// NVM_BIN would make PATH=":$PATH" put the current directory on PATH. Honouring
-// the exit status catches a missing pin; requiring a non-empty NVM_BIN catches
-// the system fall-through.
+// nvmActivate returns the shell prelude that sources nvm, resolves version to
+// its node binary, and puts that binary's dir at the front of PATH. It asks
+// `nvm which` rather than `nvm use`: use refuses outright when ~/.npmrc sets a
+// prefix, a common setup, while which resolves the same version untouched. The
+// binary has to live under $NVM_DIR, which is what refuses a default alias of
+// "system": that resolves to the host node, and nvm is not managing it.
 func nvmActivate(version string) string {
 	// The version is bound to a shell variable once and only ever referenced
 	// through it. Interpolating it into the messages as well would put an
@@ -189,8 +192,9 @@ func nvmActivate(version string) string {
 	// the value is enough to end the string and start a command.
 	return sourceScript() + fmt.Sprintf(
 		`__lerd_nv=%s; `+
-			`nvm use "$__lerd_nv" >/dev/null 2>&1 || { echo "lerd: no nvm Node available for $__lerd_nv (run: lerd node:install)" >&2; exit 1; }; `+
-			`if [ -z "$NVM_BIN" ]; then echo "lerd: no nvm Node available for $__lerd_nv (run: lerd node:install)" >&2; exit 1; fi; `+
+			`__lerd_nb=$(nvm which "$__lerd_nv" 2>/dev/null); `+
+			`case "$__lerd_nb" in "$NVM_DIR"/*/node) ;; *) echo "lerd: no nvm Node available for $__lerd_nv (run: lerd node:install)" >&2; exit 1;; esac; `+
+			`NVM_BIN="${__lerd_nb%%/node}"; export NVM_BIN; `+
 			`PATH="$NVM_BIN:$PATH"; export PATH; `,
 		shellQuote(execVersion(version)))
 }

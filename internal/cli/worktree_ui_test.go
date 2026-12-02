@@ -114,55 +114,16 @@ func TestBuildWorktreeAddGitArgs(t *testing.T) {
 	}
 }
 
-func TestWorktreeCheckoutPath(t *testing.T) {
-	parent := filepath.Join(t.TempDir(), "myapp")
-
-	// Worktrees live under the parent: <parent>/<parentBase>-<slug>.
-	got := WorktreeCheckoutPath(parent, "feature/auth")
-	want := filepath.Join(parent, "myapp-feature-auth")
-	if got != want {
-		t.Fatalf("got %q want %q", got, want)
-	}
-
-	// When the default path already exists, it bumps a numeric suffix.
-	if err := os.MkdirAll(want, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	got = WorktreeCheckoutPath(parent, "feature/auth")
-	if got != want+"-2" {
-		t.Fatalf("got %q want %q", got, want+"-2")
-	}
-}
-
-// Nested worktree dirs sit inside the parent's working tree, so git status
-// shows them as untracked. ensureNestedWorktreeExclude writes a single
-// /<base>-*/ pattern to .git/info/exclude — idempotently.
-func TestEnsureNestedWorktreeExclude(t *testing.T) {
-	dir := t.TempDir()
-	sitePath := filepath.Join(dir, "myapp")
-	if err := os.MkdirAll(filepath.Join(sitePath, ".git", "info"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := ensureNestedWorktreeExclude(sitePath); err != nil {
-		t.Fatal(err)
-	}
-	if err := ensureNestedWorktreeExclude(sitePath); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(filepath.Join(sitePath, ".git", "info", "exclude"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := string(data)
-	want := "/myapp-*/"
-	count := 0
-	for _, line := range strings.Split(got, "\n") {
-		if strings.TrimSpace(line) == want {
-			count++
+func TestEnsureLocalOverrideExcluded(t *testing.T) {
+	sitePath := gitRepo(t, "")
+	for i := 0; i < 2; i++ {
+		if err := ensureLocalOverrideExcluded(sitePath); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if count != 1 {
-		t.Errorf("expected %q exactly once in exclude, got %d times: %q", want, count, got)
+	data, _ := os.ReadFile(filepath.Join(sitePath, ".git", "info", "exclude"))
+	if n := strings.Count(string(data), "/.lerd.local.yaml\n"); n != 1 {
+		t.Errorf("exclude has the pattern %d times, want once: %q", n, data)
 	}
 }
 
@@ -271,4 +232,83 @@ func TestLogAutoBuildResolution(t *testing.T) {
 			t.Errorf("expected no output, got %q", buf.String())
 		}
 	})
+}
+
+// A worker left running while git deletes the tree writes back into it (Vite
+// recreates its cache) and the removal fails half done, so the workers stop
+// while the checkout is still there.
+func TestRemoveWorktreeAndCleanup_stopsWorkersBeforeGitRemovesTheTree(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	t.Setenv("XDG_DATA_HOME", tmp)
+	repo := gitRepo(t, "")
+	if out, err := exec.Command("git", "-C", repo, "commit", "-q", "--allow-empty", "-m", "init").CombinedOutput(); err != nil {
+		t.Fatalf("git commit: %v\n%s", err, out)
+	}
+	wt := filepath.Join(repo, filepath.Base(repo)+"-feat")
+	if out, err := exec.Command("git", "-C", repo, "worktree", "add", "-q", wt, "-b", "feat").CombinedOutput(); err != nil {
+		t.Fatalf("git worktree add: %v\n%s", err, out)
+	}
+	site := &config.Site{Name: "acme", Path: repo, Domains: []string{"acme.test"}}
+
+	treeThereAtStop := false
+	orig := stopWorktreeUnitsFn
+	stopWorktreeUnitsFn = func(siteName, wtBase string) {
+		_, err := os.Stat(wt)
+		treeThereAtStop = err == nil && siteName == "acme" && wtBase == filepath.Base(wt)
+	}
+	t.Cleanup(func() { stopWorktreeUnitsFn = orig })
+
+	if err := RemoveWorktreeAndCleanup(site, "feat", false, false, nil); err != nil {
+		t.Fatalf("RemoveWorktreeAndCleanup: %v", err)
+	}
+	if !treeThereAtStop {
+		t.Error("the worktree's workers were not stopped while its checkout still existed")
+	}
+}
+
+// The dashboard's add refuses a FrankenPHP worktree while nginx runs on the host,
+// before git creates anything.
+func TestRunWorktreeAdd_refusesAFrankenPHPWorktreeWithNginxOnTheHost(t *testing.T) {
+	repo := gitInitRepo(t)
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	t.Setenv("XDG_DATA_HOME", tmp)
+	if err := config.SetNginxOnHost(true); err != nil {
+		t.Fatal(err)
+	}
+	site := &config.Site{Name: "franken", Domains: []string{"franken.test"}, Path: repo, Runtime: "frankenphp"}
+
+	_, _, _, err := RunWorktreeAdd(site, WorktreeAddRequest{NewBranch: "feature", Build: "skip"}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "lerd php:runtime container") {
+		t.Fatalf("RunWorktreeAdd = %v, want a refusal naming the way out", err)
+	}
+	if out, _ := exec.Command("git", "-C", repo, "branch", "--list", "feature").Output(); len(out) > 0 {
+		t.Error("git created the worktree's branch before the refusal")
+	}
+}
+
+func TestWorktreeAddCmd_refusesAFrankenPHPWorktreeWithNginxOnTheHost(t *testing.T) {
+	repo := gitInitRepo(t)
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	t.Setenv("XDG_DATA_HOME", tmp)
+	if err := config.AddSite(config.Site{Name: "franken", Domains: []string{"franken.test"}, Path: repo, Runtime: "frankenphp"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SetNginxOnHost(true); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(repo)
+
+	cmd := newWorktreeAddCmd()
+	cmd.SetArgs([]string{"-b", "feature", filepath.Join(repo, "feature")})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "lerd php:runtime container") {
+		t.Fatalf("lerd worktree add = %v, want a refusal naming the way out", err)
+	}
+	if out, _ := exec.Command("git", "-C", repo, "branch", "--list", "feature").Output(); len(out) > 0 {
+		t.Error("git created the worktree's branch before the refusal")
+	}
 }

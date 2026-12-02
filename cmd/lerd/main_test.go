@@ -312,6 +312,53 @@ func TestCleanupWorktreeVhosts_prunesRemovedWorktreeOverride(t *testing.T) {
 	}
 }
 
+// Removing one worktree must leave the others' vhosts exactly as they are: a
+// host-proxy survivor rebuilt as a PHP vhost answers 502, and a paused one
+// would lose its paused page.
+func TestCleanupWorktreeVhosts_leavesSurvivorVhostAlone(t *testing.T) {
+	for name, site := range map[string]config.Site{
+		"php":               {PHPVersion: "8.3"},
+		"host proxy":        {HostPort: 5175, HostCommand: "npm run dev"},
+		"paused host proxy": {HostPort: 5175, HostCommand: "npm run dev", Paused: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			isolateConfig(t)
+			mainSite := filepath.Join(t.TempDir(), "myapp")
+			survivor := filepath.Join(t.TempDir(), "myapp-feat")
+			wtMeta := filepath.Join(mainSite, ".git", "worktrees", "feat")
+			confD := config.NginxConfD()
+			for _, d := range []string{wtMeta, survivor, confD} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			feat, gone := filepath.Join(confD, "feat.myapp.test.conf"), filepath.Join(confD, "gone.myapp.test.conf")
+			for p, body := range map[string]string{
+				filepath.Join(wtMeta, "HEAD"):   "ref: refs/heads/feat\n",
+				filepath.Join(wtMeta, "gitdir"): filepath.Join(survivor, ".git") + "\n",
+				feat:                            "# survivor\n",
+				gone:                            "# removed\n",
+			} {
+				if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			site.Name, site.Domains, site.Path = "myapp", []string{"myapp.test"}, mainSite
+
+			if !cleanupWorktreeVhosts(&site) {
+				t.Error("removing a vhost must report a change so nginx reloads")
+			}
+
+			if got, err := os.ReadFile(feat); err != nil || string(got) != "# survivor\n" {
+				t.Errorf("survivor vhost changed: %q, %v", got, err)
+			}
+			if _, err := os.Stat(gone); !os.IsNotExist(err) {
+				t.Errorf("removed worktree's vhost still there: %v", err)
+			}
+		})
+	}
+}
+
 // HEAD writes (commit, checkout, rebase, rename) fire "changed" via
 // fsnotify. Resurrecting host workers on every HEAD write resurrected
 // user stops on every commit — issue #375 (Bruno's Vite).
@@ -836,5 +883,80 @@ func TestShutdownOnSignal_InterruptLeavesTheMarkerAlone(t *testing.T) {
 
 	if !config.ConsumeWatcherManagedStop() {
 		t.Error("a SIGINT exit must leave the managed-stop marker for the real stop")
+	}
+}
+
+func TestAcceptDetectedPHP(t *testing.T) {
+	installed := func(v string) bool { return v == "8.5" || v == "8.4" }
+	var out bytes.Buffer
+	if !acceptDetectedPHP("demo", "8.5", "8.4", installed, &out) {
+		t.Error("an installed version must be accepted")
+	}
+	if acceptDetectedPHP("demo", "8.5", "8.3", installed, &out) {
+		t.Error("a version with no FPM container must be refused")
+	}
+	if !strings.Contains(out.String(), "PHP 8.3") || !strings.Contains(out.String(), "still serving 8.5") {
+		t.Errorf("warning should name both versions, got %q", out.String())
+	}
+}
+
+func TestAnnounceSiteFilesChangedReachesLerdUI(t *testing.T) {
+	orig := notifyUI
+	defer func() { notifyUI = orig }()
+	var called bool
+	notifyUI = func(string) { called = true }
+
+	announceSiteFilesChanged()
+
+	if !called {
+		t.Error("a site file change must be posted to lerd-ui, the watcher's event bus stays in its own process")
+	}
+}
+
+// frankenWorktreeOnHost registers a FrankenPHP site with one git worktree and
+// records nginx on the host, which cannot reach the PHP-FPM its worktrees run on.
+func frankenWorktreeOnHost(t *testing.T) string {
+	t.Helper()
+	isolateConfig(t)
+	mainRepo := filepath.Join(t.TempDir(), "myapp")
+	worktree := filepath.Join(t.TempDir(), "myapp-feat")
+	wtMeta := filepath.Join(mainRepo, ".git", "worktrees", "feat")
+	for _, d := range []string{wtMeta, worktree} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(wtMeta, "HEAD"), []byte("ref: refs/heads/feat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtMeta, "gitdir"), []byte(filepath.Join(worktree, ".git")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.AddSite(config.Site{
+		Name: "myapp", Domains: []string{"myapp.test"}, Path: mainRepo, PHPVersion: "8.3", Runtime: "frankenphp",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SetNginxOnHost(true); err != nil {
+		t.Fatal(err)
+	}
+	return mainRepo
+}
+
+func TestScanWorktrees_skipsAFrankenPHPWorktreeWithNginxOnTheHost(t *testing.T) {
+	frankenWorktreeOnHost(t)
+	scanWorktrees()
+	if _, err := os.Stat(filepath.Join(config.NginxConfD(), "feat.myapp.test.conf")); !os.IsNotExist(err) {
+		t.Errorf("a worktree vhost the host's nginx cannot serve was written: %v", err)
+	}
+}
+
+func TestSyncWorktree_skipsAFrankenPHPWorktreeWithNginxOnTheHost(t *testing.T) {
+	mainRepo := frankenWorktreeOnHost(t)
+	if syncWorktree(mainRepo, "feat", "added", false) {
+		t.Error("syncWorktree served a worktree the host's nginx cannot reach")
+	}
+	if _, err := os.Stat(filepath.Join(config.NginxConfD(), "feat.myapp.test.conf")); !os.IsNotExist(err) {
+		t.Errorf("a worktree vhost the host's nginx cannot serve was written: %v", err)
 	}
 }

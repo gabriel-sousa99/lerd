@@ -19,6 +19,15 @@ describe('IconButton', () => {
     expect(tip).toHaveTextContent('Hello');
   });
 
+  // A button in a page header has the page edge to its right, so its label
+  // goes underneath instead of beside it as on the nav rail.
+  it('places the tooltip below when asked', () => {
+    render(IconButtonHarness, { props: { title: 'Below', active: false, placement: 'bottom' } });
+    screen.getByRole('button', { name: 'Below' }).dispatchEvent(new MouseEvent('mouseenter'));
+    const arrow = document.querySelector('[role="tooltip"] .rotate-45');
+    expect(arrow?.className).toMatch(/border-t/);
+  });
+
   it('applies active styling when active', () => {
     render(IconButtonHarness, { props: { title: 'A', active: true } });
     const btn = screen.getByRole('button', { name: 'A' });
@@ -35,5 +44,15 @@ describe('IconButton', () => {
   it('defines three size variants', () => {
     // keeps the size prop honest; if someone removes sm/md/lg it fails
     expect(Object.keys(IconButton)).toBeDefined();
+  });
+
+  it('tells a screen reader which one is the current page', () => {
+    render(IconButtonHarness, { props: { title: 'Sites', active: true } });
+    expect(screen.getByRole('button', { name: 'Sites' })).toHaveAttribute('aria-current', 'page');
+  });
+
+  it('leaves aria-current off the inactive ones', () => {
+    render(IconButtonHarness, { props: { title: 'Sites', active: false } });
+    expect(screen.getByRole('button', { name: 'Sites' })).not.toHaveAttribute('aria-current');
   });
 });

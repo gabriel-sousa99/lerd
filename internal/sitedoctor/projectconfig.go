@@ -142,8 +142,8 @@ func validateWorkers(path string, cfg *config.ProjectConfig, fw *config.Framewor
 			continue
 		}
 		switch {
-		case wDef.Check != nil && !config.MatchesRule(path, *wDef.Check):
-			warnings = append(warnings, fmt.Sprintf("worker: %s prerequisite not met (check rule failed)", w))
+		case wDef.Check != nil && !config.MatchesRule(path, *wDef.Check) && !envGateOnly(path, *wDef.Check):
+			warnings = append(warnings, fmt.Sprintf("worker: %s needs %s, it will be skipped", w, describeCheckRule(*wDef.Check)))
 		case wDef.ExcludeCheck != nil && config.MatchesRule(path, *wDef.ExcludeCheck):
 			warnings = append(warnings, fmt.Sprintf("worker: %s superseded by %s, it will be skipped", w, describeCheckRule(*wDef.ExcludeCheck)))
 		}
@@ -178,7 +178,7 @@ func validateServices(cfg *config.ProjectConfig) (problems []string) {
 				problems = append(problems, fmt.Sprintf("service %q: the inline definition has no image", svc.Name))
 			}
 		case svc.Preset != "":
-			if _, err := config.LoadPreset(svc.Preset); err != nil {
+			if _, err := config.LoadPreset(svc.FromName().Preset); err != nil {
 				problems = append(problems, fmt.Sprintf("service %q: unknown preset %q", svc.Name, svc.Preset))
 			}
 		}
@@ -241,12 +241,27 @@ func validateCommands(cfg *config.ProjectConfig) (problems, warnings []string) {
 	return problems, warnings
 }
 
+// envGateOnly reports a failing rule that would pass without its when_env, the
+// case the worker_env check owns, so one problem is not reported twice.
+func envGateOnly(path string, r config.FrameworkRule) bool {
+	if r.WhenEnv == "" {
+		return false
+	}
+	r.WhenEnv = ""
+	return config.MatchesRule(path, r)
+}
+
 // describeCheckRule renders a rule for a finding: the reader only needs the
 // dependency that triggered it, not the rule's shape.
 func describeCheckRule(r config.FrameworkRule) string {
+	if r.WhenEnv != "" {
+		return describeCheckRule(config.FrameworkRule{Composer: r.Composer, Package: r.Package, File: r.File}) + " with " + r.WhenEnv
+	}
 	switch {
 	case r.Composer != "":
 		return "composer package " + r.Composer
+	case r.Package != nil:
+		return "package " + r.Package.Name + " in " + r.Package.File
 	case r.File != "":
 		return "file " + r.File
 	default:

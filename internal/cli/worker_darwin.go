@@ -72,7 +72,7 @@ func writeWorkerUnitFile(unitName, label, siteName, sitePath, phpVersion, comman
 	// A native site runs every PHP process on the host, workers included, so its
 	// workers take the host path with the native php ahead of BinDir's shim.
 	if site, err := config.FindSite(siteName); err == nil && site != nil && site.IsNative() {
-		return writeWorkerHostUnit(unitName, sitePath, command, restart, nativephp.ShimDir(phpVersion))
+		return writeWorkerHostUnit(unitName, sitePath, command, restart, phpVersion)
 	}
 
 	cfg, _ := config.LoadGlobal()
@@ -89,15 +89,14 @@ func writeWorkerUnitFile(unitName, label, siteName, sitePath, phpVersion, comman
 	}
 }
 
-// writeWorkerHostUnit is the `host: true` path: write a guard script
-// that resolves the node version via fnm and exec's the worker command
-// in the site/worktree directory. The launchd plist supervises the
-// outer /bin/sh; KeepAlive=true (from Restart=always|on-failure)
-// restarts it on exit.
-//
-// Lives under run/workers alongside the exec-mode guard scripts so
-// removeWorkerExecArtifacts cleans both up on stop.
-func writeWorkerHostUnit(unitName, sitePath, command, restart, phpBinDir string) (bool, error) {
+// writeRunnerUnit hands a host or exec-mode worker to the watcher's runner
+// instead of launchd, a var so tests can capture the unit.
+var writeRunnerUnit = services.WriteRunnerUnit
+
+// writeWorkerHostUnit runs a worker on the host via a guard script in run/workers,
+// beside the exec-mode ones so stop cleans both. nativePHPVersion is set for a
+// native site, putting its php on PATH with lerd's ini files; empty otherwise.
+func writeWorkerHostUnit(unitName, sitePath, command, restart, nativePHPVersion string) (bool, error) {
 	workersDir := filepath.Join(config.RunDir(), "workers")
 	if err := os.MkdirAll(workersDir, 0755); err != nil {
 		return false, fmt.Errorf("creating worker run dir: %w", err)
@@ -131,7 +130,17 @@ func writeWorkerHostUnit(unitName, sitePath, command, restart, phpBinDir string)
 		}
 	}
 
-	script := buildDarwinHostWorkerGuardScript(execPrefix, config.BinDir(), sitePath, command, workerBinDirs(phpBinDir, extraBinDirs), pidFile)
+	home, _ := os.UserHomeDir()
+	toolDirs, fallbackDirs := hostToolDirs(sitePath, home, "/")
+	phpBinDir, phpIniScanDir := "", ""
+	if nativePHPVersion != "" {
+		phpBinDir, phpIniScanDir = nativephp.ShimDir(nativePHPVersion), nativephp.IniScanDir(nativePHPVersion)
+	}
+	// Runs inside the command's own shell, so the version manager wraps both.
+	if pre := devServerFilesStep(sitePath); pre != "" {
+		command = pre + "; " + command
+	}
+	script := buildDarwinHostWorkerGuardScript(execPrefix, config.BinDir(), sitePath, command, workerBinDirs(phpBinDir, extraBinDirs), strings.Join(toolDirs, ":"), strings.Join(fallbackDirs, ":"), pidFile, phpIniScanDir)
 	if err := os.WriteFile(scriptPath, []byte(script), 0755); err != nil {
 		return false, fmt.Errorf("writing host worker guard script: %w", err)
 	}
@@ -145,7 +154,7 @@ func writeWorkerHostUnit(unitName, sitePath, command, restart, phpBinDir string)
 	}
 
 	unit := buildDarwinHostWorkerService(scriptPath, restart)
-	if err := services.Mgr.WriteServiceUnit(unitName, unit); err != nil {
+	if err := writeRunnerUnit(unitName, unit); err != nil {
 		return false, err
 	}
 	if err := podman.DaemonReloadFn(); err != nil {
@@ -205,7 +214,7 @@ func writeWorkerExecUnit(unitName, siteName, sitePath, phpVersion, command, rest
 	}
 
 	unit := buildDarwinExecWorkerService(scriptPath, restart)
-	if err := services.Mgr.WriteServiceUnit(unitName, unit); err != nil {
+	if err := writeRunnerUnit(unitName, unit); err != nil {
 		return false, err
 	}
 	if err := podman.DaemonReloadFn(); err != nil {
@@ -309,6 +318,9 @@ func restoreWorker(siteName, sitePath, phpVersion, workerName string, w config.F
 		if allowed, _ := config.HostCommandAllowed(siteName, command); !allowed {
 			return
 		}
+	}
+	if noContainerForWorkerMsg(siteName, workerName, w) != "" {
+		return
 	}
 	// The unit is rewritten here on every `lerd start`, so the proxy port and
 	// the dev server flags have to be rebuilt with it or the worker comes back

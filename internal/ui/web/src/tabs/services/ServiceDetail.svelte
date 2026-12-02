@@ -14,6 +14,7 @@
   import PresetSuggestionBanner from './PresetSuggestionBanner.svelte';
   import { isServiceWorker, type Service } from '$stores/services';
   import { accessMode } from '$stores/accessMode';
+  import { routeRest } from '$stores/route';
   import { m } from '../../paraglide/messages.js';
 
   interface Props {
@@ -28,11 +29,12 @@
   // empty), so switching services always lands on the right tab.
   let active = $state<TabId>('logs');
   let shownService = $state('');
+  let shownRoute = $state('');
 
-  const hasEnv = $derived(Boolean(svc.env_vars && Object.keys(svc.env_vars).length > 0));
+  const hasEnv = $derived(!svc.external && (Boolean(svc.env_vars && Object.keys(svc.env_vars).length > 0)));
   const hasTools = $derived(Boolean(svc.client_shims && svc.client_shims.length > 0));
   // Workers publish nothing, so the ports tab tracks the header gear's old guard.
-  const hasPorts = $derived(!isServiceWorker(svc));
+  const hasPorts = $derived(!isServiceWorker(svc) && !svc.external);
   // Database and entity actions require dashboard-control authority because
   // they can read, create, and delete service data. Authenticated remote
   // dashboards receive that authority.
@@ -51,9 +53,9 @@
     { id: 'databases', label: m.databases_title(), hidden: !hasDatabases },
     { id: 'snapshots', label: m.snapshots_title(), hidden: !hasSnapshots },
     { id: 'entities', label: entitiesLabel, hidden: !hasEntities },
-    { id: 'logs', label: m.services_tabs_logs() },
+    { id: 'logs', label: m.services_tabs_logs(), hidden: !!svc.external },
     { id: 'env', label: m.services_env_title(), hidden: !hasEnv },
-    { id: 'config', label: m.services_tabs_tuning(), hidden: !svc.tunable },
+    { id: 'config', label: m.services_tabs_tuning(), hidden: !svc.tunable || !!svc.external },
     { id: 'tools', label: m.services_tabs_tools(), hidden: !hasTools },
     { id: 'ports', label: m.services_tabs_ports(), hidden: !hasPorts }
   ]);
@@ -62,21 +64,36 @@
   // the user's tab choice sticks, falling back off any tab hidden for it. What
   // a service holds (databases, buckets) is the primary thing to look at, so
   // it beats logs as the landing tab.
+  // A route naming a tab (#services/<name>/snapshots/<site>) wins over the
+  // default, so a link from a site card lands where it points. Hash navigation
+  // keeps this panel mounted, so a new route is applied even on the same service.
+  const routeParts = $derived($routeRest.split('/'));
+  const routeTab = $derived(tabs.some((t) => t.id === routeParts[1]) ? (routeParts[1] as TabId) : null);
+  const routeSite = $derived(routeTab === 'snapshots' ? decodeURIComponent(routeParts[2] ?? '') : '');
   $effect(() => {
     const fallback: TabId = hasDatabases ? 'databases' : hasEntities ? 'entities' : 'logs';
     if (svc.name !== shownService) {
       shownService = svc.name;
-      active = fallback;
-      return;
+      shownRoute = $routeRest;
+      active = routeTab ?? fallback;
+    } else if ($routeRest !== shownRoute) {
+      shownRoute = $routeRest;
+      if (routeTab) active = routeTab;
     }
+    if (active === 'logs' && svc.external) active = 'databases';
     if (active === 'databases' && !hasDatabases) active = fallback;
     if (active === 'snapshots' && !hasSnapshots) active = fallback;
     if (active === 'entities' && !hasEntities) active = fallback;
     if (active === 'env' && !hasEnv) active = fallback;
-    if (active === 'config' && !svc.tunable) active = fallback;
+    if (active === 'config' && (!svc.tunable || svc.external)) active = fallback;
     if (active === 'tools' && !hasTools) active = fallback;
     if (active === 'ports' && !hasPorts) active = fallback;
   });
+
+  // A stopped or sleeping service has no container to stream from, so the tab
+  // would only keep reconnecting. A worker keeps its journal, worth reading
+  // while it is down.
+  const logsIdle = $derived(!isServiceWorker(svc) && svc.status !== 'active');
 
   const logPath = $derived.by(() => {
     if (svc.queue_site) return `/api/queue/${svc.queue_site}/logs`;
@@ -102,13 +119,19 @@
   {#if active === 'databases'}
     <ServiceDatabasesTab {svc} />
   {:else if active === 'snapshots'}
-    <ServiceSnapshotsTab {svc} />
+    <ServiceSnapshotsTab {svc} site={routeSite} />
   {:else if active === 'entities'}
     <ServiceEntitiesTab {svc} />
   {:else if active === 'logs'}
-    {#key svc.name + ':' + logPath}
-      <LogViewer path={logPath} highlight={logHighlight} />
-    {/key}
+    {#if logsIdle}
+      <p class="p-3 sm:p-5 text-sm text-gray-500 dark:text-gray-400">
+        {svc.idle_suspended ? m.services_logsSleeping() : m.services_logsStopped()}
+      </p>
+    {:else}
+      {#key svc.name + ':' + logPath}
+        <LogViewer path={logPath} highlight={logHighlight} />
+      {/key}
+    {/if}
   {:else if active === 'env'}
     <ServiceEnvTab {svc} />
   {:else if active === 'config'}

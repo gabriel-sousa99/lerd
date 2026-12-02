@@ -14,7 +14,7 @@ lerd env
 1. **Creates the env file** from the framework's example file (e.g. `.env.example` for Laravel, `.env.dist` for Symfony) if no env file exists yet
 2. **Detects which services the project uses**: for Laravel, by inspecting env keys (`DB_CONNECTION`, `REDIS_HOST`, etc.); for other frameworks, using the service detection rules defined in the [framework definition](../usage/frameworks.md). Services listed in `.lerd.yaml` are also included even when the env file does not reference them yet
 3. **Writes lerd connection values** for each detected service (hosts, ports, credentials), preserving all comments and line order
-4. **Creates the project database** (and a `<name>_testing` database) inside the running service container; reports if they already exist
+4. **Creates the project database** (and a `<name>_testing` database, unless the project's PHPUnit config runs its tests on another database) inside the running service container; reports if they already exist
 5. **Starts any referenced service** that is not already running
 6. **Sets the app URL** (`APP_URL` for Laravel; the `url_key` defined in the framework for others) to the project's registered `.test` domain
 7. **Generates `APP_KEY`** if the key is missing or empty (Laravel only). Uses `php artisan key:generate` when `vendor/` is installed; on a fresh project before `composer install`, writes a random base64 key directly so post-install scripts can boot without a `MissingAppKeyException`
@@ -40,7 +40,9 @@ Services prefixed with `From .lerd.yaml` were not referenced in the env file but
 
 ## Automatic backup
 
-The first time `lerd env` modifies an existing env file that has not yet been touched by lerd, it saves a copy next to that file and adds the copy to `.gitignore` (if one exists). Once lerd has written its connection values, subsequent runs skip the backup entirely, so deleting it is safe and it will never be recreated.
+Lerd edits your project's env file: linking a site, the setup wizard and `lerd env` write the connection values of Lerd's services and the site URL into it, so values from Herd, Valet or another tool are replaced. Your original is saved first.
+
+The first time `lerd env` modifies an existing env file that has not yet been touched by lerd, it saves a copy next to that file and adds the copy to the repository's `.git/info/exclude`, so it stays out of `git status` without lerd touching your `.gitignore`. Once lerd has written its connection values, subsequent runs skip the backup entirely, so deleting it is safe and it will never be recreated. An env file that already contains the word `lerd` anywhere counts as touched and gets no copy.
 
 The backup is named after the file it copies, so it sits beside the configuration it belongs to whatever the framework reads:
 
@@ -53,7 +55,7 @@ The backup is named after the file it copies, so it sits beside the configuratio
 The backup lets you:
 - **See exactly what lerd changed**: diff `.env.before_lerd` against `.env`
 - **Restore the original** with `lerd env:restore` (see below)
-- **Preserve original Sail credentials**: `lerd import sail` reads S3 configuration from `.env.before_lerd` when it exists, so the original Sail MinIO bucket and endpoint are used even after lerd has overwritten `.env`
+- **Preserve original Sail credentials**: the [sail plugin](/usage/import-sail) reads Sail's settings from `.env.before_lerd` when it exists, so the original Sail MinIO bucket and endpoint are used even after lerd has overwritten `.env`
 
 Example output when the backup is created:
 
@@ -73,22 +75,28 @@ Done.
 lerd env:restore
 ```
 
-Copies the backup back over the file it was taken from, so a CakePHP project gets its `config/app_local.php` back and a Laravel one its `.env`. Useful when switching a project back to Laravel Sail or another local environment.
+Compares the env file with the backup and puts the old value back for every key the backup has. Keys added since, by you or by Lerd, stay. It works on the file the backup was taken from, so a CakePHP project gets its `config/app_local.php` back and a Laravel one its `.env`. Useful when switching a project back to Laravel Sail or another local environment.
 
-After restoring, run `lerd env` again to re-apply lerd connection values.
+Run it before uninstalling, since the command goes with Lerd; `lerd uninstall` also offers to do it for every linked site. Without Lerd, copy the file back yourself:
+
+```bash
+cp .env.before_lerd .env
+```
+
+A key the backup has goes back to its old value even if you changed it yourself since. The `cp` above is cruder: it replaces the whole file, so keys added since are lost. A missing env file is recreated from the backup, and a PHP file whose old value was an expression such as `env('DATABASE_URL')`, or a `null`, number or boolean that can't be put back as that type, is refused and left as it is, so copy that one by hand. To keep using Lerd after restoring, run `lerd env` again to re-apply lerd connection values.
 
 ---
 
 ## Personal overrides (`.env.lerd_override`)
 
-`lerd env` writes lerd's own defaults into `.env` (for example `DB_USERNAME=lerd`). When you want different values on your machine without hand-editing `.env` after every run, drop them into a personal `.env.lerd_override` file in the project root. It is plain dotenv syntax, it is never committed (lerd adds it to `.gitignore`), and every `KEY=VALUE` in it is layered on **last** when you run `lerd env`, winning over lerd's defaults and every computed value (`DB_DATABASE`, `APP_URL`, and so on).
+`lerd env` writes lerd's own defaults into `.env` (for example `DB_USERNAME=lerd`). When you want different values on your machine without hand-editing `.env` after every run, drop them into a personal `.env.lerd_override` file in the project root. It is plain dotenv syntax, it is never committed (lerd adds it to the repository's `.git/info/exclude`, never to your `.gitignore`), and every `KEY=VALUE` in it is layered on **last** when you run `lerd env`, winning over lerd's defaults and every computed value (`DB_DATABASE`, `APP_URL`, and so on).
 
 ```bash
 lerd env:override DB_USERNAME=postgres DB_PASSWORD=secret
 lerd env
 ```
 
-`lerd env:override` creates the file from a commented template (and gitignores it) on first run, and seeds any `KEY=VALUE` arguments you pass. Run it with no arguments to just scaffold the file, then edit it by hand. The file is the source of truth, so you can also create or edit `.env.lerd_override` directly (or in the dashboard's Env tab); whenever it is present, `lerd env` keeps it listed in `.gitignore`. Values are written into `.env` verbatim, so quote any value that needs it (spaces, `#`), e.g. `DB_PASSWORD="p@ss word"`. Because it is a partial overlay rather than a full env file, `lerd env:check` skips it.
+`lerd env:override` creates the file from a commented template (and excludes it from git) on first run, and seeds any `KEY=VALUE` arguments you pass. Run it with no arguments to just scaffold the file, then edit it by hand. The file is the source of truth, so you can also create or edit `.env.lerd_override` directly (or in the dashboard's Env tab); whenever it is present, `lerd env` keeps it listed in `.git/info/exclude`. A project that isn't a git checkout has nothing to exclude it from, so lerd leaves it alone. Values are written into `.env` verbatim, so quote any value that needs it (spaces, `#`), e.g. `DB_PASSWORD="p@ss word"`. Because it is a partial overlay rather than a full env file, `lerd env:check` skips it.
 
 ### Using your own service instead of lerd's container
 
@@ -107,6 +115,10 @@ LERD_EXTERNAL_SERVICES=postgres
 Use `host.containers.internal` for the host rather than `127.0.0.1`. The override is read inside the PHP-FPM container, where `127.0.0.1` is the container's own loopback, not your machine. lerd keeps a `host.containers.internal` entry in the container that resolves to the host. For MySQL use `DB_PORT=3306`.
 
 On macOS that is all it takes: the connection is delivered to the host's loopback, so a server bound to `127.0.0.1` with `'user'@'localhost'` grants accepts it unchanged. On Linux it arrives from a real, non-loopback address instead, so a distro package left at its defaults refuses it and the server needs to listen past loopback and grant from somewhere other than `localhost`. [Using a service you run on the host](../usage/services.md#using-a-service-you-run-on-the-host) has the per-platform detail.
+
+The file is personal to the checkout it sits in, so a worktree does not get a copy. A worktree still on the database server its parent marks external stays there when `lerd env` runs inside it: it takes the connection values from the parent's file, and its own database name when it has an isolated one. Nothing else in the parent's file reaches it, and a `.env.lerd_override` of the worktree's own replaces all of this.
+
+A site that chose an [external database server](../usage/services.md#adding-an-external-database-server) with `lerd db:use` takes its connection from that server, so `lerd env` ignores the host, port, user and password in this file and says so. `DB_DATABASE` and every other key still apply.
 
 The value is comma or space separated, so `LERD_EXTERNAL_SERVICES=postgres, redis` opts both out. The reserved key is consumed by lerd and is never written into `.env`. The [site doctor](/features/web-ui) reads it too: a service you run yourself is never reported as missing, and never offered for install, however loudly your project declares it.
 
@@ -147,7 +159,27 @@ The endpoint is loopback only, the same gate that protects the env reader and `t
 
 Running `lerd env` on a project that already has a `.env` is safe; it only updates connection-related keys and leaves everything else untouched.
 
+The updated file is written beside the old one and swapped in whole, so two writes at once, such as adding a service from the dashboard while lerd wires the same service from `.lerd.yaml`, never read a half-written file, so neither can wipe the rest of your env. A symlinked `.env` stays a link. An env file lerd creates is written in place and gets your umask.
+
 ---
+
+## Services added by a pull
+
+When `.lerd.yaml` changes on disk, for example after `git pull` or a branch switch brings in a new service, lerd installs and starts that service and runs `lerd env` for the site, so the env points at it straight away. It acts on the same finding as the doctor's Service Wiring check, and only for services lerd has not wired into the site before. That run rewrites the connection keys of every service the project uses, except a database connection that [is not lerd's](#runs-lerd-starts-itself), so keep any other value you want to hold in [`.env.lerd_override`](#personal-overrides-envlerd_override). A service that fails to start is tried again on a later change after five minutes; a database or bucket that could not be created is reported by `lerd site:doctor` instead, since by then the env may hold your own edits. A new inline `custom:` service is not started this way, since its image and command come from the repository: run `lerd link` in the project to review and install it.
+
+---
+
+## Runs lerd starts itself
+
+Some changes make lerd run `lerd env` for you: `lerd php:runtime`, moving one site between runtimes, `lerd service port`, `lerd service domain`, unpausing a host-proxy or native site, and [a pull that adds services](#services-added-by-a-pull). Those runs leave a database connection alone when it points at a server that is not lerd's, and name the sites they kept. Everything else in the env still follows the change. Worktrees answer for themselves: one on its own server keeps it, and one on lerd's follows even when its parent is kept. `lerd php:runtime` and `lerd service port` also name the sites they are about to rewrite before touching any.
+
+A host other than `lerd-*` counts as someone else's server. On `127.0.0.1` the login decides: the user and password lerd writes mean lerd's own service, whatever port it was on, and any other login means another server on your machine, such as DBngin. A login you set in [`.env.lerd_override`](#personal-overrides-envlerd_override) counts as lerd's too, unless that file also names the host or marks the database external.
+
+On lerd's own servers these runs only move the address. The database keeps the name the env gives it, and a site on `127.0.0.1` stays on the lerd service whose published port it names, such as `mariadb-10-11` on 3307, rather than falling back to the framework's default database. The driver stays too, so a site on `DB_CONNECTION=mariadb` is not switched to `mysql`.
+
+A database you pick in `.lerd.yaml` still wins over the one the env names, so `lerd db:use` onto another server ends there.
+
+Running `lerd env` yourself still points the site at lerd. To keep another server for good, add it with [`lerd service external`](../usage/services.md#adding-an-external-database-server) or use [`LERD_EXTERNAL_SERVICES`](#using-your-own-service-instead-of-lerd-s-container).
 
 ## Checking for drift
 

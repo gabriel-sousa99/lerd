@@ -32,8 +32,14 @@ func RegisterPackageFetchHook(fn PackageFetchFunc) {
 // exist sixteen times over. A project that requires the package gets these
 // merged onto whatever framework definition it resolved.
 type FrameworkPackage struct {
-	// Package is the composer package this file speaks for (vendor/name).
+	// Package is the package this file speaks for: vendor/name for composer,
+	// [@scope/]name for npm.
 	Package string `yaml:"package"`
+	// Type is composer, the default, or npm.
+	Type string `yaml:"type,omitempty"`
+	// Browser is what the package's frontend library reports through DOM
+	// events, for browser logs.
+	Browser *PackageBrowser `yaml:"browser,omitempty"`
 	// Version is the package's own major this file targets. A package whose
 	// declarations have not changed across its majors publishes one unversioned
 	// file and leaves this empty; one whose command moved in a major publishes a
@@ -59,6 +65,16 @@ type FrameworkPackage struct {
 	HostBinaries []string            `yaml:"host_binaries,omitempty"`
 	Setup        []FrameworkSetupCmd `yaml:"setup,omitempty"`
 	Doctor       *FrameworkDoctor    `yaml:"doctor,omitempty"`
+	// SuggestServices are service presets a project requiring this package
+	// uses, ticked in the setup wizard.
+	SuggestServices []ServiceSuggestion `yaml:"suggest_services,omitempty"`
+	// Devtools declares the capture seams this package brings. They belong to
+	// the package rather than to any framework: the class a seam names ships
+	// with the package, so a project on any framework that requires it gets the
+	// same capture.
+	Devtools *FrameworkDevtools `yaml:"devtools,omitempty"`
+	// Test is how the package runs a project's tests.
+	Test *TestRunner `yaml:"test,omitempty"`
 	// Removes takes entries away from the resolved framework, for a major of the
 	// package that dropped a command or a worker. Declaring an entry is how a
 	// package replaces one, and this is how it deletes one, which it cannot do by
@@ -102,9 +118,9 @@ type FrameworkPackageRemoves struct {
 // of its majors. Min and Max are inclusive and either may be omitted for an
 // open end, the same shape a framework's PHP range uses.
 type FrameworkPackageScope struct {
-	Name string `yaml:"name"`
-	Min  string `yaml:"min,omitempty"`
-	Max  string `yaml:"max,omitempty"`
+	Name string `yaml:"name" json:"name"`
+	Min  string `yaml:"min,omitempty" json:"min,omitempty"`
+	Max  string `yaml:"max,omitempty" json:"max,omitempty"`
 }
 
 // AppliesTo reports whether the package's declarations belong on fw.
@@ -246,6 +262,15 @@ func applyPackage(fw *Framework, pkg *FrameworkPackage) {
 			fw.Doctor.Checks = upsertDoctorCheck(fw.Doctor.Checks, check)
 		}
 	}
+	// Kept whole and in order: which one the package puts forward depends on
+	// what this machine runs, so PickPackageSuggestions narrows them at use.
+	for _, sg := range pkg.SuggestServices {
+		if sg.Name == "" {
+			continue
+		}
+		sg.Package = pkg.Package
+		fw.PackageServices = append(fw.PackageServices, sg)
+	}
 	applyPackageRemovals(fw, pkg.Removes)
 }
 
@@ -308,15 +333,23 @@ func upsertDoctorCheck(checks []DoctorCheck, check DoctorCheck) []DoctorCheck {
 // refused rather than written outside the packages directory.
 var composerPackageName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$`)
 
-// PackageSlug is a composer package as one file name, vendor and package joined
-// by the dash they are already made of. Empty when the name is not one composer
-// could publish, which is what keeps a name read out of the remote index from
-// naming a path of its own.
+// npmPackageName is the npm counterpart: an optional @scope/ and a name, so it
+// never holds the slash a composer name always does outside a scope.
+var npmPackageName = regexp.MustCompile(`^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$`)
+
+// PackageSlug is a package as one file name: a composer package's vendor and
+// name joined by a dash, an npm package's behind npm- with its scope's @
+// dropped, so the two can never name the same file. Empty when the name is
+// neither, which keeps a name read out of the remote index from naming a path
+// of its own.
 func PackageSlug(name string) string {
-	if !composerPackageName.MatchString(name) {
-		return ""
+	switch {
+	case composerPackageName.MatchString(name):
+		return strings.ReplaceAll(name, "/", "-")
+	case npmPackageName.MatchString(name):
+		return "npm-" + strings.ReplaceAll(strings.TrimPrefix(name, "@"), "/", "-")
 	}
-	return strings.ReplaceAll(name, "/", "-")
+	return ""
 }
 
 // StorePackageFile returns the local cache path for a package definition, or
@@ -395,15 +428,14 @@ func loadStorePackage(name, version string) *FrameworkPackage {
 }
 
 func loadPackageYAML(path string) *FrameworkPackage {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
-	var pkg FrameworkPackage
-	if yaml.Unmarshal(data, &pkg) != nil || pkg.Package == "" {
-		return nil
-	}
-	return &pkg
+	pkg, _ := loadStoreFile(path, func(data []byte) (*FrameworkPackage, bool) {
+		var pkg FrameworkPackage
+		if yaml.Unmarshal(data, &pkg) != nil || pkg.Package == "" {
+			return nil, false
+		}
+		return &pkg, true
+	})
+	return pkg
 }
 
 // SaveStorePackage caches a fetched package definition.
@@ -478,5 +510,21 @@ func ListStorePackages(projectDir string) []StorePackageInfo {
 		}
 		return out[i].Name < out[j].Name
 	})
+	return out
+}
+
+// PackageDevtools returns the devtools declaration of every package the store
+// publishes and this machine has cached. The seam file is written from the
+// union rather than from one project's resolved layer: a seam names a class
+// that exists only where its package is installed, so a line for a package this
+// machine happens not to run can never fire.
+func PackageDevtools() []*FrameworkDevtools {
+	var out []*FrameworkDevtools
+	for _, entry := range cachedStorePackages() {
+		pkg := loadPackageYAML(StorePackageFile(entry.Name, pickPackageVersion("", entry)))
+		if pkg != nil && pkg.Devtools != nil {
+			out = append(out, pkg.Devtools)
+		}
+	}
 	return out
 }

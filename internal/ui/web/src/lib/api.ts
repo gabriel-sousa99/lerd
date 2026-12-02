@@ -1,5 +1,7 @@
 // Windows localhost forwarding can select an unreachable IPv6 listener in WSL.
 // Keep the dashboard API on explicit IPv4 loopback, separate from nginx.
+import { m } from '../paraglide/messages.js';
+
 export const apiBase =
   typeof location !== 'undefined' && location.hostname === 'lerd.localhost'
     ? 'http://127.0.0.1:7073'
@@ -37,6 +39,22 @@ export async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+// sharing holds the reads sharedJson has on their way.
+const sharing = new Map<string, Promise<unknown>>();
+
+// sharedJson is apiJson for what several stores load at the same moment on
+// start (settings, status, icons): callers that ask while a read of the path is
+// on its way share it. Nothing is kept once it lands, and each caller gets its
+// own copy, so one store changing its answer never reaches another.
+export async function sharedJson<T>(path: string): Promise<T> {
+  let pending = sharing.get(path);
+  if (!pending) {
+    pending = apiJson(path).finally(() => sharing.delete(path));
+    sharing.set(path, pending);
+  }
+  return structuredClone(await pending) as T;
+}
+
 /**
  * Decode a response that handlers sometimes return as JSON envelopes and
  * sometimes as plain-text error bodies (via http.Error). Returns the parsed
@@ -69,4 +87,31 @@ export function wsUrl(path: string): string {
   const u = new URL(apiUrl(path), location.href);
   u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
   return u.toString();
+}
+
+export interface ActionResult {
+  ok: boolean;
+  error?: string;
+  message?: string;
+}
+
+// sendAction calls an action endpoint, with body as JSON when given, and folds a
+// network failure into the same { ok, error } shape the endpoint answers with.
+export async function sendAction(path: string, method: 'POST' | 'PUT', body?: unknown): Promise<ActionResult> {
+  try {
+    const init: RequestInit = { method };
+    if (body !== undefined) {
+      init.headers = { 'Content-Type': 'application/json' };
+      init.body = JSON.stringify(body);
+    }
+    const res = await apiFetch(path, init);
+    const data = (await res.json()) as ActionResult;
+    return { ok: Boolean(data.ok), error: data.error, message: data.message };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : m.common_requestFailed() };
+  }
+}
+
+export function postAction(path: string, body?: unknown): Promise<ActionResult> {
+  return sendAction(path, 'POST', body);
 }

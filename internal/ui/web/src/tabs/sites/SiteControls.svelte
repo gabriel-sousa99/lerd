@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { scrollbarInPadding } from '$lib/scrollbarInPadding';
   import Toggle from '$components/Toggle.svelte';
   import {
     type Site,
@@ -34,7 +35,6 @@
   import SiteDoctorModal from './SiteDoctorModal.svelte';
   import Dropdown from '$components/Dropdown.svelte';
   import ToggleButton from '$components/ToggleButton.svelte';
-  import { tooltip } from '$lib/tooltip';
   import { openErrorModal } from '$stores/modals';
   import { m } from '../../paraglide/messages.js';
 
@@ -94,7 +94,7 @@
       : [])
   ]);
   const nodeValue = $derived(usingBun ? 'bun' : effectiveNode);
-  const dbCapable = $derived((site.services || []).some((s) => /^(mysql|mariadb|postgres)/.test(s)));
+  const dbCapable = $derived(Boolean(site.external_db) || (site.services || []).some((s) => /^(mysql|mariadb|postgres)/.test(s)));
   const dbIsolated = $derived(Boolean(activeWorktree?.db_isolated));
   let dbBusy = $state(false);
   let isolateModalOpen = $state(false);
@@ -317,7 +317,15 @@
 
 <div class="shrink-0">
   <div class="flex items-center gap-3">
-  <div class="flex items-center gap-3 overflow-x-auto flex-1 min-w-0">
+  <div class="flex items-center gap-3 overflow-x-auto scrollbar-autohide pb-1.5 flex-1 min-w-0" use:scrollbarInPadding={'x'}>
+    {#if site.container_build_failed}
+      <span
+        title={m.sites_controls_buildFailedHint()}
+        class="shrink-0 text-xs text-amber-600 dark:text-amber-400 border border-amber-200 dark:border-amber-500/30 rounded-sm px-2 py-1"
+      >
+        {m.sites_controls_buildFailedBadge()}
+      </span>
+    {/if}
     {#if site.custom_container}
       <span class="text-xs text-violet-500 dark:text-violet-400 border border-violet-200 dark:border-violet-500/30 rounded-sm px-2 py-1">
         {(site.container_image || 'container') + ' :' + site.container_port}
@@ -383,7 +391,7 @@
       {@const wtWorkers = activeWorktree?.framework_workers || []}
       {#if wtWorkers.length === 0}
         <span
-          class="text-[11px] text-gray-400 dark:text-gray-500 italic"
+          class="text-[11px] text-gray-500 dark:text-gray-400 italic"
           title={m.sites_controls_workersFromMainTitle()}
         >
           {m.sites_controls_workersFromMain()}
@@ -468,8 +476,10 @@
           asleep={asleepWorkers.has('stripe')}
           loading={isPending('stripe')}
           webhookPath={site.stripe_webhook_path}
+          secretEnvKey={site.stripe_secret_env_key}
+          projectName={site.stripe_project_name}
           onToggle={() => transition('stripe', !site.stripe_running, () => toggleStripe(site))}
-          onSaveConfig={(path) => setStripeConfig(site, path)}
+          onSaveConfig={(path, key, project) => setStripeConfig(site, path, key, project)}
           onLogs={logsFor('stripe')}
         />
       {/if}
@@ -500,14 +510,12 @@
       {/each}
     {/if}
 
-    <div class="flex-grow-1"></div>
-
+    <div class="ml-auto flex items-center gap-3 shrink-0">
     {#if canDoctor}
       <button
               type="button"
               onclick={() => (doctorOpen = true)}
               class="shrink-0 inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border border-gray-200 dark:border-lerd-border bg-white dark:bg-lerd-card hover:border-lerd-red hover:text-lerd-red transition-colors text-xs font-medium text-gray-700 dark:text-gray-200"
-              use:tooltip={m.sites_doctor_title()}
               aria-label={m.sites_doctor_button()}
       >
         <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -520,6 +528,7 @@
     {/if}
 
     <CommandsDropdown domain={site.domain} branch={activeWorktreeBranch} />
+    </div>
   </div>
   </div>
 </div>

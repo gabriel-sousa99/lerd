@@ -60,95 +60,153 @@ static const char *lerd_asset(char *buf, size_t len, const char *name)
 
 /* ── transport ──────────────────────────────────────────────────────────── */
 
-/* lerd_send writes one NDJSON line to the configured socket and closes it.
- * Fire-and-forget with a 50ms connect budget; any error is swallowed so a
- * down or slow lerd-ui never disturbs the request. */
+/* macOS has no MSG_NOSIGNAL; the native build sets SO_NOSIGPIPE instead. */
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+static void lerd_nosigpipe(int fd)
+{
+#ifdef SO_NOSIGPIPE
+	int on = 1;
+	setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#else
+	(void)fd;
+#endif
+}
+
+/* lerd_connect opens a non-blocking socket to host, or returns -1, so a
+ * down lerd-ui never disturbs the request. */
+static int lerd_connect(const char *host)
+{
+	int fd = -1;
+	if (strncmp(host, "unix://", 7) == 0) {
+		const char *path = host + 7;
+		struct sockaddr_un sa;
+		if (strlen(path) >= sizeof(sa.sun_path)) {
+			return -1;
+		}
+		fd = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (fd < 0) {
+			return -1;
+		}
+		memset(&sa, 0, sizeof(sa));
+		sa.sun_family = AF_UNIX;
+		strncpy(sa.sun_path, path, sizeof(sa.sun_path) - 1);
+		fcntl(fd, F_SETFL, O_NONBLOCK);
+		lerd_nosigpipe(fd);
+		if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 && errno != EINPROGRESS) {
+			close(fd);
+			return -1;
+		}
+		return fd;
+	}
+	/* tcp://host:port (used on macOS where the unix socket can't cross
+	 * the podman-machine boundary). */
+	const char *hp = host;
+	if (strncmp(host, "tcp://", 6) == 0) {
+		hp = host + 6;
+	}
+	char hbuf[256];
+	strncpy(hbuf, hp, sizeof(hbuf) - 1);
+	hbuf[sizeof(hbuf) - 1] = '\0';
+	char *colon = strrchr(hbuf, ':');
+	if (!colon) {
+		return -1;
+	}
+	*colon = '\0';
+	if (atoi(colon + 1) <= 0) {
+		return -1;
+	}
+	struct addrinfo hints, *res = NULL;
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	if (getaddrinfo(hbuf, colon + 1, &hints, &res) != 0 || !res) {
+		return -1;
+	}
+	fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+	if (fd >= 0) {
+		fcntl(fd, F_SETFL, O_NONBLOCK);
+		lerd_nosigpipe(fd);
+		if (connect(fd, res->ai_addr, res->ai_addrlen) != 0 && errno != EINPROGRESS) {
+			close(fd);
+			fd = -1;
+		}
+	}
+	freeaddrinfo(res);
+	return fd;
+}
+
+/* lerd_write_line sends line and its newline within 50ms and reports whether
+ * all of it went. A socket lerd-ui closed must fail here, not SIGPIPE PHP. */
+static int lerd_write_line(int fd, const char *line, size_t len)
+{
+	struct pollfd pfd;
+	pfd.fd = fd;
+	pfd.events = POLLOUT;
+	if (poll(&pfd, 1, 50) <= 0 || !(pfd.revents & POLLOUT) || (pfd.revents & (POLLERR | POLLHUP))) {
+		return 0;
+	}
+	size_t off = 0;
+	while (off < len) {
+		ssize_t n = send(fd, line + off, len - off, MSG_NOSIGNAL);
+		if (n <= 0) {
+			return 0;
+		}
+		off += (size_t)n;
+	}
+	return send(fd, "\n", 1, MSG_NOSIGNAL) == 1;
+}
+
+/* lerd_peer_gone reports whether lerd-ui closed fd, which it does once the
+ * socket has been idle a while, as between a queue worker's jobs. */
+static int lerd_peer_gone(int fd)
+{
+	struct pollfd pfd;
+	pfd.fd = fd;
+	pfd.events = POLLIN;
+	return poll(&pfd, 1, 0) != 0;
+}
+
+static void lerd_disconnect(void)
+{
+	if (LERD_G(fd) >= 0) {
+		close(LERD_G(fd));
+		LERD_G(fd) = -1;
+	}
+}
+
+/* lerd_send writes one NDJSON line on the worker's connection, opened on
+ * first use. A broken write closes it, or the next line would land mid-line,
+ * and the event is retried once on a fresh connection. */
 static void lerd_send(const char *line, size_t len)
 {
 	const char *host = LERD_G(host);
 	if (!host || !host[0]) {
 		return;
 	}
-
-	int fd = -1;
-	if (strncmp(host, "unix://", 7) == 0) {
-		const char *path = host + 7;
-		struct sockaddr_un sa;
-		if (strlen(path) >= sizeof(sa.sun_path)) {
-			return;
-		}
-		fd = socket(AF_UNIX, SOCK_STREAM, 0);
-		if (fd < 0) {
-			return;
-		}
-		memset(&sa, 0, sizeof(sa));
-		sa.sun_family = AF_UNIX;
-		strncpy(sa.sun_path, path, sizeof(sa.sun_path) - 1);
-		fcntl(fd, F_SETFL, O_NONBLOCK);
-		if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 && errno != EINPROGRESS) {
-			close(fd);
-			return;
-		}
-	} else {
-		/* tcp://host:port (used on macOS where the unix socket can't cross
-		 * the podman-machine boundary). */
-		const char *hp = host;
-		if (strncmp(host, "tcp://", 6) == 0) {
-			hp = host + 6;
-		}
-		char hbuf[256];
-		strncpy(hbuf, hp, sizeof(hbuf) - 1);
-		hbuf[sizeof(hbuf) - 1] = '\0';
-		char *colon = strrchr(hbuf, ':');
-		if (!colon) {
-			return;
-		}
-		*colon = '\0';
-		int port = atoi(colon + 1);
-		if (port <= 0) {
-			return;
-		}
-		struct addrinfo hints, *res = NULL;
-		memset(&hints, 0, sizeof(hints));
-		hints.ai_family = AF_UNSPEC;
-		hints.ai_socktype = SOCK_STREAM;
-		if (getaddrinfo(hbuf, colon + 1, &hints, &res) != 0 || !res) {
-			return;
-		}
-		fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-		if (fd < 0) {
-			freeaddrinfo(res);
-			return;
-		}
-		fcntl(fd, F_SETFL, O_NONBLOCK);
-		if (connect(fd, res->ai_addr, res->ai_addrlen) != 0 && errno != EINPROGRESS) {
-			freeaddrinfo(res);
-			close(fd);
-			return;
-		}
-		freeaddrinfo(res);
+	/* A forked child shares the parent's socket; writing to it would
+	 * interleave both processes' lines, so the child opens its own. */
+	if (LERD_G(fd) >= 0 && (LERD_G(fd_pid) != getpid() || lerd_peer_gone(LERD_G(fd)))) {
+		lerd_disconnect();
 	}
-
-	struct pollfd pfd;
-	pfd.fd = fd;
-	pfd.events = POLLOUT;
-	if (poll(&pfd, 1, 50) <= 0 || !(pfd.revents & POLLOUT)) {
-		close(fd);
-		return;
-	}
-
-	size_t off = 0;
-	while (off < len) {
-		ssize_t n = write(fd, line + off, len - off);
-		if (n <= 0) {
-			break;
+	for (int attempt = 0; attempt < 2; attempt++) {
+		int fresh = LERD_G(fd) < 0;
+		if (fresh) {
+			if ((LERD_G(fd) = lerd_connect(host)) < 0) {
+				return;
+			}
+			LERD_G(fd_pid) = getpid();
 		}
-		off += (size_t)n;
+		if (lerd_write_line(LERD_G(fd), line, len)) {
+			return;
+		}
+		lerd_disconnect();
+		if (fresh) {
+			return;
+		}
 	}
-	if (off >= len) {
-		(void)write(fd, "\n", 1);
-	}
-	close(fd);
 }
 
 /* ── helpers ────────────────────────────────────────────────────────────── */
@@ -965,8 +1023,9 @@ static void lerd_job_end(zend_execute_data *execute_data, zval *retval)
  * the ini next to it.
  *
  * Line format: kind|match|target|method|name, where match is class, implements
- * or extends. The name expression is passed through to the collector, which is
- * where the extraction vocabulary lives. */
+ * or extends. The kind is not read here: every seam is observed the same way
+ * and the collector decides what the call means, which is also where the name
+ * expression is resolved and where the extraction vocabulary lives. */
 #define LERD_MAX_SEAMS 64
 #define LERD_SEAMS_NAME "devtools-seams.conf"
 
@@ -1010,7 +1069,7 @@ static void load_seams(void)
 		}
 		char kind[16], match[16];
 		const char *p = copy_field(line, kind, sizeof(kind));
-		if (!p || strcmp(kind, "job") != 0) {
+		if (!p || kind[0] == '\0') {
 			continue;
 		}
 		p = copy_field(p, match, sizeof(match));
@@ -1126,6 +1185,178 @@ static void lerd_seam_end(zend_execute_data *execute_data, zval *retval)
 	}
 }
 
+/* lerd_http_wanted gates the outgoing HTTP seams. They stay on in Laravel too:
+ * the adapter only sees its own Http client, and most SDKs bring their own. */
+static zend_bool lerd_http_wanted(void)
+{
+	return LERD_G(active) && (!lerd_is_worker || LERD_G(capture_workers));
+}
+
+/* lerd_curl_handle_call hands a curl handle seam its first argument, plus the
+ * second or the return value where the collector needs one. */
+static void lerd_curl_handle_call(zend_execute_data *execute_data, const char *fn, size_t fn_len, zval *extra)
+{
+	if (!lerd_http_wanted() || ZEND_CALL_NUM_ARGS(execute_data) < 1) {
+		return;
+	}
+	zval *ch = ZEND_CALL_ARG(execute_data, 1);
+	if (!ch || Z_TYPE_P(ch) != IS_OBJECT) {
+		return;
+	}
+	zval args[2];
+	ZVAL_COPY(&args[0], ch);
+	if (extra) {
+		ZVAL_COPY(&args[1], extra);
+	}
+	lerd_call_collector(fn, fn_len, args, extra ? 2 : 1);
+}
+
+#define LERD_CURL_CALL(fn, extra) \
+	lerd_curl_handle_call(execute_data, (fn), sizeof(fn) - 1, (extra))
+
+/* The libcurl option numbers the collector reads, fixed by curl's ABI. Every
+ * other curl_setopt call is skipped here so a request's dozen options do not
+ * each cost a PHP call. */
+static zend_bool lerd_curl_opt_wanted(zend_long opt)
+{
+	switch (opt) {
+	case 10015: /* CURLOPT_POSTFIELDS */
+	case 20011: /* CURLOPT_WRITEFUNCTION */
+	case 20079: /* CURLOPT_HEADERFUNCTION */
+	case 19913: /* CURLOPT_RETURNTRANSFER, PHP's own */
+	case 10001: /* CURLOPT_FILE */
+	case 10029: /* CURLOPT_WRITEHEADER */
+		return 1;
+	}
+	return 0;
+}
+
+static void lerd_curl_setopt_end(zend_execute_data *execute_data, zval *retval)
+{
+	(void)retval;
+	if (!lerd_http_wanted() || ZEND_CALL_NUM_ARGS(execute_data) < 3) {
+		return;
+	}
+	zval *ch = ZEND_CALL_ARG(execute_data, 1);
+	zval *opt = ZEND_CALL_ARG(execute_data, 2);
+	zval *value = ZEND_CALL_ARG(execute_data, 3);
+	if (!ch || Z_TYPE_P(ch) != IS_OBJECT || !opt || Z_TYPE_P(opt) != IS_LONG || !lerd_curl_opt_wanted(Z_LVAL_P(opt))) {
+		return;
+	}
+	zval args[3];
+	ZVAL_COPY(&args[0], ch);
+	ZVAL_COPY(&args[1], opt);
+	ZVAL_COPY(&args[2], value);
+	LERD_CALL_COLLECTOR("Lerd\\Collector\\curl_opt", args, 3);
+}
+
+static void lerd_curl_setopt_array_end(zend_execute_data *execute_data, zval *retval)
+{
+	(void)retval;
+	LERD_CURL_CALL("Lerd\\Collector\\curl_opts", ZEND_CALL_NUM_ARGS(execute_data) >= 2 ? ZEND_CALL_ARG(execute_data, 2) : NULL);
+}
+
+static void lerd_curl_reset_end(zend_execute_data *execute_data, zval *retval)
+{
+	(void)retval;
+	LERD_CURL_CALL("Lerd\\Collector\\curl_forget", NULL);
+}
+
+static void lerd_curl_copy_end(zend_execute_data *execute_data, zval *retval)
+{
+	if (retval && Z_TYPE_P(retval) == IS_OBJECT) {
+		LERD_CURL_CALL("Lerd\\Collector\\curl_copied", retval);
+	}
+}
+
+static void lerd_curl_exec_begin(zend_execute_data *execute_data)
+{
+	LERD_CURL_CALL("Lerd\\Collector\\curl_begin", NULL);
+}
+
+/* lerd_curl_multi_add_begin readies a handle the way curl_exec's begin does;
+ * the handle is curl_multi_add_handle's second argument. */
+static void lerd_curl_multi_add_begin(zend_execute_data *execute_data)
+{
+	if (!lerd_http_wanted() || ZEND_CALL_NUM_ARGS(execute_data) < 2) {
+		return;
+	}
+	zval *ch = ZEND_CALL_ARG(execute_data, 2);
+	if (!ch || Z_TYPE_P(ch) != IS_OBJECT) {
+		return;
+	}
+	zval args[1];
+	ZVAL_COPY(&args[0], ch);
+	LERD_CALL_COLLECTOR("Lerd\\Collector\\curl_begin", args, 1);
+}
+
+/* lerd_curl_exec_end reports one finished curl_exec. The collector reads the
+ * method, url, status and timing off the handle, and the body off the return
+ * value when the client asked curl to return it. */
+static void lerd_curl_exec_end(zend_execute_data *execute_data, zval *retval)
+{
+	if (!lerd_http_wanted() || ZEND_CALL_NUM_ARGS(execute_data) < 1) {
+		return;
+	}
+	zval *ch = ZEND_CALL_ARG(execute_data, 1);
+	if (!ch || Z_TYPE_P(ch) != IS_OBJECT) {
+		return;
+	}
+	zval args[3];
+	ZVAL_COPY(&args[0], ch);
+	ZVAL_NULL(&args[1]);
+	if (retval) {
+		ZVAL_COPY(&args[2], retval);
+	} else {
+		ZVAL_NULL(&args[2]);
+	}
+	LERD_CALL_COLLECTOR("Lerd\\Collector\\curl", args, 3);
+}
+
+/* lerd_curl_multi_end reports the transfer a curl_multi_info_read returned.
+ * Every multi client collects finished handles through it, so each transfer
+ * passes here exactly once. */
+static void lerd_curl_multi_end(zend_execute_data *execute_data, zval *retval)
+{
+	(void)execute_data;
+	if (!lerd_http_wanted() || !retval || Z_TYPE_P(retval) != IS_ARRAY) {
+		return;
+	}
+	zval args[1];
+	ZVAL_COPY(&args[0], retval);
+	LERD_CALL_COLLECTOR("Lerd\\Collector\\curl_multi_done", args, 1);
+}
+
+/* lerd_stream_end reports a file_get_contents or fopen of an http(s) url. */
+static void lerd_stream_end(zend_execute_data *execute_data, zval *retval)
+{
+	uint32_t n = ZEND_CALL_NUM_ARGS(execute_data);
+	if (!lerd_http_wanted() || n < 1) {
+		return;
+	}
+	zval *url = ZEND_CALL_ARG(execute_data, 1);
+	if (!url || Z_TYPE_P(url) != IS_STRING || strncasecmp(Z_STRVAL_P(url), "http", 4) != 0) {
+		return;
+	}
+	/* The context is file_get_contents' third argument and fopen's fourth. */
+	uint32_t at = zend_string_equals_literal_ci(execute_data->func->common.function_name, "fopen") ? 4 : 3;
+	zval *ctx = n >= at ? ZEND_CALL_ARG(execute_data, at) : NULL;
+	zval args[3];
+	ZVAL_COPY(&args[0], url);
+	if (ctx && Z_TYPE_P(ctx) != IS_UNDEF) {
+		ZVAL_COPY(&args[1], ctx);
+	} else {
+		ZVAL_NULL(&args[1]);
+	}
+	if (retval) {
+		ZVAL_COPY(&args[2], retval);
+	} else {
+		ZVAL_FALSE(&args[2]);
+	}
+	LERD_CALL_COLLECTOR("Lerd\\Collector\\stream", args, 3);
+}
+
+#if PHP_VERSION_ID < 80200
 /* lerd_http_begin captures one outgoing Symfony HttpClient request. We hook the
  * begin (not the end) because request() rewrites its own $url argument via
  * prepareRequest(); at begin the original method and url are still intact. */
@@ -1147,12 +1378,42 @@ static void lerd_http_begin(zend_execute_data *execute_data)
 	ZVAL_COPY(&args[1], url);
 	LERD_CALL_COLLECTOR("Lerd\\Collector\\http", args, 2);
 }
+#endif
 
 static zend_observer_fcall_handlers lerd_observer_init(zend_execute_data *execute_data)
 {
 	zend_observer_fcall_handlers h = {NULL, NULL};
 	zend_function *fn = execute_data ? execute_data->func : NULL;
-	if (!fn || !fn->common.function_name || !fn->common.scope) {
+	if (!fn || !fn->common.function_name) {
+		return h;
+	}
+	/* Agnostic outgoing HTTP: every PHP client ends in curl or the http stream
+	 * wrapper, so these few built-ins see each request once, whatever library
+	 * (Guzzle, Symfony HttpClient, an SDK) made it. */
+	if (!fn->common.scope && fn->type == ZEND_INTERNAL_FUNCTION) {
+		zend_string *name = fn->common.function_name;
+		if (zend_string_equals_literal_ci(name, "curl_exec")) {
+			h.begin = lerd_curl_exec_begin;
+			h.end = lerd_curl_exec_end;
+		} else if (zend_string_equals_literal_ci(name, "curl_multi_add_handle")) {
+			h.begin = lerd_curl_multi_add_begin;
+		} else if (zend_string_equals_literal_ci(name, "curl_setopt")) {
+			h.end = lerd_curl_setopt_end;
+		} else if (zend_string_equals_literal_ci(name, "curl_setopt_array")) {
+			h.end = lerd_curl_setopt_array_end;
+		} else if (zend_string_equals_literal_ci(name, "curl_reset")) {
+			h.end = lerd_curl_reset_end;
+		} else if (zend_string_equals_literal_ci(name, "curl_copy_handle")) {
+			h.end = lerd_curl_copy_end;
+		} else if (zend_string_equals_literal_ci(name, "curl_multi_info_read")) {
+			h.end = lerd_curl_multi_end;
+		} else if (zend_string_equals_literal_ci(name, "file_get_contents") ||
+				   zend_string_equals_literal_ci(name, "fopen")) {
+			h.end = lerd_stream_end;
+		}
+		return h;
+	}
+	if (!fn->common.scope) {
 		return h;
 	}
 	const char *fname = ZSTR_VAL(fn->common.function_name);
@@ -1198,15 +1459,16 @@ static zend_observer_fcall_handlers lerd_observer_init(zend_execute_data *execut
 		h.end = lerd_job_end;
 		return h;
 	}
-	/* Agnostic outgoing HTTP: the default Symfony HttpClient factory yields one
-	 * of these two concrete clients; decorators (traceable, retryable, scoping)
-	 * delegate down to them, so the real request is seen once. */
+#if PHP_VERSION_ID < 80200
+	/* Below 8.2 observers miss the curl seam, so Symfony HttpClient keeps its
+	 * own: the default factory yields one of these two concrete clients. */
 	if ((strcasecmp(ZSTR_VAL(scope->name), "Symfony\\Component\\HttpClient\\CurlHttpClient") == 0 ||
 		 strcasecmp(ZSTR_VAL(scope->name), "Symfony\\Component\\HttpClient\\NativeHttpClient") == 0) &&
 		strcasecmp(fname, "request") == 0) {
 		h.begin = lerd_http_begin;
 		return h;
 	}
+#endif
 	zend_bool match =
 		(zend_string_equals_literal_ci(scope->name, "PDOStatement") && strcasecmp(fname, "execute") == 0) ||
 		(zend_string_equals_literal_ci(scope->name, "PDO") &&
@@ -1237,6 +1499,7 @@ static PHP_GINIT_FUNCTION(lerd_devtools)
 	ZEND_TSRMLS_CACHE_UPDATE();
 #endif
 	memset(lerd_devtools_globals, 0, sizeof(*lerd_devtools_globals));
+	lerd_devtools_globals->fd = -1;
 }
 
 PHP_MINIT_FUNCTION(lerd_devtools)
@@ -1309,6 +1572,12 @@ PHP_RINIT_FUNCTION(lerd_devtools)
 		zend_register_bool_constant("LERD_DEVTOOLS_JOBS", sizeof("LERD_DEVTOOLS_JOBS") - 1, jobs, 0, module_number);
 		zend_register_string_constant("LERD_DEVTOOLS_WORKER", sizeof("LERD_DEVTOOLS_WORKER") - 1, lerd_worker_cmd, 0, module_number);
 		/* The agnostic collector groups its events with this request's queries. */
+#if PHP_VERSION_ID >= 80200
+		/* Tells the Laravel adapter the curl seam reports its Http client calls.
+		 * Observers only see built-in functions from 8.2, so older PHP keeps the
+		 * adapter's own listener. */
+		zend_register_bool_constant("LERD_DEVTOOLS_HTTP", sizeof("LERD_DEVTOOLS_HTTP") - 1, 1, 0, module_number);
+#endif
 		zend_register_string_constant("LERD_DEVTOOLS_RID", sizeof("LERD_DEVTOOLS_RID") - 1, LERD_G(rid), 0, module_number);
 	}
 #endif
@@ -1318,6 +1587,8 @@ PHP_RINIT_FUNCTION(lerd_devtools)
 PHP_RSHUTDOWN_FUNCTION(lerd_devtools)
 {
 #ifdef LERD_OBSERVE
+	/* The connection outlives the request: on macOS it is TCP, and one closed
+	 * per request left a port in TIME_WAIT each time. lerd-ui ends idle ones. */
 	if (LERD_G(bind_buf_init)) {
 		zend_hash_destroy(&LERD_G(bind_buf));
 		LERD_G(bind_buf_init) = 0;

@@ -16,9 +16,45 @@ import (
 
 var (
 	visibleClients atomic.Int32
-	focusedClients atomic.Int32
 	sessionIdle    atomic.Bool
 )
+
+// Focus is a lease each dashboard window renews while it has focus, not a flag
+// it sets once. A flag outlives the window that set it: a second tab, a window
+// on another screen, or every page reconnecting at once after lerd-ui
+// restarted each claimed focus, and only the socket the client was holding
+// ever took the claim back, so a claim from a page nobody was looking at
+// silenced every desktop notification until the read deadline reaped the
+// connection a minute and a quarter later. A lease that is not renewed simply
+// runs out.
+const focusLeaseTTL = 25 * time.Second
+
+var (
+	focusMu     sync.Mutex
+	focusLeases = map[uint64]time.Time{}
+	focusSeq    atomic.Uint64
+)
+
+// noteFocus records or clears one connection's claim on focus. The claim is
+// good for focusLeaseTTL and the page renews it while it still holds focus.
+func noteFocus(conn uint64, focused bool) {
+	focusMu.Lock()
+	if focused {
+		focusLeases[conn] = time.Now().Add(focusLeaseTTL)
+	} else {
+		delete(focusLeases, conn)
+	}
+	focusMu.Unlock()
+	recomputeInterval()
+}
+
+// dropFocus releases a connection's claim when it goes away.
+func dropFocus(conn uint64) {
+	focusMu.Lock()
+	delete(focusLeases, conn)
+	focusMu.Unlock()
+	recomputeInterval()
+}
 
 const (
 	intervalFocused      = 15 * time.Second
@@ -41,35 +77,37 @@ const (
 // the handler's deferred join leaks. A var so tests can shorten it.
 var wsWriteTimeout = 10 * time.Second
 
-// chooseInterval returns the cache poll cadence implied by the current
-// (visibility, session-idle) pair. Fast cadence requires both an engaged
-// browser tab and an active desktop session: a focused tab on a locked
-// laptop still drops to idle, matching the watcher's idle backoff.
-func chooseInterval(visible int32, idle bool) time.Duration {
-	if visible > 0 && !idle {
+// chooseInterval returns the cache poll cadence. Fast cadence needs a tab
+// shown and focused in an active desktop session: one left open behind
+// another window, or on a locked laptop, drops to idle.
+func chooseInterval(visible int32, focused, idle bool) time.Duration {
+	if visible > 0 && focused && !idle {
 		return intervalFocused
 	}
 	return intervalIdle
 }
 
 func recomputeInterval() {
-	podman.Cache.SetInterval(chooseInterval(visibleClients.Load(), sessionIdle.Load()))
+	podman.Cache.SetInterval(chooseInterval(visibleClients.Load(), uiWindowFocused(), sessionIdle.Load()))
 }
 
-// noteFocus tracks how many dashboard windows currently have focus. It is kept
-// apart from the visibility counter, which drives the poll cadence: a window
-// left open beside another app is still worth polling for, but is not somewhere
-// the user is looking.
-func noteFocus(focused bool) {
-	if focused {
-		focusedClients.Add(1)
-	} else if focusedClients.Add(-1) < 0 {
-		focusedClients.Store(0)
+// uiWindowFocused reports whether any dashboard window holds a live claim on
+// focus. Expired claims are dropped as they are found, so a page that stopped
+// renewing stops suppressing whether or not its socket has been reaped yet.
+func uiWindowFocused() bool {
+	now := time.Now()
+	focusMu.Lock()
+	defer focusMu.Unlock()
+	live := false
+	for conn, until := range focusLeases {
+		if until.After(now) {
+			live = true
+			continue
+		}
+		delete(focusLeases, conn)
 	}
+	return live
 }
-
-// uiWindowFocused reports whether any dashboard window has focus right now.
-func uiWindowFocused() bool { return focusedClients.Load() > 0 }
 
 func noteVisibility(visible bool) {
 	if visible {
@@ -93,10 +131,10 @@ func startIdleWatcher(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				idle := lerdSystemd.SessionIsIdleOrLocked()
-				if sessionIdle.Swap(idle) != idle {
-					recomputeInterval()
-				}
+				// Recomputed on every tick, not only when idle flips, since a
+				// focus lease that ran out says nothing when it goes.
+				sessionIdle.Store(lerdSystemd.SessionIsIdleOrLocked())
+				recomputeInterval()
 			}
 		}
 	}()
@@ -143,6 +181,9 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 
 	ch := broker.add()
 	defer broker.remove(ch)
+	// Plugin terminals live as long as some dashboard window does.
+	dashboardOpened()
+	defer dashboardClosed()
 
 	// Force-refresh the container cache and invalidate all snapshot kinds so
 	// the first frame always reflects current container state, not a cached
@@ -164,6 +205,14 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 	// assuming focus would silence desktop notifications for a window that is
 	// merely open. The client sends its state right after the socket opens.
 	connFocused := false
+	connID := focusSeq.Add(1)
+	defer dropFocus(connID)
+
+	// The site whose request list this page shows, owned by the main loop; the
+	// reader hands it over through watchReq.
+	var requests requestsWatch
+	defer requests.stop()
+	watchReq := make(chan [2]string, 1)
 
 	// Reader goroutine: handle ping/pong/close/visibility frames. The read
 	// deadline is reset before every frame; if the client falls silent
@@ -196,6 +245,8 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 					Type    string `json:"type"`
 					Visible bool   `json:"visible"`
 					Focused bool   `json:"focused"`
+					Domain  string `json:"domain"`
+					Branch  string `json:"branch"`
 				}
 				if json.Unmarshal(payload, &msg) != nil {
 					continue
@@ -204,9 +255,20 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 				case msg.Type == "visibility" && msg.Visible != connVisible:
 					noteVisibility(msg.Visible)
 					connVisible = msg.Visible
-				case msg.Type == "focus" && msg.Focused != connFocused:
-					noteFocus(msg.Focused)
+				// A renewal repeats what the connection already said, so the
+				// state is recorded on every focus frame rather than only on a
+				// change: the lease is what expires, not the flag.
+				case msg.Type == "focus":
+					noteFocus(connID, msg.Focused)
 					connFocused = msg.Focused
+				// Only the latest site counts, so an older one still queued
+				// is replaced rather than waited on.
+				case msg.Type == "requests":
+					select {
+					case <-watchReq:
+					default:
+					}
+					watchReq <- [2]string{msg.Domain, msg.Branch}
 				}
 			}
 		}
@@ -224,7 +286,7 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 			noteVisibility(false)
 		}
 		if connFocused {
-			noteFocus(false)
+			dropFocus(connID)
 		}
 	}()
 
@@ -257,6 +319,18 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 			frame := assembleSnapshot(msg.Sites, msg.Services, msg.Status, msg.UnhealthyWorkers, msg.DumpsStatus, msg.DevtoolsStatus, msg.ProfilerStatus, msg.Notification, msg.Theme, msg.Kinds)
 			if err := sendText(frame); err != nil {
 				return
+			}
+		case want := <-watchReq:
+			if frame := requests.watch(want[0], want[1]); frame != nil {
+				if err := sendText(frame); err != nil {
+					return
+				}
+			}
+		case <-requests.events():
+			if frame, ok := requests.changed(); ok {
+				if err := sendText(frame); err != nil {
+					return
+				}
 			}
 		case <-pingTicker.C:
 			if err := sendPing(); err != nil {

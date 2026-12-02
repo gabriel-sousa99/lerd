@@ -1,7 +1,10 @@
 import { writable, derived, get } from 'svelte/store';
-import { services, serviceAction, type Service } from './services';
+import { apiFetch } from '$lib/api';
+import { services, serviceAction, serviceOpenable, type Service } from './services';
 import { adminServiceFor } from './presetSuggestions';
+import { entities } from './entities';
 import { DEFAULT_DOCS_ROUTE, parseDocsHash } from './docs';
+import { plugins, type PluginInfo } from './plugins';
 
 export interface DashboardRef {
   name: string;
@@ -13,6 +16,9 @@ export interface DashboardRef {
   // extraPath is appended to dashboard for the iframe src, used to deep-link
   // a service overlay (e.g. mailpit's /view/{id} for a captured email).
   extraPath?: string;
+  // plugin marks a plugin's rail page, drawn in a sandboxed PluginFrame
+  // rather than the service iframe.
+  plugin?: string;
 }
 
 // The currently-open dashboard, either a real service or the synthetic 'docs' ref.
@@ -86,6 +92,40 @@ export function openMailpitMessage(id: string) {
   location.hash = 'service/mailpit/view/' + safeId;
 }
 
+// openEntityInDashboard opens the service's own dashboard on one entity, from
+// the address the preset declares for it. The link is the upstream's to describe,
+// so nothing here knows what a bucket or an index is called inside it.
+export async function openEntityInDashboard(svc: Service, kind: string, name: string) {
+  const link = entityLinkFor(svc, kind);
+  if (!svc.dashboard || !link) return;
+  if (svc.status !== 'active' && !(await serviceAction(svc.name, 'start'))) return;
+  const current = get(services).find((s) => s.name === svc.name) || svc;
+  dashboardOpen.set({
+    name: current.name,
+    label: current.name,
+    dashboard: current.dashboard || svc.dashboard,
+    icon: current.icon,
+    extraPath: entityExtraPath(link, name)
+  });
+  // The entity rides in the route, so a reload or a re-hydrate opens it again
+  // rather than snapping the frame back to the dashboard's front page.
+  location.hash =
+    'service/' + current.name + '/entity/' + encodeURIComponent(kind) + '/' + encodeURIComponent(name);
+}
+
+// entityExtraPath fills the address a preset declares for one entity. The link
+// is the upstream's to describe, so nothing here knows what a bucket or an index
+// is called inside it.
+export function entityExtraPath(link: string, name: string): string {
+  return link.replaceAll('{{name}}', encodeURIComponent(name));
+}
+
+// entityLinkFor reads the declared address from the kinds already loaded for
+// this service.
+function entityLinkFor(svc: Service, kind: string): string {
+  return get(entities)[svc.name]?.find((k) => k.kind === kind)?.dashboard_link ?? '';
+}
+
 // DB_DEEP_LINK maps an admin tool to the URL suffix that opens a specific
 // database inside it, keyed by the preset the admin service was installed from.
 // Only tools with a stable single-database URL are listed; pgAdmin has none, so
@@ -95,6 +135,20 @@ const DB_DEEP_LINK: Record<string, (db: string) => string> = {
   adminer: (db) => `?db=${encodeURIComponent(db)}`,
   'mongo-express': (db) => `/db/${encodeURIComponent(db)}`
 };
+
+// ENGINE_LINK is for an admin tool that fronts more than one engine at once.
+// Opened at its root it picks one for you, which is the wrong one as often as
+// not, so the engine it was opened from travels in the URL. Only the container
+// name is passed: which driver and credentials go with it is the tool's own
+// business, not something the dashboard should carry a table for.
+const ENGINE_LINK: Record<string, (engine: string, db: string) => string> = {
+  adminer: (engine, db) =>
+    `?lerd_server=lerd-${engine}` + (db ? `&db=${encodeURIComponent(db)}` : '')
+};
+
+function engineLinker(admin: Service): ((engine: string, db: string) => string) | undefined {
+  return ENGINE_LINK[admin.preset || admin.name];
+}
 
 function dbDeepLinker(admin: Service): ((db: string) => string) | undefined {
   return DB_DEEP_LINK[admin.preset || admin.name];
@@ -120,8 +174,26 @@ export async function openDatabaseAdmin(engineName: string, database: string) {
   const admin = databaseAdminFor(engineName);
   if (!admin) return;
   if (admin.status !== 'active' && !(await serviceAction(admin.name, 'start'))) return;
+  if (engineLinker(admin)) {
+    location.hash =
+      `service/${admin.name}/on/${engineName}` +
+      (database ? `/${encodeURIComponent(database)}` : '');
+    return;
+  }
   location.hash = dbDeepLinker(admin)
     ? `service/${admin.name}/db/${encodeURIComponent(database)}`
+    : `service/${admin.name}`;
+}
+
+// openAdminForEngine opens an engine's admin tool scoped to that engine, for
+// the header button on a database service's own page, where no one database is
+// in play yet. Starts the tool first when it is stopped, like openDatabaseAdmin.
+export async function openAdminForEngine(engineName: string) {
+  const admin = databaseAdminFor(engineName);
+  if (!admin) return;
+  if (admin.status !== 'active' && !(await serviceAction(admin.name, 'start'))) return;
+  location.hash = engineLinker(admin)
+    ? `service/${admin.name}/on/${engineName}`
     : `service/${admin.name}`;
 }
 
@@ -147,20 +219,67 @@ export function openProfiler() {
   location.hash = 'profiler';
 }
 
+// openProfilerReport opens SPX on one capture's flame graph rather than the
+// report list.
+export function openProfilerReport(key: string) {
+  location.hash = `profiler/${encodeURIComponent(key)}`;
+}
+
+function profilerReportRef(key: string): DashboardRef {
+  return { ...PROFILER_REF, dashboard: `/_spx/?SPX_UI_URI=/report.html&key=${encodeURIComponent(key)}` };
+}
+
+// KEEP_AWAKE_MS stays well under the shortest idle timeout (one minute) even
+// when a background tab has its timers slowed to once a minute.
+export const KEEP_AWAKE_MS = 30_000;
+
+// keepServiceAwake is an open dashboard's heartbeat: it tells lerd the service
+// is in use now and every KEEP_AWAKE_MS until the returned stop is called, so
+// idle-suspend never sleeps it under someone still looking at it.
+export function keepServiceAwake(name: string): () => void {
+  const ping = () => {
+    apiFetch('/api/dashboard/keepalive?name=' + encodeURIComponent(name), { method: 'POST' }).catch(() => {});
+  };
+  ping();
+  const timer = setInterval(ping, KEEP_AWAKE_MS);
+  return () => clearInterval(timer);
+}
+
+function pluginRef(p: PluginInfo): DashboardRef | null {
+  if (!p.page) return null;
+  return { name: 'plugin:' + p.name, label: p.page.title, dashboard: p.page.url, icon: p.page.icon, plugin: p.name };
+}
+
+export function openPlugin(p: PluginInfo) {
+  const cur = get(dashboardOpen);
+  if (cur && cur.plugin === p.name) {
+    dashboardOpen.set(null);
+    location.hash = fallbackHash();
+    return;
+  }
+  dashboardOpen.set(pluginRef(p));
+  location.hash = 'plugin/' + p.name;
+}
+
 export function closeDashboard() {
   dashboardOpen.set(null);
   location.hash = fallbackHash();
 }
 
-// Services eligible for an iframe dashboard entry (active + has dashboard + not external-only).
+// Services eligible for an iframe dashboard entry (running or asleep + has dashboard + not external-only).
 export const dashboardServices = derived(services, ($s) =>
-  $s.filter((x) => x.status === 'active' && x.dashboard && !x.dashboard_external)
+  $s.filter((x) => serviceOpenable(x) && x.dashboard && !x.dashboard_external)
 );
 
 function refFromHash(): DashboardRef | null {
   const h = location.hash.slice(1);
   if (parseDocsHash(h)) return DOCS_REF;
   if (h === 'profiler') return PROFILER_REF;
+  if (h.startsWith('profiler/')) return profilerReportRef(decodeURIComponent(h.slice('profiler/'.length)));
+  if (h.startsWith('plugin/')) {
+    const p = get(plugins).find((x) => x.name === h.slice('plugin/'.length));
+    return p ? pluginRef(p) : null;
+  }
   if (h.startsWith('service/')) {
     const rest = h.slice('service/'.length);
     // service/mailpit/view/<id> deep-links into a specific captured email.
@@ -174,6 +293,38 @@ function refFromHash(): DashboardRef | null {
           dashboard: mp.dashboard,
           icon: mp.icon,
           extraPath: '/view/' + mpDeep[1]
+        };
+      }
+    }
+    // service/<name>/entity/<kind>/<entity> opens one entity inside the
+    // service's own dashboard, at the address its preset declares.
+    const entityDeep = rest.match(/^(.+?)\/entity\/([^/]+)\/(.+)$/);
+    if (entityDeep) {
+      const svc = get(services).find((x) => x.name === entityDeep[1]);
+      const link = svc ? entityLinkFor(svc, decodeURIComponent(entityDeep[2])) : '';
+      if (svc?.dashboard && link) {
+        return {
+          name: svc.name,
+          label: svc.name,
+          dashboard: svc.dashboard,
+          icon: svc.icon,
+          extraPath: entityExtraPath(link, decodeURIComponent(entityDeep[3]))
+        };
+      }
+    }
+    // service/<admin>/on/<engine>[/<database>] scopes a multi-engine admin tool
+    // to the engine it was opened from.
+    const onEngine = rest.match(/^(.+?)\/on\/([^/]+)(?:\/(.+))?$/);
+    if (onEngine) {
+      const admin = get(services).find((x) => x.name === onEngine[1]);
+      const linker = admin ? engineLinker(admin) : undefined;
+      if (admin?.dashboard && linker) {
+        return {
+          name: admin.name,
+          label: admin.name,
+          dashboard: admin.dashboard,
+          icon: admin.icon,
+          extraPath: linker(onEngine[2], onEngine[3] ? decodeURIComponent(onEngine[3]) : '')
         };
       }
     }
@@ -203,6 +354,10 @@ export function initDashboardRoute() {
   dashboardOpen.set(refFromHash());
   window.addEventListener('hashchange', () => {
     dashboardOpen.set(refFromHash());
+  });
+  // Re-hydrate when plugins load so a #plugin/<name> deep-link resolves.
+  plugins.subscribe(() => {
+    if (location.hash.startsWith('#plugin/')) dashboardOpen.set(refFromHash());
   });
   // Re-hydrate when services load so a #service/<name> deep-link resolves.
   services.subscribe(() => {

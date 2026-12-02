@@ -1,9 +1,9 @@
 package watcher
 
 import (
-	"net"
 	"time"
 
+	"github.com/gabriel-sousa99/lerd/internal/lanip"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 )
 
@@ -19,6 +19,7 @@ type hostGatewayDeps struct {
 	freshNginxIP       func() string
 	writeHosts         func(hostIP, nginxIP string) error
 	onUpdate           func()
+	repointStale       func() bool
 	log                func(level, msg string, kv ...any)
 }
 
@@ -27,6 +28,10 @@ type hostGatewayDeps struct {
 // host-proxy vhosts, which bake the gateway IP into proxy_pass on Linux and
 // would otherwise point at a dead address until the next manual regen.
 var OnGatewayIPChange func()
+
+// RepointStaleHostProxy, if set, repoints host-proxy sites left on an address
+// other than the hosts file's and reports whether any moved. main wires it to cli.
+var RepointStaleHostProxy func() bool
 
 // hostGatewayState is the cross-tick memory for WatchHostGateway. We only
 // keep the last-seen LAN IP so the fast path (compare and skip) is one
@@ -50,6 +55,7 @@ func hostGatewayDepsFromPodman() hostGatewayDeps {
 		freshNginxIP:       podman.LookupNginxContainerIP,
 		writeHosts:         podman.WriteContainerHostsWith,
 		onUpdate:           OnGatewayIPChange,
+		repointStale:       RepointStaleHostProxy,
 		log: func(level, msg string, kv ...any) {
 			switch level {
 			case "info":
@@ -129,6 +135,10 @@ func tickHostGatewayWith(d hostGatewayDeps, s *hostGatewayState, inspect bool) b
 	if tickGatewayIP(d, s, nginxIP) {
 		changed = true
 	}
+	// A hosts-file write outside this loop (lerd start, link) leaves no trace above.
+	if d.repointStale != nil && d.repointStale() {
+		changed = true
+	}
 	return changed
 }
 
@@ -203,15 +213,5 @@ func nginxIPForWrite(d hostGatewayDeps, live string) string {
 	return "127.0.0.1"
 }
 
-// primaryLANIP returns the local IPv4 address the kernel would use to reach
-// a public destination. Duplicates internal/podman/hosts.go's helper rather
-// than importing it, because we want this watcher cost to stay micro-level
-// and not pay for loading the podman package's init costs on every tick.
-func primaryLANIP() string {
-	conn, err := net.Dial("udp4", "1.1.1.1:80")
-	if err != nil {
-		return ""
-	}
-	defer conn.Close()
-	return conn.LocalAddr().(*net.UDPAddr).IP.String()
-}
+// primaryLANIP returns the host's LAN IPv4, skipping VPN tunnels.
+func primaryLANIP() string { return lanip.Primary() }

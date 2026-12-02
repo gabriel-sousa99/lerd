@@ -10,6 +10,7 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
 	phpDet "github.com/gabriel-sousa99/lerd/internal/php"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/siteops"
 	"golang.org/x/term"
@@ -21,6 +22,16 @@ import (
 // shims must not steal a piped stdin or block when run from a script or agent.
 func interactiveTTY() bool {
 	return term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+}
+
+// containerTTY decides whether a container exec gets a pty. Through lerd.exe on
+// Windows stdin stays a console while stdout is piped, and a pty would put colour
+// codes and CRLF into that pipe, so on WSL stdout must be a terminal too.
+func containerTTY() bool {
+	if platform.Current.WindowsSide {
+		return interactiveTTY()
+	}
+	return term.IsTerminal(int(os.Stdin.Fd()))
 }
 
 // Seams for the shared FPM up/installed fast path, swappable in tests.
@@ -62,6 +73,7 @@ func ensureFPMRunning(cwd, version, container string) (string, string, error) {
 		if handled, err := startInstalledFPM(version, container); err != nil {
 			return version, container, err
 		} else if handled {
+			ensureWorktreeMounted(cwd, version, container)
 			return version, container, nil
 		}
 
@@ -89,6 +101,45 @@ func ensureFPMRunning(cwd, version, container string) (string, string, error) {
 		version = newVersion
 		container = fpmContainerForDir(cwd, version)
 	}
+}
+
+// Seams so the remount can be tested without podman.
+var (
+	worktreeMissingFn = func(container, path string) bool {
+		return podman.UnitMissingMounts(container, []string{path})
+	}
+	remountFrankenPHPFn        = remountFrankenPHP
+	refreshFrankenPHPQuadletFn = podman.RefreshFrankenPHPQuadlet
+	awaitContainerFn           = phpDet.StartFPM
+)
+
+// ensureWorktreeMounted rewrites a FrankenPHP site's container when cwd is a
+// worktree beside the project that it does not mount yet. Its quadlet mounts
+// the worktrees present when written, so a newer one needs one rewrite.
+func ensureWorktreeMounted(cwd, version, container string) {
+	wt, parent, ok := phpDet.WorktreeRootFor(cwd)
+	if !ok || !parent.IsFrankenPHP() || container != podman.FrankenPHPContainerName(parent.Name) {
+		return
+	}
+	if config.PathWithin(wt, parent.Path) || !worktreeMissingFn(container, wt) {
+		return
+	}
+	if err := remountFrankenPHPFn(*parent, version, container); err != nil {
+		feedback.WarnOn(os.Stderr, "mounting worktree %s into %s: %v", wt, container, err)
+	}
+}
+
+// remountFrankenPHP restarts the container onto its rewritten quadlet and waits
+// for it, even when the file had the mount already: the running container does
+// not. It builds and prints nothing, as the command's stdout may be parsed.
+func remountFrankenPHP(site config.Site, version, container string) error {
+	if _, err := refreshFrankenPHPQuadletFn(site); err != nil {
+		return err
+	}
+	if err := restartUnitFn(container); err != nil {
+		return err
+	}
+	return awaitContainerFn(version, container)
 }
 
 // ensureFPMStarted is the no-switch variant of ensureFPMRunning for callers that

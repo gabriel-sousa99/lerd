@@ -4,9 +4,11 @@ package tray
 
 import (
 	"fmt"
-	"runtime"
+	"sync"
 
 	"github.com/getlantern/systray"
+
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 )
 
 const (
@@ -22,6 +24,10 @@ type menuState struct {
 
 	mDash   *systray.MenuItem
 	mToggle *systray.MenuItem
+	// busy is "start" or "stop" while the toggle's command runs, "" otherwise.
+	busyMu  sync.Mutex
+	busy    string
+	running bool
 
 	mSvcs *systray.MenuItem
 	svcs  *menuList
@@ -42,7 +48,7 @@ type menuState struct {
 	mQuit          *systray.MenuItem
 }
 
-func buildMenu(mono bool) *menuState {
+func buildMenu() *menuState {
 	m := &menuState{}
 
 	m.mStatus = systray.AddMenuItem("⏳ Checking...", "")
@@ -73,7 +79,7 @@ func buildMenu(mono bool) *menuState {
 	m.mAutostart = m.mSettings.AddSubMenuItem("Autostart at login: Off", "Toggle lerd autostart on login")
 	// LAN exposure toggle is not shown on macOS — ports 80/443 are always
 	// reachable on the LAN via gvproxy; only non-privileged ports support IP binding.
-	if runtime.GOOS != "darwin" {
+	if !platform.Current.UsesMachineVM {
 		m.mLAN = m.mSettings.AddSubMenuItem("Expose to LAN: Off", "Toggle whether lerd is reachable from other devices on the local network")
 	}
 	m.mLANServices = m.mSettings.AddSubMenuItem("Managed service LAN access: Off", "Allow remote access to managed service ports on trusted networks")
@@ -85,6 +91,7 @@ func buildMenu(mono bool) *menuState {
 	if !mono {
 		m.mIconStyle = m.mSettings.AddSubMenuItem("High-contrast icon: Off", "Show an always-visible green running icon instead of the theme-adaptive one")
 	}
+	m.mIconStyle = m.mSettings.AddSubMenuItem("High-contrast icon: Off", "Show green while running and red while stopped, visible on any panel")
 	// One-way on purpose: once the applet is gone there is no menu left to
 	// toggle it back from, so `lerd tray on` and the dashboard own the return.
 	m.mTrayOff = m.mSettings.AddSubMenuItem("Turn off system tray", "Quit the tray applet and stop lerd from launching it again")
@@ -194,6 +201,67 @@ func statusDot(ok bool) string {
 }
 
 // toggleTitle renders a settings toggle, e.g. "Notifications: ✔ On".
+// lifecycleTitle labels the start/stop item, naming a command still running.
+func lifecycleTitle(running bool, busy string) string {
+	switch {
+	case busy == "start":
+		return "Starting Lerd…"
+	case busy == "stop":
+		return "Stopping Lerd…"
+	case running:
+		return "Stop Lerd"
+	default:
+		return "Start Lerd"
+	}
+}
+
+// nextLifecycle picks what a click on the item does: what its label says, or
+// nothing while a start or stop is still running.
+func nextLifecycle(running bool, busy string) (string, bool) {
+	if busy != "" {
+		return "", false
+	}
+	if running {
+		return "stop", true
+	}
+	return "start", true
+}
+
+// claim marks the item busy with the command a click asks for, at once, so the
+// feedback never waits on a state read.
+func (m *menuState) claim() (string, bool) {
+	m.busyMu.Lock()
+	defer m.busyMu.Unlock()
+	arg, ok := nextLifecycle(m.running, m.busy)
+	if ok {
+		m.busy = arg
+		m.drawToggle()
+	}
+	return arg, ok
+}
+
+// finish clears the busy state. A command that succeeded is assumed to have
+// had its effect until the next snapshot; a failed one leaves the old state.
+func (m *menuState) finish(succeeded bool) {
+	m.busyMu.Lock()
+	defer m.busyMu.Unlock()
+	if succeeded {
+		m.running = m.busy == "start"
+	}
+	m.busy = ""
+	m.drawToggle()
+}
+
+// drawToggle must be called with busyMu held.
+func (m *menuState) drawToggle() {
+	m.mToggle.SetTitle(lifecycleTitle(m.running, m.busy))
+	if m.busy != "" {
+		m.mToggle.Disable()
+	} else {
+		m.mToggle.Enable()
+	}
+}
+
 func toggleTitle(label string, on bool) string {
 	if on {
 		return label + ": ✔ On"
@@ -219,11 +287,13 @@ func (m *menuState) apply(snap *Snapshot) {
 
 	if snap.Running {
 		m.mStatus.SetTitle("🟢 Running")
-		m.mToggle.SetTitle("Stop Lerd")
 	} else {
 		m.mStatus.SetTitle("🔴 Stopped")
-		m.mToggle.SetTitle("Start Lerd")
 	}
+	m.busyMu.Lock()
+	m.running = snap.Running
+	m.drawToggle()
+	m.busyMu.Unlock()
 
 	m.mNginx.SetTitle(fmt.Sprintf("  %s nginx", statusDot(snap.NginxRunning)))
 
@@ -270,9 +340,7 @@ func (m *menuState) apply(snap *Snapshot) {
 	m.mLANServices.SetTitle(managedServiceLANTitle(snap))
 	m.mDumps.SetTitle(toggleTitle("Debug bridge", snap.DumpsEnabled))
 	m.mNotifications.SetTitle(toggleTitle("Notifications", snap.NotificationsEnabled))
-	if m.mIconStyle != nil {
-		m.mIconStyle.SetTitle(toggleTitle("High-contrast icon", snap.HighContrastIcon))
-	}
+	m.mIconStyle.SetTitle(toggleTitle("High-contrast icon", snap.HighContrastIcon))
 
 	if snap.LatestVersion != "" {
 		m.mUpdate.SetTitle(fmt.Sprintf("⬆ Update to %s", snap.LatestVersion))

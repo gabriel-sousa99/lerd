@@ -1,7 +1,11 @@
 <script lang="ts">
+  import DetailHeader from '$components/DetailHeader.svelte';
+  import EditorPicker from '$components/EditorPicker.svelte';
+  import { editors, setGlobalEditor } from '$stores/editors';
   import { onMount } from 'svelte';
   import CheckUpdatesButton from '$components/CheckUpdatesButton.svelte';
   import { version, loadVersion } from '$stores/version';
+  import VersionPill from '$components/VersionPill.svelte';
   import { accessMode } from '$stores/accessMode';
   import { lan, loadLANStatus, toggleLAN, generateRemoteSetupCode, copySetupCurl } from '$stores/lan';
   import { status } from '$stores/status';
@@ -21,14 +25,21 @@
     startOnDashboardOpen,
     toggleStartOnDashboardOpen,
     betaUpdates,
-    toggleBetaUpdates
+    toggleBetaUpdates,
+    worktreeSibling,
+    toggleWorktreeSibling,
+    mcpGlobal,
+    toggleMCP
   } from '$stores/autostart';
-  import { idleEnabled, idleTimeoutMinutes, loadIdle, saveIdle } from '$stores/idle';
+  import { idleEnabled, idleTimeoutMinutes, idleServices, loadIdle, saveIdle } from '$stores/idle';
+  import { setStreamingEnabled } from '$stores/workspaces';
   import Toggle from '$components/Toggle.svelte';
   import DetailButton from '$components/DetailButton.svelte';
   import Icon from '$components/Icon.svelte';
   import StatusPill from '$components/StatusPill.svelte';
   import SettingsCard from '$components/SettingsCard.svelte';
+  import SettingRow from '$components/SettingRow.svelte';
+  import SettingToggle from '$components/SettingToggle.svelte';
   import LANServicesSetting from './LANServicesSetting.svelte';
   import LanguageSwitcher from '$components/LanguageSwitcher.svelte';
   import PaletteSwitcher from '$components/PaletteSwitcher.svelte';
@@ -80,17 +91,26 @@
   async function onToggleIdle() {
     idleBusy = true;
     try {
-      await saveIdle(!$idleEnabled, $idleTimeoutMinutes);
+      await saveIdle({ enabled: !$idleEnabled });
     } finally {
       idleBusy = false;
     }
   }
+  async function onToggleIdleServices() {
+    idleBusy = true;
+    try {
+      await saveIdle({ services: !$idleServices });
+    } finally {
+      idleBusy = false;
+    }
+  }
+
   async function onSaveIdleTimeout() {
     const v = Math.max(1, Math.floor(Number(idleMinutesInput) || 0));
     if (v === $idleTimeoutMinutes) return;
     idleBusy = true;
     try {
-      await saveIdle($idleEnabled, v);
+      await saveIdle({ timeout_minutes: v });
     } finally {
       idleBusy = false;
     }
@@ -119,6 +139,17 @@
     }
   }
 
+  let mcpBusy = $state(false);
+  let mcpFailed = $state(false);
+  async function onToggleMCP() {
+    mcpBusy = true;
+    try {
+      mcpFailed = !(await toggleMCP(!$mcpGlobal));
+    } finally {
+      mcpBusy = false;
+    }
+  }
+
   let betaBusy = $state(false);
   async function onToggleBetaUpdates() {
     betaBusy = true;
@@ -131,6 +162,16 @@
     // Deliberately not awaited inside the busy window: the check goes out to
     // GitHub, and holding the switch disabled that long reads as a hung toggle.
     loadVersion(true);
+  }
+
+  let worktreeBusy = $state(false);
+  async function onToggleWorktreeSibling() {
+    worktreeBusy = true;
+    try {
+      await toggleWorktreeSibling(!$worktreeSibling);
+    } finally {
+      worktreeBusy = false;
+    }
   }
 
   let autostartBusy = $state(false);
@@ -150,6 +191,18 @@
       await toggleStartOnDashboardOpen(!$startOnDashboardOpen);
     } finally {
       startOnOpenBusy = false;
+    }
+  }
+
+  const streamingEnabled = $derived(Boolean($status.streaming_enabled));
+  let streamingBusy = $state(false);
+  async function onToggleStreaming() {
+    streamingBusy = true;
+    try {
+      const res = await setStreamingEnabled(!streamingEnabled);
+      if (!res.ok) console.error('streaming mode failed:', res.error);
+    } finally {
+      streamingBusy = false;
     }
   }
 
@@ -187,20 +240,14 @@
   }
 </script>
 
-<div class="flex-1 overflow-y-auto">
-  <div class="flex flex-wrap items-center justify-between gap-y-2 p-3 border-b border-gray-100 dark:border-lerd-border">
-    <span class="font-semibold text-gray-900 dark:text-white text-base">{m.system_lerd()}</span>
-    <span class="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-full bg-gray-100 dark:bg-white/5 text-gray-600 dark:text-gray-400 font-mono">v{$version.current}</span>
-  </div>
+<div class="flex-1 flex flex-col min-h-0">
+  <DetailHeader title={m.system_lerd()}>
+    {#snippet trailing()}<VersionPill />{/snippet}
+  </DetailHeader>
 
-  <div class="p-3 space-y-3">
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-    <!-- Both columns stack two cards so the row ends level: updates on the
-         left, appearance on the right. The cards stretch to share the row, or a
-         column that runs short leaves the page background showing through
-         beside a taller one. -->
-    <div class="flex flex-col gap-3">
-    <SettingsCard class="flex-1">
+  <div class="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 @container">
+    <div class="rounded-xl border border-gray-100 dark:border-lerd-border bg-white dark:bg-lerd-card divide-y divide-gray-100 dark:divide-lerd-border">
+    <div class="px-4 py-3">
       <div class="flex items-center justify-between gap-3">
         <div class="min-w-0 text-sm">
           {#if $version.checked && !$version.hasUpdate}
@@ -273,37 +320,21 @@
           {m.system_lerd_starAfter()}
         </p>
       </div>
-    </SettingsCard>
-
-    <SettingsCard class="flex-1">
-      <div class="flex items-center justify-between gap-3 mb-2">
-        <span class="text-sm font-semibold text-gray-700 dark:text-gray-300">{m.system_betaUpdates_title()}</span>
-        {#if $accessMode.localControl}
-          <Toggle
-            on={$betaUpdates}
-            loading={betaBusy}
-            onclick={onToggleBetaUpdates}
-            title={$betaUpdates ? m.system_betaUpdates_toggleOff() : m.system_betaUpdates_toggleOn()}
-          />
-        {:else}
-          <StatusPill
-            size="sm"
-            tone={$betaUpdates ? 'ok' : 'muted'}
-            label={$betaUpdates ? m.common_enabled() : m.common_disabled()}
-          />
-        {/if}
-      </div>
-      <p class="text-xs text-gray-500 dark:text-gray-400">{m.system_betaUpdates_description()}</p>
-    </SettingsCard>
     </div>
 
-    <div class="flex flex-col gap-3">
-    <SettingsCard class="flex-1">
-      <div class="flex items-center justify-between mb-2">
-        <span class="text-sm font-semibold text-gray-700 dark:text-gray-300">{m.system_theme_title()}</span>
+    <SettingRow title={m.system_language_title()} description={m.system_language_description()}>
+      {#snippet control()}
+        <LanguageSwitcher />
+      {/snippet}
+    </SettingRow>
+
+    <SettingRow title={m.system_theme_title()} description={m.system_theme_description()}>
+      {#snippet control()}
+        {#if $accessMode.localControl}
+          <DetailButton onclick={() => (importThemeOpen = true)}>{m.system_theme_importAction()}</DetailButton>
+        {/if}
         <PaletteSwitcher />
-      </div>
-      <p class="text-xs text-gray-500 dark:text-gray-400">{m.system_theme_description()}</p>
+      {/snippet}
       {#each userPalettes as p (p.id)}
         <div class="flex items-center justify-between gap-3 mt-2 text-xs">
           <span class="flex items-center gap-2 text-gray-600 dark:text-gray-300">
@@ -340,126 +371,135 @@
       {#each $paletteErrors as e (e.file)}
         <p class="mt-2 text-xs text-red-600 dark:text-red-400"><span class="font-mono">{e.file}</span>: {e.error}</p>
       {/each}
-      {#if $accessMode.localControl}
-        <div class="mt-3">
-          <DetailButton onclick={() => (importThemeOpen = true)}>{m.system_theme_importAction()}</DetailButton>
+      <div class="mt-2">
+        <div class="flex items-start gap-2 text-xs text-gray-500 dark:text-gray-400">
+          <Icon name="camera" class="w-3.5 h-3.5 shrink-0 mt-0.5 text-lerd-red" />
+          <p class="leading-relaxed">
+            {m.system_theme_shareBlurb()}
+            <a href={shareOnX} target="_blank" rel="noopener" class="font-medium text-lerd-red hover:text-lerd-redhov underline-offset-2 hover:underline">X</a>
+            <span aria-hidden="true">&middot;</span>
+            <a href={shareOnBluesky} target="_blank" rel="noopener" class="font-medium text-lerd-red hover:text-lerd-redhov underline-offset-2 hover:underline">Bluesky</a>
+            <span aria-hidden="true">&middot;</span>
+            <a href={shareOnReddit} target="_blank" rel="noopener" class="font-medium text-lerd-red hover:text-lerd-redhov underline-offset-2 hover:underline">Reddit</a>
+          </p>
         </div>
+      </div>
+    </SettingRow>
+
+    <SettingRow title={m.system_streaming_title()} description={m.system_streaming_description()}>
+      {#snippet control()}
+        <SettingToggle
+          on={streamingEnabled}
+          loading={streamingBusy}
+          onclick={onToggleStreaming}
+          titleOn={m.system_streaming_toggleOn()}
+          titleOff={m.system_streaming_toggleOff()}
+        />
+      {/snippet}
+    </SettingRow>
+
+    <SettingRow title={m.system_betaUpdates_title()} description={m.system_betaUpdates_description()}>
+      {#snippet control()}
+        <SettingToggle
+          on={$betaUpdates}
+          loading={betaBusy}
+          onclick={onToggleBetaUpdates}
+          titleOn={m.system_betaUpdates_toggleOn()}
+          titleOff={m.system_betaUpdates_toggleOff()}
+        />
+      {/snippet}
+    </SettingRow>
+
+    <SettingRow title={m.system_worktreeSibling_title()} description={m.system_worktreeSibling_description()}>
+      {#snippet control()}
+        <SettingToggle
+          on={$worktreeSibling}
+          loading={worktreeBusy}
+          onclick={onToggleWorktreeSibling}
+          titleOn={m.system_worktreeSibling_toggleOn()}
+          titleOff={m.system_worktreeSibling_toggleOff()}
+        />
+      {/snippet}
+    </SettingRow>
+
+    <SettingRow title={m.system_mcp_title()} description={m.system_mcp_description()}>
+      {#snippet control()}
+        <SettingToggle
+          on={$mcpGlobal}
+          loading={mcpBusy}
+          onclick={onToggleMCP}
+          titleOn={m.system_mcp_toggleOn()}
+          titleOff={m.system_mcp_toggleOff()}
+        />
+      {/snippet}
+      {#if mcpFailed}
+        <p class="mt-2 text-xs text-red-600 dark:text-red-400">{m.system_mcp_failed()}</p>
       {/if}
+    </SettingRow>
 
-      <div class="flex items-start gap-2 text-xs text-gray-500 dark:text-gray-400 mt-3">
-        <Icon name="camera" class="w-3.5 h-3.5 shrink-0 mt-0.5 text-lerd-red" />
-        <p class="leading-relaxed">
-          {m.system_theme_shareBlurb()}
-          <a href={shareOnX} target="_blank" rel="noopener" class="font-medium text-lerd-red hover:text-lerd-redhov underline-offset-2 hover:underline">X</a>
-          <span aria-hidden="true">&middot;</span>
-          <a href={shareOnBluesky} target="_blank" rel="noopener" class="font-medium text-lerd-red hover:text-lerd-redhov underline-offset-2 hover:underline">Bluesky</a>
-          <span aria-hidden="true">&middot;</span>
-          <a href={shareOnReddit} target="_blank" rel="noopener" class="font-medium text-lerd-red hover:text-lerd-redhov underline-offset-2 hover:underline">Reddit</a>
-        </p>
-      </div>
+    <SettingRow title={m.system_autostart_title()} description={m.system_autostart_description()}>
+      {#snippet control()}
+        <SettingToggle
+          on={$autostartEnabled}
+          loading={autostartBusy}
+          onclick={onToggleAutostart}
+          titleOn={m.system_autostart_toggleOn()}
+          titleOff={m.system_autostart_toggleOff()}
+        />
+      {/snippet}
+    </SettingRow>
 
-    </SettingsCard>
+    <SettingRow title={m.system_startOnOpen_title()} description={m.system_startOnOpen_description()}>
+      {#snippet control()}
+        <SettingToggle
+          on={$startOnDashboardOpen}
+          loading={startOnOpenBusy}
+          onclick={onToggleStartOnOpen}
+          titleOn={m.system_startOnOpen_toggleOn()}
+          titleOff={m.system_startOnOpen_toggleOff()}
+        />
+      {/snippet}
+    </SettingRow>
 
-    <SettingsCard class="flex-1">
-      <div class="flex items-center justify-between gap-4 mb-2">
-        <span class="text-sm font-semibold text-gray-700 dark:text-gray-300">{m.system_language_title()}</span>
-        <LanguageSwitcher />
-      </div>
-      <p class="text-xs text-gray-500 dark:text-gray-400">{m.system_language_description()}</p>
-    </SettingsCard>
-    </div>
-    </div>
+    {#if $accessMode.local}
+      <SettingRow title={m.editor_settingsTitle()} description={m.editor_settingsDescription()}>
+        {#snippet control()}
+          <EditorPicker value={$editors.global === 'custom' ? ($editors.template ?? '') : $editors.global} onchange={setGlobalEditor} />
+        {/snippet}
+      </SettingRow>
+    {/if}
 
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-    <SettingsCard>
-      <div class="flex items-center justify-between gap-3 mb-2">
-        <span class="text-sm font-semibold text-gray-700 dark:text-gray-300">{m.system_autostart_title()}</span>
-        {#if $accessMode.localControl}
-          <Toggle
-            on={$autostartEnabled}
-            loading={autostartBusy}
-            onclick={onToggleAutostart}
-            title={$autostartEnabled ? m.system_autostart_toggleOff() : m.system_autostart_toggleOn()}
-          />
-        {:else}
-          <StatusPill
-            size="sm"
-            tone={$autostartEnabled ? 'ok' : 'muted'}
-            label={$autostartEnabled ? m.common_enabled() : m.common_disabled()}
-          />
-        {/if}
-      </div>
-      <p class="text-xs text-gray-500 dark:text-gray-400">{m.system_autostart_description()}</p>
-    </SettingsCard>
+    <SettingRow title={m.system_tray_title()} description={m.system_tray_description()}>
+      {#snippet control()}
+        <SettingToggle
+          on={$trayEnabled}
+          loading={trayBusy}
+          onclick={onToggleTray}
+          titleOn={m.system_tray_toggleOn()}
+          titleOff={m.system_tray_toggleOff()}
+        />
+      {/snippet}
+    </SettingRow>
 
-    <SettingsCard>
-      <div class="flex items-center justify-between gap-3 mb-2">
-        <span class="text-sm font-semibold text-gray-700 dark:text-gray-300">{m.system_startOnOpen_title()}</span>
-        {#if $accessMode.localControl}
-          <Toggle
-            on={$startOnDashboardOpen}
-            loading={startOnOpenBusy}
-            onclick={onToggleStartOnOpen}
-            title={$startOnDashboardOpen ? m.system_startOnOpen_toggleOff() : m.system_startOnOpen_toggleOn()}
-          />
-        {:else}
-          <StatusPill
-            size="sm"
-            tone={$startOnDashboardOpen ? 'ok' : 'muted'}
-            label={$startOnDashboardOpen ? m.common_enabled() : m.common_disabled()}
-          />
-        {/if}
-      </div>
-      <p class="text-xs text-gray-500 dark:text-gray-400">{m.system_startOnOpen_description()}</p>
-    </SettingsCard>
-
-    <SettingsCard>
-      <div class="flex items-center justify-between gap-3 mb-2">
-        <span class="text-sm font-semibold text-gray-700 dark:text-gray-300">{m.system_tray_title()}</span>
-        {#if $accessMode.localControl}
-          <Toggle
-            on={$trayEnabled}
-            loading={trayBusy}
-            onclick={onToggleTray}
-            title={$trayEnabled ? m.system_tray_toggleOff() : m.system_tray_toggleOn()}
-          />
-        {:else}
-          <StatusPill
-            size="sm"
-            tone={$trayEnabled ? 'ok' : 'muted'}
-            label={$trayEnabled ? m.common_enabled() : m.common_disabled()}
-          />
-        {/if}
-      </div>
-      <p class="text-xs text-gray-500 dark:text-gray-400">{m.system_tray_description()}</p>
-    </SettingsCard>
-
-    <SettingsCard>
-      <div class="flex items-center justify-between gap-3 mb-2">
-        <span class="text-sm font-semibold text-gray-700 dark:text-gray-300">{m.system_idle_title()}</span>
-        {#if $accessMode.localControl}
-          <Toggle
-            on={$idleEnabled}
-            loading={idleBusy}
-            onclick={onToggleIdle}
-            title={$idleEnabled ? m.system_idle_toggleOff() : m.system_idle_toggleOn()}
-          />
-        {:else}
-          <StatusPill
-            size="sm"
-            tone={$idleEnabled ? 'ok' : 'muted'}
-            label={$idleEnabled ? m.common_enabled() : m.common_disabled()}
-          />
-        {/if}
-      </div>
-      <p class="text-xs text-gray-500 dark:text-gray-400">{m.system_idle_description()}</p>
-      <div class="flex items-center justify-between gap-4 mt-3">
+    <SettingRow title={m.system_idle_title()} description={m.system_idle_description()}>
+      {#snippet control()}
+        <SettingToggle
+          on={$idleEnabled}
+          loading={idleBusy}
+          onclick={onToggleIdle}
+          titleOn={m.system_idle_toggleOn()}
+          titleOff={m.system_idle_toggleOff()}
+        />
+      {/snippet}
+      <div class="grid @3xl:grid-cols-2 gap-x-8 gap-y-3 mt-3">
+      <div class="flex items-center justify-between gap-4">
         <p class="text-xs text-gray-500 dark:text-gray-400">{m.system_idle_timeoutLabel()}</p>
         {#if $accessMode.localControl}
           <div class="flex items-center gap-2">
             <input
               type="number"
               min="1"
+              aria-label={m.system_idle_timeoutLabel()}
               bind:value={idleMinutesInput}
               onblur={onSaveIdleTimeout}
               onkeydown={(e) => e.key === 'Enter' && onSaveIdleTimeout()}
@@ -472,7 +512,29 @@
           <span class="text-xs text-gray-500 dark:text-gray-400">{idleMinutesInput} {m.system_idle_minutes()}</span>
         {/if}
       </div>
-    </SettingsCard>
+      <div class="flex items-center justify-between gap-4">
+        <div>
+          <p class="text-xs text-gray-700 dark:text-gray-300">{m.system_idle_services()}</p>
+          <p class="text-xs text-gray-500 dark:text-gray-400">{m.system_idle_servicesHint()}</p>
+        </div>
+        {#if $accessMode.localControl}
+          <Toggle
+            on={$idleServices}
+            loading={idleBusy}
+            disabled={!$idleEnabled}
+            onclick={onToggleIdleServices}
+            title={m.system_idle_services()}
+          />
+        {:else}
+          <StatusPill
+            size="sm"
+            tone={$idleServices ? 'ok' : 'muted'}
+            label={$idleServices ? m.common_enabled() : m.common_disabled()}
+          />
+        {/if}
+      </div>
+      </div>
+    </SettingRow>
     </div>
 
     {#if $status.dns?.enabled !== false}
@@ -694,7 +756,7 @@
             class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium bg-gray-100 hover:bg-gray-200 dark:bg-white/5 dark:hover:bg-white/10 text-gray-700 dark:text-gray-300 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
           >{m.system_remote_enable()}</button>
           {#if !$lan.exposed}
-            <p class="text-xs text-gray-400 dark:text-gray-500 mt-2">{m.system_remote_exposeFirst()}</p>
+            <p class="text-xs text-gray-500 dark:text-gray-400 mt-2">{m.system_remote_exposeFirst()}</p>
           {/if}
         </div>
       {/if}

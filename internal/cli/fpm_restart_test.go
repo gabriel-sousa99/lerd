@@ -19,11 +19,15 @@ func stubEnsurePath(t *testing.T) {
 
 	origWrite, origBuild := writeFPMQuadlet, buildFPMImageTo
 	origXdebug, origStart, origRestart := ensureXdebugIni, startUnitFn, restartUnitFn
+	origEnvDir, origRunning := ensureEnvDirFn, containerRunningFn
 	t.Cleanup(func() {
 		writeFPMQuadlet, buildFPMImageTo = origWrite, origBuild
 		ensureXdebugIni, startUnitFn, restartUnitFn = origXdebug, origStart, origRestart
+		ensureEnvDirFn, containerRunningFn = origEnvDir, origRunning
 	})
-	writeFPMQuadlet = func(string) error { return nil }
+	ensureEnvDirFn = func() {}
+	containerRunningFn = func(string) (bool, error) { return false, nil }
+	writeFPMQuadlet = func(string) (bool, error) { return false, nil }
 	ensureXdebugIni = func(string) error { return nil }
 }
 
@@ -61,6 +65,24 @@ func TestEnsureFPMQuadletTo_restartsOnlyWhenTheImageWasRebuilt(t *testing.T) {
 	}
 	if len(restarted) != 1 || restarted[0] != "lerd-php83-fpm" {
 		t.Errorf("restarted = %v, want [lerd-php83-fpm]", restarted)
+	}
+}
+
+// On macOS a start re-creates the container, so lerd start restoring sites must
+// leave a running FPM on an unchanged image and unit alone.
+func TestEnsureFPMQuadletTo_leavesARunningContainerAlone(t *testing.T) {
+	stubEnsurePath(t)
+	touched := 0
+	startUnitFn = func(string) error { touched++; return nil }
+	restartUnitFn = func(string) error { touched++; return nil }
+	containerRunningFn = func(string) (bool, error) { return true, nil }
+	buildFPMImageTo = func(_ string, _ bool, _ io.Writer) (bool, error) { return false, nil }
+
+	if err := ensureFPMQuadletTo("8.3", io.Discard); err != nil {
+		t.Fatalf("ensureFPMQuadletTo: %v", err)
+	}
+	if touched != 0 {
+		t.Errorf("a running container on an unchanged image must not be started again, touched %d times", touched)
 	}
 }
 
@@ -117,5 +139,46 @@ func TestRestartRebuiltFPMUnits_nothingRebuiltBouncesNothing(t *testing.T) {
 
 	if restarted != 0 {
 		t.Errorf("restarted %d units for a fetch that rebuilt nothing", restarted)
+	}
+}
+
+// A unit rewritten under a running container (a new mount after an upgrade)
+// must bounce it too, or FPM keeps running on the old unit until a restart.
+func TestEnsureFPMQuadletTo_restartsWhenTheUnitChanged(t *testing.T) {
+	stubEnsurePath(t)
+
+	var restarted []string
+	startUnitFn = func(string) error { return nil }
+	restartUnitFn = func(name string) error { restarted = append(restarted, name); return nil }
+	writeFPMQuadlet = func(string) (bool, error) { return true, nil }
+	buildFPMImageTo = func(_ string, _ bool, _ io.Writer) (bool, error) { return false, nil }
+
+	if err := ensureFPMQuadletTo("8.3", io.Discard); err != nil {
+		t.Fatalf("ensureFPMQuadletTo: %v", err)
+	}
+	if !reflect.DeepEqual(restarted, []string{"lerd-php83-fpm"}) {
+		t.Errorf("restarted = %v, want [lerd-php83-fpm]", restarted)
+	}
+}
+
+// On macOS FPM bind-mounts /run/lerd/env from the Podman Machine's tmpfs, which
+// a freshly booted machine lacks, so the dir has to exist before FPM starts on
+// every path that starts it, not only lerd start. Issue #2415.
+func TestEnsureFPMQuadletTo_createsTheEnvDirBeforeStarting(t *testing.T) {
+	stubEnsurePath(t)
+	var steps []string
+	ensureEnvDirFn = func() { steps = append(steps, "mkdir") }
+	startUnitFn = func(string) error { steps = append(steps, "start"); return nil }
+	restartUnitFn = func(string) error { steps = append(steps, "restart"); return nil }
+
+	for _, rebuilt := range []bool{false, true} {
+		steps = nil
+		buildFPMImageTo = func(_ string, _ bool, _ io.Writer) (bool, error) { return rebuilt, nil }
+		if err := ensureFPMQuadletTo("8.4", io.Discard); err != nil {
+			t.Fatalf("ensureFPMQuadletTo: %v", err)
+		}
+		if len(steps) != 2 || steps[0] != "mkdir" {
+			t.Errorf("rebuilt=%v: steps = %v, want the env dir made before the unit starts", rebuilt, steps)
+		}
 	}
 }

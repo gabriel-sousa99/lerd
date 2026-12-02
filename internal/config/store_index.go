@@ -2,7 +2,9 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
+	"sync"
 )
 
 // cachedStoreEntry mirrors the framework store index fields that offline
@@ -15,6 +17,7 @@ type cachedStoreEntry struct {
 	Versions []string        `json:"versions"`
 	Latest   string          `json:"latest"`
 	Detect   []FrameworkRule `json:"detect"`
+	BasedOn  string          `json:"based_on,omitempty"`
 }
 
 // StorePackageEntry is one composer package the store publishes declarations
@@ -27,25 +30,35 @@ type StorePackageEntry struct {
 	Latest   string   `json:"latest,omitempty"`
 }
 
+// Package types a package definition may declare: composer, the default a
+// file without a type has, and npm.
+const (
+	PackageComposer = "composer"
+	PackageNPM      = "npm"
+)
+
 // cachedStoreIndex mirrors the store index fields the config package reads.
 type cachedStoreIndex struct {
 	Frameworks []cachedStoreEntry  `json:"frameworks"`
 	Packages   []StorePackageEntry `json:"packages"`
+	// NPMPackages are listed apart from Packages, which a lerd that predates
+	// them fetches whole on update and would refuse an npm name from.
+	NPMPackages []StorePackageEntry `json:"npm_packages"`
+	Starters    []StoreStarterEntry `json:"starters"`
 }
 
 // loadCachedStoreIndex reads the locally cached framework store index. Returns
 // nil when the cache is absent or unreadable (e.g. a fresh machine that has not
 // reached the store yet), so callers fall back to the built-in adapters.
 func loadCachedStoreIndex() *cachedStoreIndex {
-	data, err := os.ReadFile(StoreIndexFile())
-	if err != nil {
-		return nil
-	}
-	var idx cachedStoreIndex
-	if json.Unmarshal(data, &idx) != nil {
-		return nil
-	}
-	return &idx
+	idx, _ := loadStoreFile(StoreIndexFile(), func(data []byte) (*cachedStoreIndex, bool) {
+		var idx cachedStoreIndex
+		if json.Unmarshal(data, &idx) != nil {
+			return nil, false
+		}
+		return &idx, true
+	})
+	return idx
 }
 
 func loadCachedStoreEntries() []cachedStoreEntry {
@@ -66,6 +79,34 @@ func cachedStorePackages() []StorePackageEntry {
 		return nil
 	}
 	return idx.Packages
+}
+
+// cachedStoreNPMPackages returns the npm packages the store publishes a
+// definition for.
+func cachedStoreNPMPackages() []StorePackageEntry {
+	idx := loadCachedStoreIndex()
+	if idx == nil {
+		return nil
+	}
+	return idx.NPMPackages
+}
+
+var warnedPackageTypes sync.Map
+
+// packageTypeIs reports whether a package definition is of the type its index
+// list says; a type lerd does not know is reported once and never read as one.
+func packageTypeIs(pkg *FrameworkPackage, want string) bool {
+	got := pkg.Type
+	if got == "" {
+		got = PackageComposer
+	}
+	if got != PackageComposer && got != PackageNPM {
+		if _, seen := warnedPackageTypes.LoadOrStore(pkg.Package, true); !seen {
+			fmt.Fprintf(os.Stderr, "lerd: store package %s has type %q, which this lerd does not know; update lerd to use it\n", pkg.Package, pkg.Type)
+		}
+		return false
+	}
+	return got == want
 }
 
 // projectOwnsFramework reports whether a framework name belongs to the projects

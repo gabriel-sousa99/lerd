@@ -10,9 +10,11 @@ import (
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
+	"github.com/gabriel-sousa99/lerd/internal/nativephp"
 	"github.com/gabriel-sousa99/lerd/internal/php"
+	"github.com/gabriel-sousa99/lerd/internal/plugins"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 // fpmReadyTimeout bounds the wait for a freshly started FPM container. Long
@@ -28,6 +30,7 @@ var (
 	ensureFPMReadyFn   = podman.EnsureFPMReady
 	imageStaleFn       = podman.FPMImageStale
 	imageExistsFn      = podman.FPMImageExists
+	nativeRuntimeFn    = (*config.Site).IsNative
 	detectWorktreesFn  = gitpkg.DetectWorktrees
 
 	// phpConstraintsFor is everything the site has to satisfy at once. The
@@ -44,27 +47,38 @@ var (
 	getFrameworkFn = config.GetFrameworkForDir
 
 	phpConstraintsFor = func(site *config.Site) []string {
-		project := php.ComposerPHPConstraint(site.Path)
 		// What the resolved tree requires, which can be stricter than what the
 		// project's own manifest claims, and is what the first request obeys.
-		locked := php.LockedPlatformPHPConstraint(site.Path)
-		framework := ""
-		if site.Framework != "" {
-			if fw, ok := getFrameworkFn(site.Framework, site.Path); ok && !fw.VersionGuessed {
-				framework = phpRangeConstraint(fw.PHP.Min, fw.PHP.Max)
-			}
-		}
-		switch {
-		case framework == "":
-			return compactConstraints(project, locked)
-		case project == "":
-			return compactConstraints(framework, locked)
-		case !php.ConstraintsOverlap(framework, project):
-			return compactConstraints(project, locked)
-		}
-		return compactConstraints(framework, project, locked)
+		return compactConstraints(append(manifestPHPConstraints(site), php.LockedPlatformPHPConstraint(site.Path))...)
+	}
+
+	// alignConstraintsFor reads the checked-out composer.lock instead of vendor/,
+	// which a branch switch leaves from the previous branch until composer runs.
+	alignConstraintsFor = func(site *config.Site) []string {
+		return compactConstraints(append(manifestPHPConstraints(site), php.LockPHPConstraints(site.Path)...)...)
 	}
 )
+
+// manifestPHPConstraints is the framework definition's range and the project's
+// composer.json requirement, with a range that cannot meet the project left out.
+func manifestPHPConstraints(site *config.Site) []string {
+	project := php.ComposerPHPConstraint(site.Path)
+	framework := ""
+	if site.Framework != "" {
+		if fw, ok := getFrameworkFn(site.Framework, site.Path); ok && !fw.VersionGuessed {
+			framework = phpRangeConstraint(fw.PHP.Min, fw.PHP.Max)
+		}
+	}
+	switch {
+	case framework == "":
+		return compactConstraints(project)
+	case project == "":
+		return compactConstraints(framework)
+	case !php.ConstraintsOverlap(framework, project):
+		return compactConstraints(project)
+	}
+	return compactConstraints(framework, project)
+}
 
 // compactConstraints drops the empty entries, so a caller can hand over whatever
 // it found without checking each one.
@@ -117,6 +131,9 @@ type PHPVersionResult struct {
 	Stale bool
 	// NotInstalled reports that lerd has never built this version at all.
 	NotInstalled bool
+	// Native reports that the version runs from a host build, which lerd
+	// fetches rather than builds, so php:rebuild is the wrong advice.
+	Native bool
 }
 
 // PHPRangeError reports a version the site is not allowed to run, and what it
@@ -156,6 +173,7 @@ func (e *PHPRangeError) Error() string {
 //  5. Re-link FrankenPHP, or fall back to FPM below its minimum version.
 //  6. Ensure the FPM quadlet and xdebug ini exist for the new version.
 //  7. Regenerate the nginx vhost (SSL or plain) and reload.
+//  8. Move the site's running workers onto the new version.
 //
 // It never builds an image and never prompts: callers own both, because only
 // they know whether a human is waiting.
@@ -183,8 +201,14 @@ func SetSitePHPVersion(site *config.Site, version string, opts PHPVersionOpts) (
 			Best:        php.BestInstalledFor(constraints...),
 		}
 	}
-	gap := imageGapFn(version)
-	res.Missing, res.Stale, res.NotInstalled = gap.missing, gap.stale, gap.notInstalled
+	// A site served natively runs on a host build, with no image to be missing,
+	// stale or short of the declared set; every other site keeps its image.
+	if nativeRuntimeFn(site) {
+		res.Native, res.NotInstalled = true, !nativephp.Installed(version)
+	} else {
+		gap := imageGapFn(version)
+		res.Missing, res.Stale, res.NotInstalled = gap.missing, gap.stale, gap.notInstalled
+	}
 
 	if opts.Branch != "" {
 		return res, setWorktreePHPVersion(site, opts.Branch, version)
@@ -235,6 +259,7 @@ func SetSitePHPVersion(site *config.Site, version string, opts PHPVersionOpts) (
 	// request after a switch is served, which matters most the first time a
 	// freshly built version is used and nothing has started it yet.
 	_ = ensureFPMReadyFn(res.Version, fpmReadyTimeout)
+	ResyncSiteWorkers(site)
 
 	// Changing version starts no systemd unit, so the shared hook would not
 	// otherwise fire and every open dashboard would keep showing the old
@@ -243,6 +268,9 @@ func SetSitePHPVersion(site *config.Site, version string, opts PHPVersionOpts) (
 	if podman.AfterUnitChange != nil {
 		podman.AfterUnitChange("site:" + site.Name)
 	}
+	payload := plugins.SitePayload(site)
+	payload["php_version"] = version
+	plugins.Emit(plugins.EventSitePHPChanged, payload)
 	return res, nil
 }
 
@@ -294,7 +322,7 @@ func regenerateSiteVhost(site *config.Site, version string) error {
 		}
 		return nil
 	}
-	if err := nginx.GenerateVhost(*site, version); err != nil {
+	if err := webserver.ApplySite(*site); err != nil {
 		return fmt.Errorf("regenerating vhost: %w", err)
 	}
 	return nil
@@ -325,9 +353,9 @@ func setWorktreePHPVersion(site *config.Site, branch, version string) error {
 		}
 		_ = podman.EnsureXdebugIni(version)
 		if site.Secured {
-			err = nginx.GenerateWorktreeSSLVhost(wt.Domain, wt.Path, version, site.PrimaryDomain(), site.Name, wt.Branch)
+			err = webserver.ApplyWorktree(wt.Domain, wt.Path, version, site.PrimaryDomain(), site.Name, wt.Branch, true)
 		} else {
-			err = nginx.GenerateWorktreeVhost(wt.Domain, wt.Path, version, site.Name, wt.Branch)
+			err = webserver.ApplyWorktree(wt.Domain, wt.Path, version, "", site.Name, wt.Branch, false)
 		}
 		if err != nil {
 			return fmt.Errorf("regenerating worktree vhost: %w", err)

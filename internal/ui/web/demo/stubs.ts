@@ -17,6 +17,8 @@ import nodeVersions from './fixtures/node-versions.json';
 import phpInstallable from './fixtures/php-installable.json';
 import lanStatus from './fixtures/lan_status.json';
 import dumpsStatus from './fixtures/dumps_status.json';
+import { fakeLensAnswer } from '$lib/fakeLensAnswer';
+import { demoRequestEvents, ridFor } from './requests';
 import profilerStatus from './fixtures/profiler_status.json';
 import stats from './fixtures/stats.json';
 import disk from './fixtures/disk.json';
@@ -24,11 +26,17 @@ import workersHealth from './fixtures/workers_health.json';
 import databasesFixture from './fixtures/databases.json';
 import autoSnapshot from './fixtures/auto-snapshot.json';
 import docsFixture from './fixtures/docs.json';
+import pluginsFixture from './fixtures/plugins.json';
+import shareTools from './fixtures/share-tools.json';
+import nodeStatus from './fixtures/node-status.json';
+import serviceConfig from './fixtures/service-config.json';
+import phpExtensions from './fixtures/php-extensions.json';
 
-// Demo follows the system theme (auto). Reset any stale value a previous demo
-// session may have pinned, so it isn't stuck on a forced light/dark.
+// The landing page passes its own light or dark mode so the demo opens matching
+// it; otherwise the demo follows the system, never a value a previous visit pinned.
 try {
-  localStorage.setItem('lerd-theme', 'auto');
+  const wanted = new URLSearchParams(location.search).get('theme');
+  localStorage.setItem('lerd-theme', wanted === 'light' || wanted === 'dark' ? wanted : 'auto');
 } catch {
   /* private mode */
 }
@@ -66,6 +74,24 @@ const ROUTES: Record<string, unknown> = {
   '/api/stats': stats,
   '/api/disk': disk,
   '/api/workers/health': workersHealth,
+  '/api/share-tools': shareTools,
+  '/api/node-versions/status': nodeStatus,
+  '/api/plugins': pluginsFixture.plugins,
+  '/api/plugin-manager': pluginsFixture.managed,
+  '/api/plugin-manager/catalog': pluginsFixture.catalog,
+  '/api/plugin-revocations': [],
+  '/api/page-plugins': [],
+  '/api/remote-control': { enabled: false, full_access: false, username: '' },
+  '/api/push/devices': [],
+  '/api/machine/memory': { kills: null },
+  '/api/runs': { runs: [] },
+  '/api/themes': { errors: [], themes: [] },
+  '/api/notifications/target': {
+    target: 'browser',
+    native_supported: false,
+    app_installed: false,
+    kinds: { dump: false, job_failed: true, mail: true, message: true, nplusone: true, op_done: true, plugin_failed: true, plugin_message: true, slow_route: true, snapshot: true, update_available: true, worker_failed: true },
+  },
 };
 
 // ---- Example payloads for the editor / REPL tabs ----
@@ -367,8 +393,17 @@ function analyticsFor(domain: string, range: string): unknown {
       at_millis: nowMin - (p.throughput.length - 1 - i) * minute,
       count,
     })),
-    routes: p.routes,
+    // acme.test's requests carry captured events, so its slow routes and recent
+    // rows open into a populated inspector; other sites keep the plain timing.
+    routes: p.routes.map((r) => {
+      const rid = domain === 'acme.test' ? ridFor(r.route) : undefined;
+      if (!rid) return r;
+      const at = p.recent.find((x) => x.route === r.route);
+      const uri = at?.uri ?? (r.example || r.route.split(' ')[1]);
+      return { ...r, slowest: { at_millis: now - (at?.agoSec ?? 60) * 1000, uri, status: at?.status ?? 200, millis: r.recent_p95_millis, rid } };
+    }),
     recent: p.recent.map((r) => ({
+      rid: domain === 'acme.test' ? ridFor(r.route) : undefined,
       at_millis: now - r.agoSec * 1000,
       method: r.method,
       route: r.route,
@@ -440,9 +475,10 @@ const DOCTOR_LARAVEL = {
     { name: 'migrations', label: 'Migrations', status: 'warn', detail: '2 pending migrations', fix: 'migrate' },
     { name: 'env_drift', label: '.env drift', status: 'ok' },
     { name: 'storage_link', label: 'Storage link', status: 'ok' },
+    { name: 'worker_env', label: 'Worker Env', status: 'warn', detail: 'horizon needs QUEUE_CONNECTION=redis (currently sync), lerd skips it', fix: 'worker_env_set' },
   ],
   failures: 0,
-  warnings: 1,
+  warnings: 2,
 };
 const DOCTOR_OK = {
   checks: [{ name: 'serving', label: 'Serving over HTTPS', status: 'ok' }],
@@ -546,6 +582,22 @@ function presetInstallStream(name: string, version: string): Response {
     `${JSON.stringify({ phase: 'waiting_ready' })}\n` +
     `${JSON.stringify({ phase: 'done', name: svcName })}\n`;
   return new Response(body, { status: 200, headers: { 'content-type': 'application/x-ndjson' } });
+}
+
+// The Dumps lens reads this list rather than the stream, so it carries the
+// stream's dump() calls too, or the Dumps tab would only ever say it is waiting.
+const DEMO_EVENTS = [...demoRequestEvents(), ...(debugEvents().filter((e) => e.kind === 'dump') as unknown as ReturnType<typeof demoRequestEvents>)];
+
+// Every checkout reports some local work and a commit to pull, so the site
+// header shows its git buttons the way it does on a busy branch.
+function gitCheckouts(domain: string): unknown[] {
+  const site = (sites as Array<{ domain: string; path: string; branch?: string; worktrees?: Array<{ branch: string; path: string }> }>).find((s) => s.domain === domain);
+  if (!site) return [];
+  const dirty = { staged: 1, modified: 3, untracked: 1, conflicted: 0, ahead: 2, behind: 1, upstream: true };
+  return [
+    { ...dirty, branch: site.branch || 'main', path: site.path, main: true },
+    ...(site.worktrees ?? []).map((w) => ({ ...dirty, modified: 1, staged: 0, untracked: 0, ahead: 0, behind: 0, branch: w.branch, path: w.path, main: false })),
+  ];
 }
 
 const realFetch = window.fetch.bind(window);
@@ -652,7 +704,8 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
   if (appLogsMatch && method === 'GET') {
     const file = appLogsMatch[2];
     if (!file) return jsonResponse({ files: APP_LOG_FILES });
-    if (file !== 'clear') return jsonResponse({ entries: appLogEntries() });
+    // One page holds the whole demo log, so older pages are empty.
+    if (file !== 'clear') return jsonResponse(qs.get('offset') && qs.get('offset') !== '0' ? { entries: [], more: false } : { entries: appLogEntries(), more: false });
   }
 
   // Worktrees
@@ -695,6 +748,16 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
   }
   if (/\/tinker$/.test(path)) return jsonResponse(TINKER_RESPONSE);
 
+  // The nginx image update clears the flag it answered, and the check reports
+  // it, so the System page settles like a real update.
+  const nginxStatus = status.nginx as { update_available?: boolean };
+  if (path === '/api/nginx/update' && method === 'POST') {
+    nginxStatus.update_available = false;
+    return jsonResponse({ ok: true, updated: true });
+  }
+  if (path === '/api/nginx/check' && method === 'POST')
+    return jsonResponse({ ok: true, update_available: Boolean(nginxStatus.update_available) });
+
   // Nginx — global /api/nginx and per-site /api/sites/<domain>/nginx (+ /backups)
   if (path.includes('/nginx')) {
     if (path.includes('/backups')) return /\/backups\/.+/.test(path) ? textResponse(NGINX_TEXT) : jsonResponse([]);
@@ -705,6 +768,20 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
   if (method === 'GET' && /\/php-versions\/[^/]+\/config$/.test(path))
     return jsonResponse({ path: '~/.config/lerd/php/8.4/php.ini', content: PHP_INI_TEXT, exists: true });
 
+  if (method === 'GET' && /\/php-versions\/[^/]+\/extensions$/.test(path)) return jsonResponse(phpExtensions);
+  if (method === 'GET' && /\/config\/backups$/.test(path)) return jsonResponse([]);
+  // Each engine's user tuning file; MariaDB reads the same file as MySQL.
+  const svcConfig = path.match(/^\/api\/services\/([^/]+)\/config$/);
+  if (svcConfig && method === 'GET') {
+    const engine = svcConfig[1].replace(/-.*/, '').replace('mariadb', 'mysql') as keyof typeof serviceConfig;
+    return jsonResponse(serviceConfig[engine] ?? { supported: false });
+  }
+  if (method === 'GET' && /^\/api\/browser-logs\/sites\/[^/]+$/.test(path))
+    return jsonResponse({ enabled: true, console: ['error', 'warn'], network: [], navigation: true, resources: false, events: [], presets: {} });
+  if (method === 'GET' && /^\/api\/sites\/[^/]+\/env\/propose$/.test(path))
+    return jsonResponse({ file: '.env', current: ENV_TEXT, merged: ENV_TEXT, added: [], addedLines: [], required: [], optional: [], entries: [] });
+  if (method === 'GET' && /^\/api\/plugin-manager\/[^/]+\/logs$/.test(path)) return jsonResponse([]);
+
   // Overview "Actions": command list, doctor report, and running a command.
   const cmdRun = path.match(/^\/api\/sites\/([^/]+)\/commands\/([^/]+)\/run$/);
   if (cmdRun && method === 'POST')
@@ -712,7 +789,14 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
   const cmdList = path.match(/^\/api\/sites\/([^/]+)\/commands$/);
   if (cmdList) return jsonResponse({ commands: commandsFor(decodeURIComponent(cmdList[1])) });
   const doctorMatch = path.match(/^\/api\/sites\/([^/]+)\/doctor$/);
-  if (doctorMatch) return jsonResponse(doctorFor(decodeURIComponent(doctorMatch[1])));
+  if (doctorMatch) {
+    // The doctor streams each check as it finishes, then the report, like the daemon.
+    const report = doctorFor(decodeURIComponent(doctorMatch[1])) as { checks: unknown[] };
+    const body =
+      report.checks.map((c) => `event: check\ndata: ${JSON.stringify(c)}\n\n`).join('') +
+      `event: done\ndata: ${JSON.stringify(report)}\n\n`;
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  }
 
   // Managed host tools. The check re-reads the pins, which in the demo are the
   // ones already loaded, and an update applies the pin so the card that asked
@@ -731,12 +815,70 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
   }
 
   // Static fixtures
-  if (path in ROUTES) return jsonResponse(ROUTES[path]);
+  // Share settings are answers the dialog reads back, so they have to stick.
+  if (path === '/api/share-tools' && method === 'POST') {
+    const b = JSON.parse(String(init?.body || '{}')) as { base_domain?: string; ngrok_token?: string; ngrok_args?: string; public_base_domain?: string };
+    const st = shareTools as Record<string, unknown>;
+    if (b.base_domain !== undefined) Object.assign(st, { base_domain: b.base_domain, base_domain_answered: true });
+    if (b.ngrok_token !== undefined) st.ngrok_token_set = b.ngrok_token !== '';
+    if (b.ngrok_args !== undefined) st.ngrok_args = b.ngrok_args;
+    if (b.public_base_domain !== undefined) st.public_base_domain = b.public_base_domain;
+    return jsonResponse({ ok: true });
+  }
+  // A page-plugin switch answers with the site's switches; the demo has none.
+  if (path === '/api/page-plugins' && method === 'POST') return jsonResponse([]);
+  // The fixtures are what a read returns; a write to the same path is a save.
+  if (path in ROUTES && (method === 'GET' || method === 'HEAD')) return jsonResponse(ROUTES[path]);
 
   // Toggles / actions: pretend they succeeded so the UI flips optimistically.
+  // Resizing the Debug buffer answers with the full status, which the store keeps.
+  if (path === '/api/dumps/buffer' && method === 'POST') {
+    const { size } = JSON.parse(String(init?.body || '{}')) as { size?: number };
+    if (size) dumpsStatus.capacity = size;
+    return jsonResponse(dumpsStatus);
+  }
+  // A plugin's schedule and notification switches are answers the card reads
+  // back, so they have to stick or the switch springs back.
+  const pluginSwitch = path.match(/^\/api\/plugin-manager\/([^/]+)\/(schedule|notifications)$/);
+  if (pluginSwitch && method === 'POST') {
+    const { allowed } = JSON.parse(String(init?.body || '{}')) as { allowed?: boolean };
+    const plugin = (pluginsFixture.managed as Array<Record<string, unknown>>).find((m) => m.name === decodeURIComponent(pluginSwitch[1]));
+    if (plugin) plugin[pluginSwitch[2] === 'schedule' ? 'schedule' : 'notifications'] = allowed ? 'allowed' : 'denied';
+    return jsonResponse({ ok: true });
+  }
+  // Updates change what the next read sees, so the card they came from settles.
+  const nodeUpdate = path.match(/^\/api\/node-versions\/(\d+)\/update$/);
+  if (nodeUpdate && method === 'POST') {
+    const v = (nodeStatus as { major: string; installed: string; latest: string; update_available: boolean }[]).find((n) => n.major === nodeUpdate[1]);
+    if (v) Object.assign(v, { installed: v.latest, update_available: false });
+    return jsonResponse({ ok: true });
+  }
+  const phpRebuild = path.match(/^\/api\/php-versions\/([\d.]+)\/rebuild$/);
+  if (phpRebuild && method === 'POST') {
+    const fpm = (status.php_fpms as { version: string; update_available?: boolean }[]).find((f) => f.version === phpRebuild[1]);
+    if (fpm) fpm.update_available = false;
+    const body =
+      `event: line\ndata: Rebuilding the PHP ${phpRebuild[1]} image on the newer base…\n\n` +
+      `event: done\ndata: ${JSON.stringify({ ok: true, version: phpRebuild[1] })}\n\n`;
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  }
   if (method !== 'GET' && method !== 'HEAD') return jsonResponse({ ok: true });
   // Anything else we didn't fixture (push keys, favicons, …) — harmless empty.
-  if (path.startsWith('/api/')) return jsonResponse({});
+  // The download notice before a service is added; a preset's image is not on this machine.
+  if (path === '/api/image-estimate') {
+    const preset = qs.get('preset') || qs.get('service') || 'service';
+    return jsonResponse({ image: `docker.io/library/${preset}:${qs.get('version') || 'latest'}`, bytes: 118_400_000, local: false });
+  }
+  if (path === '/api/dumps') return jsonResponse(DEMO_EVENTS.filter((e) => e.ctx.rid === qs.get('rid')));
+  if (path === '/api/sites/git-status') return jsonResponse({ checkouts: gitCheckouts(qs.get('domain') || '') });
+  if (path.startsWith('/api/dumps/') && path !== '/api/dumps/status' && path !== '/api/dumps/stream')
+    return jsonResponse(fakeLensAnswer(DEMO_EVENTS, path + search));
+  if (path.startsWith('/api/')) {
+    // A page asking for something no fixture answers renders empty; the release
+    // check drives the demo and collects these to find what still needs data.
+    console.warn('[demo] no fixture for GET ' + path);
+    return jsonResponse({});
+  }
   return realFetch(input as RequestInfo, init);
 };
 
@@ -797,6 +939,8 @@ function debugEvents(): Array<Record<string, unknown>> {
   A('query', { data: { sql: 'select * from `orders` where `id` = ?', bindings: [42], time_ms: 0.6, connection: 'mysql', rw_type: 'read' }, src: { file: 'app/Models/Order.php', line: 31 } }, 9000);
   A('query', { data: { sql: 'select * from `order_items` where `order_id` in (?, ?, ?)', bindings: [42, 43, 44], time_ms: 1.4, connection: 'mysql', rw_type: 'read' }, src: { file: 'app/Models/Order.php', line: 52 } }, 8800);
   A('dump', { text: 'App\\Models\\Order {#812\n  id: 42,\n  total: "249.00",\n  status: "shipped",\n}', src: { file: 'app/Http/Controllers/OrderController.php', line: 48 } }, 8600);
+  A('dump', { label: '$cart', text: 'array:3 [\n  "items" => 3\n  "subtotal" => 229.0\n  "coupon" => null\n]', src: { file: 'app/Http/Controllers/OrderController.php', line: 52 } }, 8550);
+  A('dump', { label: 'shipping', text: 'Illuminate\\Support\\Collection {#901\n  #items: array:2 [\n    0 => "standard"\n    1 => "express"\n  ]\n}', src: { file: 'app/Services/Shipping.php', line: 27 } }, 8500);
   A('event', { data: { name: 'App\\Events\\OrderShipped', listeners: 2 }, src: { file: 'app/Events/OrderShipped.php', line: 18 } }, 8400);
   A('mail', { data: { subject: 'Your order has shipped', from: ['shop@acme.test'], to: ['jane@acme.test'] }, src: { file: 'app/Mail/OrderShipped.php', line: 22 } }, 8200);
   A('job', { data: { class: 'App\\Jobs\\SendShipmentNotification', status: 'processed', connection: 'redis' }, src: { file: 'app/Jobs/SendShipmentNotification.php', line: 14 } }, 8000);

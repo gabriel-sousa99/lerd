@@ -4,10 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"slices"
+	"os"
 
-	"github.com/gabriel-sousa99/lerd/internal/certs"
-	"github.com/gabriel-sousa99/lerd/internal/composer"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
 	"github.com/gabriel-sousa99/lerd/internal/tools"
 	"github.com/spf13/cobra"
@@ -17,8 +15,8 @@ import (
 func NewToolsUpdateCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "tools:update",
-		Short: "Update composer, fnm and mkcert to their pinned versions",
-		Long:  "Re-downloads any managed host tool whose installed version differs from the pinned one. Tools that are not installed (e.g. fnm on an nvm-managed setup) are left alone.",
+		Short: "Update composer, mise and other managed host tools to their pinned versions",
+		Long:  "Re-downloads any managed host tool whose installed version differs from the pinned one. Tools that are not installed (e.g. mise on an nvm-managed setup) are left alone, and so is a mise lerd did not install itself.",
 		RunE:  runToolsUpdate,
 	}
 }
@@ -29,6 +27,10 @@ func runToolsUpdate(_ *cobra.Command, _ []string) error {
 	updated, failed := 0, 0
 	var firstErr error
 	for _, s := range tools.StatusAll(context.Background()) {
+		if s.External {
+			feedback.Note(s.Name + " was not installed by lerd, leaving it alone")
+			continue
+		}
 		if !s.Present {
 			feedback.Note(s.Name + " is not installed, skipping")
 			continue
@@ -69,16 +71,22 @@ func runToolsUpdate(_ *cobra.Command, _ []string) error {
 // can be tested without a network.
 var updateToolFn = updateTool
 
-// updateTool reinstalls one tool at its pinned version. fnm goes through the
-// zip extract; composer and mkcert are plain binary swaps.
+// updateTool reinstalls one tool at its pinned version. fnm and mise go through
+// their archive extract; composer is a plain binary swap.
 func updateTool(pins *pinnedTools, name string) error {
 	switch name {
+	case "nginx":
+		return upgradeHostNginx()
 	case "fnm":
 		return installFnm(pins, io.Discard)
-	case "mkcert":
-		return replaceTool(pins, name, certs.MkcertPath(), io.Discard)
+	case "mise":
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return fmt.Errorf("mise update: %w", err)
+		}
+		return installMise(pins, home, io.Discard)
 	default:
-		return replaceTool(pins, name, composer.PharPath(), io.Discard)
+		return replaceTool(pins, name, tools.Path(name), io.Discard)
 	}
 }
 
@@ -89,9 +97,18 @@ func updateTool(pins *pinnedTools, name string) error {
 //
 // The name is checked against the managed set rather than trusted, since it
 // arrives from a request and decides which path gets written.
-func UpdateOneTool(name string) error {
-	if !slices.Contains(tools.Names(), name) {
-		return fmt.Errorf("unknown tool %q", name)
+func UpdateOneTool(requested string) error {
+	// Homebrew's nginx is listed with lerd's tools but is not one it downloads.
+	if requested == "nginx" {
+		var pins pinnedTools
+		return updateToolFn(&pins, "nginx")
+	}
+	name, ok := tools.Managed(requested)
+	if !ok {
+		return fmt.Errorf("unknown tool %q", requested)
+	}
+	if !tools.LerdOwned(name) {
+		return fmt.Errorf("%s was not installed by lerd, so lerd leaves it alone", name)
 	}
 	var pins pinnedTools
 	return updateToolFn(&pins, name)

@@ -27,7 +27,7 @@ func (s stubUnitStatus) UnitStatus(name string) (string, error) {
 }
 func (s stubUnitStatus) AllUnitStates() map[string]string { return nil }
 
-// idleWorkerResumable must mirror resumeWorkerByName exactly: a worker the resume
+// idleWorkerResumable must mirror resumeWorkersByName exactly: a worker the resume
 // path can't bring back (an orphaned unit with no framework definition) must be
 // reported non-resumable so idle-suspend never strands it stopped.
 func TestIdleWorkerResumable(t *testing.T) {
@@ -56,7 +56,7 @@ func TestIdleWorkerResumable(t *testing.T) {
 	site := &config.Site{Name: "site", Framework: "laravel", Path: dir}
 	cases := map[string]bool{
 		"queue":             true,  // framework worker
-		"stripe":            true,  // handled explicitly by resumeWorkerByName
+		"stripe":            true,  // handled explicitly by resumeWorkersByName
 		hostProxyWorkerName: true,  // resumable while the project declares a proxy
 		"some-orphan-unit":  false, // no framework definition -> not resumable
 	}
@@ -67,7 +67,7 @@ func TestIdleWorkerResumable(t *testing.T) {
 	}
 
 	// With the proxy block removed, the host-proxy worker is no longer resumable
-	// (resumeWorkerByName would no-op), so idle-suspend must not stop it.
+	// (resumeWorkersByName would no-op), so idle-suspend must not stop it.
 	proj.Proxy = nil
 	if err := config.SaveProjectConfig(dir, proj); err != nil {
 		t.Fatal(err)
@@ -226,6 +226,58 @@ func TestIdleSuspendStateIsStale(t *testing.T) {
 	site.IdleSuspendedWorkers = nil
 	if IdleSuspendStateIsStale(site) {
 		t.Error("empty suspended set is never stale")
+	}
+}
+
+// A worker started after the site went to sleep, such as a dev command added to
+// .lerd.yaml, is missing from the list; the site is awake, not asleep. A vite
+// with no build to fall back to is left out, since suspend keeps it on purpose.
+func TestIdleSuspendStateIsStale_unlistedWorkerRunning(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", tmp)
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	dir := filepath.Join(tmp, "site")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".lerd.yaml"), []byte("framework: laravel\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	proj, err := config.LoadProjectConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj.CustomWorkers = map[string]config.FrameworkWorker{
+		"queue":   {Command: "php artisan queue:work"},
+		"horizon": {Command: "php artisan horizon"},
+		"vite":    {Command: "npm run dev"},
+	}
+	if err := config.SaveProjectConfig(dir, proj); err != nil {
+		t.Fatal(err)
+	}
+	site := &config.Site{Name: "site", Framework: "laravel", Path: dir, IdleSuspendedWorkers: []string{"queue"}}
+	t.Cleanup(func() { podman.UnitLifecycle = nil })
+
+	podman.UnitLifecycle = stubUnitStatus{active: map[string]bool{"lerd-horizon-site": true}}
+	if !IdleSuspendStateIsStale(site) {
+		t.Error("expected stale: horizon runs though the site is marked asleep")
+	}
+
+	podman.UnitLifecycle = stubUnitStatus{active: map[string]bool{"lerd-vite-site": true}}
+	if IdleSuspendStateIsStale(site) {
+		t.Error("expected not stale: a vite kept running by suspend is not drift")
+	}
+
+	// With a build to fall back to, vite can sleep, so a running one is drift.
+	build := filepath.Join(dir, sitePublicDir(site), "build")
+	if err := os.MkdirAll(build, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(build, "manifest.json"), []byte("{}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !IdleSuspendStateIsStale(site) {
+		t.Error("expected stale: vite runs though a build lets it sleep")
 	}
 }
 

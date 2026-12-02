@@ -17,6 +17,7 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
 	"github.com/gabriel-sousa99/lerd/internal/imagepull"
 	"github.com/gabriel-sousa99/lerd/internal/lifecycle"
+	"github.com/gabriel-sousa99/lerd/internal/nativephp"
 	phpPkg "github.com/gabriel-sousa99/lerd/internal/php"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/serviceops"
@@ -120,6 +121,7 @@ func NewServiceCmd() *cobra.Command {
 	cmd.AddCommand(newServiceStatusCmd())
 	cmd.AddCommand(newServiceListCmd())
 	cmd.AddCommand(newServiceAddCmd())
+	cmd.AddCommand(newServiceExternalCmd())
 	cmd.AddCommand(newServicePresetCmd())
 	cmd.AddCommand(newServiceSearchCmd())
 	cmd.AddCommand(newServiceUpdateCmd())
@@ -270,7 +272,7 @@ func adoptDefaultServiceDomains() {
 
 // domainSyncEnvFn is the seam the domain sweep re-execs the env step through,
 // swapped in tests so the sweep can be driven without a real project to write.
-var domainSyncEnvFn = runLerdEnvTo
+var domainSyncEnvFn = runLerdEnvKeepingDBTo
 
 // syncServiceDomainSites rewrites the env of every site that uses the service,
 // so a domain that just appeared or just went away reaches the projects pointing
@@ -285,6 +287,7 @@ func syncServiceDomainSites(service string, sites []config.Site) {
 	if len(sites) == 0 {
 		return
 	}
+	announceKeptDBs(sites)
 	bar := feedback.StartProgress(
 		fmt.Sprintf("rewriting .env for %d site%s using %s", len(sites), pluralS(len(sites)), service),
 		len(sites))
@@ -316,16 +319,12 @@ func newServiceStartCmd() *cobra.Command {
 		RunE: func(_ *cobra.Command, args []string) error {
 			name := args[0]
 
-			var image string
-			if isKnownService(name) {
-				image = podman.ServiceImage("lerd-" + name)
-			} else {
-				svc, loadErr := config.LoadCustomService(name)
-				if loadErr != nil {
+			if !isKnownService(name) {
+				if _, loadErr := config.LoadCustomService(name); loadErr != nil {
 					return fmt.Errorf("unknown service %q", name)
 				}
-				image = svc.Image
 			}
+			image := serviceops.StartImage(name)
 
 			if image != "" && !podman.ImageExists(image) {
 				imagepull.Plan{
@@ -415,6 +414,7 @@ func serviceUpdateHint(name, status string) string {
 }
 
 func newServiceUpdateCmd() *cobra.Command {
+	var all bool
 	cmd := &cobra.Command{
 		Use:   "update <service> [tag]",
 		Short: "Pull a newer image for a service and restart it",
@@ -422,9 +422,20 @@ func newServiceUpdateCmd() *cobra.Command {
 
 With no tag argument, applies the safe in-strategy update (e.g. mysql 8.4 → 8.4.9).
 Pass an explicit tag to opt into the cross-strategy upgrade (e.g. meilisearch
-v1.7.6 → v1.42.1) — this may require manual data migration; you've been warned.`,
-		Args: cobra.RangeArgs(1, 2),
+v1.7.6 → v1.42.1) — this may require manual data migration; you've been warned.
+
+With --all, applies the safe update to every installed service that has one,
+one at a time, and reports each failure without stopping the rest.`,
+		Args: func(cmd *cobra.Command, args []string) error {
+			if all {
+				return cobra.NoArgs(cmd, args)
+			}
+			return cobra.RangeArgs(1, 2)(cmd, args)
+		},
 		RunE: func(_ *cobra.Command, args []string) error {
+			if all {
+				return updateAllServices()
+			}
 			name := args[0]
 			targetImage := ""
 			if len(args) == 2 {
@@ -441,33 +452,84 @@ v1.7.6 → v1.42.1) — this may require manual data migration; you've been warn
 					targetImage = avail.CurrentImage + ":" + args[1]
 				}
 			}
-			emit := func(ev serviceops.PhaseEvent) {
-				switch ev.Phase {
-				case "checking_registry":
-					feedback.Line("checking registry")
-				case "pulling_image":
-					if ev.Message != "" {
-						feedback.Note(strings.TrimSpace(ev.Message))
-					} else if ev.Image != "" {
-						feedback.Line("pulling " + ev.Image + imagepull.Note(ev.Bytes))
-					}
-				case "writing_quadlet":
-					feedback.Line("writing quadlet for " + ev.Image)
-				case "restarting_unit":
-					feedback.Line("restarting " + ev.Unit)
-				case "done":
-					if ev.Message != "" {
-						feedback.Done(ev.Message)
-					} else {
-						feedback.Done("now on " + feedback.Val(ev.Image))
-					}
-				}
-			}
 			feedback.Begin()
-			return serviceops.UpdateServiceStreaming(name, targetImage, emit)
+			return serviceops.UpdateServiceStreaming(name, targetImage, printServiceUpdatePhase)
 		},
 	}
+	cmd.Flags().BoolVar(&all, "all", false, "Update every installed service that has a safe update")
 	return cmd
+}
+
+func printServiceUpdatePhase(ev serviceops.PhaseEvent) {
+	switch ev.Phase {
+	case "checking_registry":
+		feedback.Line("checking registry")
+	case "pulling_image":
+		if ev.Message != "" {
+			feedback.Note(strings.TrimSpace(ev.Message))
+		} else if ev.Image != "" {
+			feedback.Line("pulling " + ev.Image + imagepull.Note(ev.Bytes))
+		}
+	case "writing_quadlet":
+		feedback.Line("writing quadlet for " + ev.Image)
+	case "restarting_unit":
+		feedback.Line("restarting " + ev.Unit)
+	case "waiting_ready":
+		feedback.Line("waiting for " + ev.Unit + " to accept connections")
+	case "done":
+		if ev.Message != "" {
+			feedback.Done(ev.Message)
+		} else {
+			feedback.Done("now on " + feedback.Val(ev.Image))
+		}
+	}
+}
+
+// outdatedServices keeps the services the registry has a safe update for. A
+// failed lookup skips the service rather than guessing it is current or not.
+func outdatedServices(names []string, check func(string) (*serviceops.UpdateAvailability, error)) []string {
+	var out []string
+	for _, name := range names {
+		if avail, err := check(name); err == nil && avail != nil && avail.Available {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func installedServiceNames() []string {
+	var names []string
+	for _, svc := range knownServices() {
+		if serviceops.ServiceInstalled(svc) {
+			names = append(names, svc)
+		}
+	}
+	customs, _ := config.ListCustomServices()
+	for _, svc := range customs {
+		names = append(names, svc.Name)
+	}
+	return names
+}
+
+func updateAllServices() error {
+	names := outdatedServices(installedServiceNames(), serviceops.CheckUpdateAvailable)
+	if len(names) == 0 {
+		fmt.Println("All services are up to date.")
+		return nil
+	}
+	var failed []string
+	for _, name := range names {
+		feedback.Begin()
+		feedback.Line("updating " + feedback.Val(name))
+		if err := serviceops.UpdateServiceStreaming(name, "", printServiceUpdatePhase); err != nil {
+			feedback.Fail(fmt.Errorf("%s: %w", name, err))
+			failed = append(failed, name)
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("%d of %d services failed to update: %s", len(failed), len(names), strings.Join(failed, ", "))
+	}
+	return nil
 }
 
 func newServiceMigrateCmd() *cobra.Command {
@@ -551,20 +613,11 @@ Errors when no previous image is recorded — i.e. the service was never updated
 		RunE: func(_ *cobra.Command, args []string) error {
 			name := args[0]
 			emit := func(ev serviceops.PhaseEvent) {
-				switch ev.Phase {
-				case "pulling_image":
-					if ev.Message != "" {
-						feedback.Note(strings.TrimSpace(ev.Message))
-					} else if ev.Image != "" {
-						feedback.Line("pulling " + ev.Image + imagepull.Note(ev.Bytes))
-					}
-				case "writing_quadlet":
-					feedback.Line("writing quadlet for " + ev.Image)
-				case "restarting_unit":
-					feedback.Line("restarting " + ev.Unit)
-				case "done":
+				if ev.Phase == "done" {
 					feedback.Done("rolled back to " + feedback.Val(ev.Image))
+					return
 				}
+				printServiceUpdatePhase(ev)
 			}
 			feedback.Begin()
 			return serviceops.RollbackService(name, emit)
@@ -651,7 +704,14 @@ func newServiceListCmd() *cobra.Command {
 					status = "unknown"
 				}
 				ver := podman.ServiceVersionLabel(svc.Image)
-				name := svc.Name + " " + feedback.Dim("[custom]")
+				if svc.External != nil {
+					status, ver = serviceops.ExternalDBStatus(*svc.External), svc.External.VersionLabel()
+				}
+				tag := "[custom]"
+				if svc.Plugin != "" {
+					tag = "[plugin " + svc.Plugin + "]"
+				}
+				name := svc.Name + " " + feedback.Dim(tag)
 				rows = append(rows, []string{name, ver, statusCell(svc.Name, status), serviceUpdateHint(svc.Name, status)})
 				if len(svc.DependsOn) > 0 {
 					rows = append(rows, []string{feedback.Dim("↳ depends on: " + strings.Join(serviceops.DependencyDisplayNames(svc.DependsOn), ", ")), "", "", ""})
@@ -751,6 +811,7 @@ Or specify inline with flags (--name and --image are required):
 			if err := config.SaveCustomService(svc); err != nil {
 				return fmt.Errorf("saving service config: %w", err)
 			}
+			_ = config.SetServiceRemoved(svc.Name, false)
 			if err := ensureCustomServiceQuadlet(svc); err != nil {
 				return fmt.Errorf("writing quadlet: %w", err)
 			}
@@ -898,6 +959,7 @@ func ListInstallablePresets() ([]config.PresetMeta, error) {
 			seen[e.Name] = true
 			metas = append(metas, config.PresetMeta{
 				Name:           e.Name,
+				Label:          e.Label,
 				Description:    e.Description,
 				Dashboard:      e.Dashboard,
 				DependsOn:      e.DependsOn,
@@ -905,9 +967,13 @@ func ListInstallablePresets() ([]config.PresetMeta, error) {
 				Versions:       e.Versions,
 				DefaultVersion: e.DefaultVersion,
 				Category:       e.Category,
+				Family:         e.Family,
+				EnvRole:        e.EnvRole,
 				Icon:           e.Icon,
 				Color:          config.NormalizeBrandColor(e.Color),
 				AdminFor:       e.AdminFor,
+				AdminRank:      e.AdminRank,
+				SuggestFor:     e.SuggestFor,
 			})
 		}
 	}
@@ -1056,9 +1122,14 @@ func newServiceRemoveCmd() *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			name := args[0]
+			if err := serviceops.RequireRemovable(name, purge); err != nil {
+				return err
+			}
+			existing, _ := config.LoadCustomService(name)
+			external := existing != nil && existing.External != nil
 
 			feedback.Begin()
-			if purge {
+			if purge && !external {
 				feedback.Note("removing service " + name + " and ALL its data at " + config.DataSubDir(name))
 			}
 
@@ -1084,7 +1155,7 @@ func newServiceRemoveCmd() *cobra.Command {
 				fmt.Printf("    WARN: client shims: %v\n", err)
 			}
 
-			if !purge {
+			if !purge && !external {
 				fmt.Printf("Data at %s was NOT removed. Pass --purge to wipe it.\n", config.DataSubDir(name))
 			}
 			return nil
@@ -1192,6 +1263,20 @@ func installedServiceDefinition(name string, inline *config.CustomService) *conf
 		return installed
 	}
 	return inline
+}
+
+// restoreInlineService brings back a site's inline service on install. A unit
+// written without its definition runs as an orphan the rest of lerd calls not
+// installed, so a service with no installed YAML gets the site's copy saved too.
+func restoreInlineService(name string, inline *config.CustomService) error {
+	def := installedServiceDefinition(name, inline)
+	if _, err := config.LoadCustomService(name); err != nil {
+		def.Name = name
+		if err := config.SaveCustomService(def); err != nil {
+			return err
+		}
+	}
+	return ensureCustomServiceQuadlet(def)
 }
 
 // newServiceExposeCmd returns the `service expose` command.
@@ -1371,6 +1456,9 @@ func sitesToRefreshForPortMove(sites []config.Site, mode string) []config.Site {
 	return out
 }
 
+// portMoveEnvRefresh is the seam a port move re-runs a site's env through.
+var portMoveEnvRefresh = runLerdEnvKeepingDB
+
 // refreshHostProxySitesForService regenerates the .env of every host-proxy site
 // that uses service, so a published-port change — set manually via `lerd service
 // port` or by the auto port-ownership guard — is reflected in the loopback
@@ -1384,8 +1472,10 @@ func refreshHostProxySitesForService(service string) {
 		mode = cfg.PHPRuntimeMode()
 	}
 	refreshed := 0
-	for _, s := range sitesToRefreshForPortMove(config.SitesUsingService(service), mode) {
-		if err := runLerdEnv(s.Path); err != nil {
+	sites := sitesToRefreshForPortMove(config.SitesUsingService(service), mode)
+	announceEnvSweep(sites)
+	for _, s := range sites {
+		if err := portMoveEnvRefresh(s.Path); err != nil {
 			fmt.Printf("Warning: could not refresh site %q for the new %s port: %v\n", s.Name, service, err)
 			continue
 		}
@@ -1496,7 +1586,19 @@ func activeFrankenPHPVersions() []string {
 	return out
 }
 
-// autoStopUnusedFPMs stops any PHP-FPM container whose PHP version is no longer
+// stopUnusedNativePools stops the running native pools no active version needs.
+func stopUnusedNativePools(installed []string, active map[string]bool, running func(string) bool, stop func(string) error) {
+	for _, v := range installed {
+		if active[v] || !running(v) {
+			continue
+		}
+		if err := stop(v); err != nil {
+			feedback.Warn("stopping native php-fpm %s: %v", v, err)
+		}
+	}
+}
+
+// autoStopUnusedFPMs stops any PHP-FPM container or native pool whose PHP version is no longer
 // referenced by any active (non-ignored, non-paused) site.
 func autoStopUnusedFPMs() {
 	versions, err := phpPkg.ListInstalled()
@@ -1509,6 +1611,12 @@ func autoStopUnusedFPMs() {
 	// explicitly references it (same logic as coreUnits).
 	if cfg, cfgErr := config.LoadGlobal(); cfgErr == nil && cfg != nil {
 		active[cfg.PHP.DefaultVersion] = true
+	}
+	if !lifecycle.FPMContainersWanted() {
+		for _, v := range nativeVersionsWanted() {
+			active[v] = true
+		}
+		stopUnusedNativePools(nativephp.ListInstalled(), active, nativephp.Running, nativephp.Stop)
 	}
 	for _, v := range versions {
 		if active[v] {
@@ -1527,6 +1635,9 @@ func autoStopUnusedFPMs() {
 // serviceInactiveReason returns an extra note for an inactive service explaining
 // why it is stopped, if the reason is that no sites are using it.
 func serviceInactiveReason(name string) string {
+	if config.ServiceIsIdleSuspended(name) {
+		return " (sleeping, wakes on the next request)"
+	}
 	if config.CountSitesUsingService(name) == 0 {
 		return " (no sites using this service)"
 	}

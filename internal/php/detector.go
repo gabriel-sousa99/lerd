@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
@@ -82,6 +83,12 @@ func SiteUsesPHP(s config.Site) bool {
 //  3. composer.json require.php semver (project requirement)
 //  4. global config default
 func DetectVersion(dir string) (string, error) {
+	return detectVersion(dir, "", keepable)
+}
+
+// detectVersion is DetectVersion, except that keep, when keeps accepts it for
+// composer.json's constraint, beats the newest installed match.
+func detectVersion(dir, keep string, keeps func(version, constraint string) bool) (string, error) {
 	// 1. .lerd.yaml, with .lerd.local.yaml over it — an explicit lerd override
 	//    takes top priority
 	if cfg, err := config.LoadProjectConfig(dir); err == nil && cfg.PHPVersion != "" {
@@ -117,6 +124,9 @@ func DetectVersion(dir string) (string, error) {
 		}
 		if json.Unmarshal(data, &composer) == nil {
 			if phpConstraint, ok := composer.Require["php"]; ok {
+				if keeps(keep, phpConstraint) {
+					return keep, nil
+				}
 				if v := bestInstalledVersion(phpConstraint); v != "" {
 					return v, nil
 				}
@@ -146,6 +156,51 @@ func DetectVersionClamped(dir, phpMin, phpMax, fallback string) string {
 		v = ClampToRange(v, phpMin, phpMax)
 	}
 	return v
+}
+
+// DetectVersionKeeping is DetectVersionClamped for a site already being
+// served on current: a newer PHP its composer.json allows doesn't move it, an
+// explicit pin, a constraint that rules current out or an uninstall does.
+func DetectVersionKeeping(dir, phpMin, phpMax, current string) string {
+	v, err := detectVersion(dir, current, keepable)
+	if err != nil {
+		v = current
+	}
+	if phpMin != "" || phpMax != "" {
+		v = ClampToRange(v, phpMin, phpMax)
+	}
+	return v
+}
+
+// SiteVersion is the PHP version an existing site at dir runs on: current,
+// unless its files now ask for another, with no framework clamp applied.
+func SiteVersion(dir, current string) string {
+	return DetectVersionKeeping(dir, "", "", current)
+}
+
+// ResumeVersion is DetectVersionKeeping for a paused site coming back: its PHP may
+// have been removed meanwhile, which is then installed again rather than replaced,
+// and stays the answer when a pin falls outside the framework's range.
+func ResumeVersion(dir, phpMin, phpMax, current string) string {
+	v, err := detectVersion(dir, current, satisfiesConstraint)
+	if err != nil {
+		return current
+	}
+	clamped := ClampToRange(v, phpMin, phpMax)
+	if clamped != v && current != "" && ClampToRange(current, phpMin, phpMax) == current {
+		return current
+	}
+	return clamped
+}
+
+// keepable reports whether version satisfies constraint and is installed for
+// the active runtime, so a site on it can stay there.
+func keepable(version, constraint string) bool {
+	if version == "" || !satisfiesConstraint(version, constraint) {
+		return false
+	}
+	installed, err := InstalledForRuntimeFn()
+	return err == nil && slices.Contains(installed, version)
 }
 
 // ClampToRange checks if version falls within [min, max] and returns the best
@@ -221,10 +276,10 @@ func parseComposerPHP(constraint string) string {
 	return ""
 }
 
-// bestInstalledVersion returns the highest installed PHP version that satisfies
-// the given composer constraint, or "" if none match.
+// bestInstalledVersion returns the highest PHP version the active runtime can
+// serve that satisfies the given composer constraint, or "" if none match.
 func bestInstalledVersion(constraint string) string {
-	installed, err := ListInstalled()
+	installed, err := InstalledForRuntimeFn()
 	if err != nil || len(installed) == 0 {
 		return ""
 	}
@@ -264,6 +319,11 @@ func satisfiesConstraint(version, constraint string) bool {
 func satisfiesSingle(major, minor int, constraint string) bool {
 	// Handle AND constraints: ">=8.1 <8.5", ">=8.1,<8.5"
 	parts := splitAND(constraint)
+	// A hyphen range, "8.2 - 8.5", is inclusive at both ends. At major.minor
+	// granularity "<=8.5" covers both "- 8.5" (<8.6) and "- 8.5.3".
+	if len(parts) == 3 && parts[1] == "-" {
+		return satisfiesSingle(major, minor, ">="+parts[0]) && satisfiesSingle(major, minor, "<="+parts[2])
+	}
 	if len(parts) > 1 {
 		for _, p := range parts {
 			if !satisfiesSingle(major, minor, p) {
@@ -315,6 +375,10 @@ func satisfiesSingle(major, minor int, constraint string) bool {
 		cMajor, cMinor := parseMajorMinor(stripOp(constraint, "<"))
 		return major < cMajor || (major == cMajor && minor < cMinor)
 	case strings.HasPrefix(constraint, "!="):
+		// One excluded patch leaves the minor's other patches, so it rules nothing out.
+		if strings.Count(stripOp(constraint, "!="), ".") >= 2 {
+			return true
+		}
 		cMajor, cMinor := parseMajorMinor(stripOp(constraint, "!="))
 		return major != cMajor || minor != cMinor
 	default:
@@ -412,10 +476,10 @@ func SatisfiesAll(version string, constraints ...string) bool {
 	return true
 }
 
-// BestInstalledFor returns the newest installed version satisfying every
-// constraint, or "" when the constraints have no installed version in common.
+// BestInstalledFor returns the newest version the active runtime can serve
+// that satisfies every constraint, or "" when none does.
 func BestInstalledFor(constraints ...string) string {
-	installed, err := ListInstalled()
+	installed, err := InstalledForRuntimeFn()
 	if err != nil {
 		return ""
 	}
@@ -440,22 +504,4 @@ func ConstraintsOverlap(constraints ...string) bool {
 		}
 	}
 	return false
-}
-
-// ClampToConstraint returns version when it satisfies constraint, else the best
-// installed version that does, else the constraint's own minimum. Unlike a
-// min/max range this keeps an alternation intact, so a project requiring
-// "^7.3|^8.0" is allowed 7.4 rather than being pushed to the top of one branch.
-// An empty or unreadable constraint clamps nothing.
-func ClampToConstraint(version, constraint string) string {
-	if constraint == "" || satisfiesConstraint(version, constraint) {
-		return version
-	}
-	if best := bestInstalledVersion(constraint); best != "" {
-		return best
-	}
-	if min := parseComposerPHP(constraint); min != "" {
-		return min
-	}
-	return version
 }

@@ -3,15 +3,16 @@
 // first time an editor surface mounts. Every caller awaits the same
 // promise, so the module, the worker wiring, and the themes are set up
 // exactly once.
-import EditorWorker from 'monaco-editor/esm/vs/editor/editor.worker?worker';
+import EditorWorker from 'monaco-editor/editor/editor.worker?worker';
 import { configLanguages, phpFragmentLanguage } from '$lib/monaco-langs';
+import { editorSurfaces, keywordRule, semanticRules } from '$lib/editor-theme';
 
 // We deliberately load the bare editor API rather than the `monaco-editor`
 // barrel: the barrel registers every bundled language plus the ts/json/
 // html/css language services (each with its own worker), none of which we
 // use. Pulling editor.api and contributing only the grammars we need keeps
 // the embedded dist (and therefore the lerd binary) lean.
-export type MonacoModule = typeof import('monaco-editor/esm/vs/editor/editor.api');
+export type MonacoModule = typeof import('monaco-editor/editor/editor.api');
 
 let monacoPromise: Promise<MonacoModule> | null = null;
 
@@ -62,12 +63,14 @@ function accent(): string {
 
 function defineThemes(monaco: MonacoModule) {
   const tint = accent();
+  const root = getComputedStyle(document.documentElement);
+  const surface = editorSurfaces((name) => root.getPropertyValue(name));
   monaco.editor.defineTheme('lerd-light', {
     base: 'vs',
     inherit: true,
-    rules: CONFIG_RULES_LIGHT,
+    rules: [...CONFIG_RULES_LIGHT, ...semanticRules(false), keywordRule(tint)],
     colors: {
-      'editor.background': '#f9fafb',
+      'editor.background': surface.light,
       'editorLineNumber.foreground': '#9ca3af',
       'editor.selectionBackground': tint + '33',
       'editor.lineHighlightBackground': '#00000008'
@@ -76,10 +79,10 @@ function defineThemes(monaco: MonacoModule) {
   monaco.editor.defineTheme('lerd-dark', {
     base: 'vs-dark',
     inherit: true,
-    rules: CONFIG_RULES_DARK,
+    rules: [...CONFIG_RULES_DARK, ...semanticRules(true), keywordRule(tint)],
     colors: {
-      'editor.background': '#161616',
-      'editorGutter.background': '#161616',
+      'editor.background': surface.dark,
+      'editorGutter.background': surface.dark,
       'editorLineNumber.foreground': '#6b7280',
       'editorLineNumber.activeForeground': '#d1d5db',
       'editor.selectionBackground': tint + '55',
@@ -101,12 +104,15 @@ function registerConfigLanguages(monaco: MonacoModule) {
 export function loadMonaco(): Promise<MonacoModule> {
   if (!monacoPromise) {
     monacoPromise = (async () => {
-      const monaco = await import('monaco-editor/esm/vs/editor/editor.api');
+      const monaco = await import('monaco-editor/editor/editor.api');
+      // The core API ships bare since 0.57: find, folding, suggestions, hover
+      // and the icon font are opt-in features, so register them all.
+      await import('monaco-editor/features/register.all');
       // PHP highlighting for tinker; config-format grammars for the
       // nginx/ini/dotenv editors. The stock PHP grammar is re-registered to
       // start inside PHP, since tinker's buffer carries no `<?php` opener.
-      await import('monaco-editor/esm/vs/basic-languages/php/php.contribution');
-      const { language: php } = await import('monaco-editor/esm/vs/basic-languages/php/php');
+      await import('monaco-editor/languages/definitions/php/register');
+      const { language: php } = await import('monaco-editor/languages/definitions/php/php');
       monaco.languages.setMonarchTokensProvider('php', phpFragmentLanguage(php) as any);
       configureWorkers();
       defineThemes(monaco);

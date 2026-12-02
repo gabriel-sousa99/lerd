@@ -28,12 +28,14 @@ class MockNotification {
 }
 
 const swShows: Array<{ title: string; opts?: NotificationOptions }> = [];
+const delivered: Array<{ close: () => void }> = [];
 
 function installSWMock() {
   const reg = {
     showNotification: vi.fn(async (title: string, opts?: NotificationOptions) => {
       swShows.push({ title, opts });
-    })
+    }),
+    getNotifications: vi.fn(async () => delivered)
   };
   Object.defineProperty(globalThis.navigator, 'serviceWorker', {
     configurable: true,
@@ -59,8 +61,35 @@ interface Notification {
   data?: Record<string, string>;
 }
 
+// stubHistoryServer answers lerd-ui's notification history endpoints from a
+// list the test controls, and records what the page posted.
+type StubEntry = { id: number; at: number; read: boolean; notification: Record<string, unknown> };
+function stubHistoryServer(entries: StubEntry[]) {
+  const server = { entries, posts: [] as { path: string; body: unknown }[], restore: () => {} };
+  const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const path = new URL(String(input), 'http://lerd.localhost').pathname;
+    if (init?.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      server.posts.push({ path, body });
+      if (path === '/api/notifications') {
+        const id = server.entries.reduce((m, e) => Math.max(m, e.id), 0) + 1;
+        server.entries = [{ id, at: Date.now(), read: false, notification: body }, ...server.entries];
+      }
+      return new Response(null, { status: 204 });
+    }
+    if (path === '/api/notifications') return Response.json(server.entries);
+    return new Response('not found', { status: 404 });
+  });
+  server.restore = () => spy.mockRestore();
+  return server;
+}
+
 describe('notify dispatcher', () => {
-  beforeEach(() => {
+  // These run as a window in the background, the case that raises a desktop
+  // popup. jsdom 31 reports every document as focused unless told otherwise.
+  let unfocused: { mockRestore(): void };
+  beforeEach(async () => {
+    unfocused = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
     MockNotification.instances = [];
     MockNotification.permission = 'granted';
     swShows.length = 0;
@@ -70,9 +99,12 @@ describe('notify dispatcher', () => {
     localStorage.clear();
     installSWMock();
     vi.resetModules();
+    // Most tests run on a page that already knows it delivers to the browser.
+    (await import('./notify')).notifyDelivery.set('browser');
   });
 
   afterEach(() => {
+    unfocused.mockRestore();
     // @ts-expect-error reset
     delete globalThis.Notification;
     removeSWMock();
@@ -100,6 +132,107 @@ describe('notify dispatcher', () => {
     expect(swShows[0].opts?.body).toBe('From: alice@x.com');
     expect(swShows[0].opts?.tag).toBe('lerd-mail-abc');
     expect((swShows[0].opts?.data as { kind?: string })?.kind).toBe('mail');
+  });
+
+  // Notifications left on the desktop count as unread in the launcher badge
+  // (Plasma, the PWA's dock icon), so seeing the dashboard retires them.
+  it('closes delivered notifications and clears the app badge when the window gains focus', async () => {
+    const closes = [vi.fn(), vi.fn()];
+    delivered.push(...closes.map((close) => ({ close })));
+    const clearAppBadge = vi.fn(async () => {});
+    Object.defineProperty(globalThis.navigator, 'clearAppBadge', { configurable: true, value: clearAppBadge });
+    const { initNotify } = await import('./notify');
+
+    initNotify();
+    window.dispatchEvent(new Event('focus'));
+    await vi.waitFor(() => {
+      for (const close of closes) expect(close).toHaveBeenCalled();
+    });
+    expect(clearAppBadge).toHaveBeenCalled();
+    delivered.length = 0;
+    delete (globalThis.navigator as unknown as { clearAppBadge?: unknown }).clearAppBadge;
+  });
+
+  // Launching the app or reloading it in front fires no focus event, and that
+  // is the commonest way to open it.
+  it('retires delivered notifications at startup when the window already has focus', async () => {
+    const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    const close = vi.fn();
+    delivered.push({ close });
+    const clearAppBadge = vi.fn(async () => {});
+    Object.defineProperty(globalThis.navigator, 'clearAppBadge', { configurable: true, value: clearAppBadge });
+    const { initNotify } = await import('./notify');
+
+    initNotify();
+    await vi.waitFor(() => expect(close).toHaveBeenCalled());
+    expect(clearAppBadge).toHaveBeenCalled();
+    delivered.length = 0;
+    delete (globalThis.navigator as unknown as { clearAppBadge?: unknown }).clearAppBadge;
+    hasFocus.mockRestore();
+  });
+
+  it('closes page-level fallback popups when the window gains focus', async () => {
+    removeSWMock();
+    const close = vi.spyOn(MockNotification.prototype, 'close');
+    const { initNotify } = await import('./notify');
+    const { wsMessage } = await import('./ws');
+
+    initNotify();
+    wsMessage.set({ type: 'notification', notification: { kind: 'mail', title: 'fallback' } });
+    await vi.waitFor(() => expect(MockNotification.instances).toHaveLength(1));
+    window.dispatchEvent(new Event('focus'));
+    await vi.waitFor(() => expect(close).toHaveBeenCalled());
+    close.mockRestore();
+  });
+
+  // The desktop app can load before lerd-ui answers. Guessing "browser" then
+  // put a page popup beside every native one, and Plasma badged the app with them.
+  it('raises no desktop popup while the sink is still unknown', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('lerd-ui is down'));
+    const { initNotify, notificationHistory, notifyDelivery } = await import('./notify');
+    const { wsMessage } = await import('./ws');
+    notifyDelivery.set(null);
+
+    initNotify();
+    await Promise.resolve();
+    wsMessage.set({ type: 'notification', notification: { kind: 'mail', title: 'while unknown', history_id: 1 } });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(swShows).toHaveLength(0);
+    expect(get(notificationHistory)).toHaveLength(1);
+    fetchSpy.mockRestore();
+  });
+
+  it('asks for the sink again when the websocket reconnects', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(new Error('lerd-ui is down'))
+      .mockResolvedValue(new Response(JSON.stringify({ target: 'native' }), { status: 200 }));
+    const { initNotify, notifyDelivery } = await import('./notify');
+    const { wsConnected } = await import('./ws');
+
+    initNotify();
+    wsConnected.set(true);
+    await vi.waitFor(() => expect(get(notifyDelivery)).toBe('native'));
+    fetchSpy.mockRestore();
+  });
+
+  // A desktop app connecting can move an unset sink to native under a page that
+  // already loaded; the page has to follow, or it doubles the app's popups.
+  it('asks for the sink again when lerd says it may have changed', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ target: 'browser' }), { status: 200 }))
+      .mockResolvedValue(new Response(JSON.stringify({ target: 'native' }), { status: 200 }));
+    const { initNotify, notifyDelivery } = await import('./notify');
+    const { wsMessage } = await import('./ws');
+
+    initNotify();
+    await vi.waitFor(() => expect(get(notifyDelivery)).toBe('browser'));
+    wsMessage.set({ type: 'notify_target' });
+    await vi.waitFor(() => expect(get(notifyDelivery)).toBe('native'));
+    fetchSpy.mockRestore();
   });
 
   it('raises nothing on the desktop while the dashboard window has focus', async () => {
@@ -130,7 +263,7 @@ describe('notify dispatcher', () => {
     notifyDelivery.set('native');
     wsMessage.set({
       type: 'notification',
-      notification: { kind: 'mail', title: 'New email: Welcome' }
+      notification: { kind: 'mail', title: 'New email: Welcome', history_id: 1 }
     });
     await Promise.resolve();
     await Promise.resolve();
@@ -156,7 +289,7 @@ describe('notify dispatcher', () => {
 
     wsMessage.set({
       type: 'notification',
-      notification: { kind: 'mail', title: 'New email: Welcome' }
+      notification: { kind: 'mail', title: 'New email: Welcome', history_id: 1 }
     });
     await Promise.resolve();
     await Promise.resolve();
@@ -191,7 +324,7 @@ describe('notify dispatcher', () => {
     notifyDelivery.set('browser');
     wsMessage.set({
       type: 'notification',
-      notification: { kind: 'mail', title: 'New email: Welcome' }
+      notification: { kind: 'mail', title: 'New email: Welcome', history_id: 1 }
     });
     await Promise.resolve();
     await Promise.resolve();
@@ -522,7 +655,7 @@ describe('detectBrowserFamily', () => {
 });
 
 describe('in-app notifications', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     MockNotification.instances = [];
     MockNotification.permission = 'granted';
     swShows.length = 0;
@@ -531,6 +664,7 @@ describe('in-app notifications', () => {
     localStorage.clear();
     installSWMock();
     vi.resetModules();
+    (await import('./notify')).notifyDelivery.set('browser');
   });
 
   afterEach(() => {
@@ -589,7 +723,7 @@ describe('in-app notifications', () => {
     initNotify();
     wsMessage.set({
       type: 'notification',
-      notification: { kind: 'worker_failed', title: 'Worker failed', body: 'queue on acme' }
+      notification: { kind: 'worker_failed', title: 'Worker failed', body: 'queue on acme', history_id: 1 }
     });
     await Promise.resolve();
     await Promise.resolve();
@@ -607,7 +741,7 @@ describe('in-app notifications', () => {
     initNotify();
     wsMessage.set({
       type: 'notification',
-      notification: { kind: 'worker_failed', title: 'Worker failed', body: 'queue on acme' }
+      notification: { kind: 'worker_failed', title: 'Worker failed', body: 'queue on acme', history_id: 1 }
     });
     await Promise.resolve();
     await Promise.resolve();
@@ -653,33 +787,176 @@ describe('notification centre', () => {
     removeSWMock();
   });
 
-  it('keeps every delivered notification, unread, and survives a reload', async () => {
+  // lerd-ui records what it dispatches whether or not a page is open, so the
+  // bell fills from the server, not from what this window happened to hear.
+  it('loads what lerd recorded while no dashboard was open', async () => {
+    const server = stubHistoryServer([
+      { id: 2, at: 2, read: false, notification: { kind: 'op_failed', title: 'Migrate failed: mariadb', url: '#services' } },
+      { id: 1, at: 1, read: true, notification: { kind: 'mail', title: 'New email' } }
+    ]);
+    const notify = await import('./notify');
+    notify.notifyDelivery.set('browser');
+    notify.initNotify();
+    await vi.waitFor(() => expect(get(notify.notificationHistory)).toHaveLength(2));
+    expect(get(notify.unreadNotifications)).toBe(1);
+
+    notify.markNotificationsRead();
+    expect(get(notify.unreadNotifications)).toBe(0);
+    expect(server.posts).toContainEqual({ path: '/api/notifications/read', body: { id: 2 } });
+
+    notify.clearNotificationHistory();
+    expect(get(notify.notificationHistory)).toHaveLength(0);
+    expect(server.posts).toContainEqual({ path: '/api/notifications/clear', body: { id: 2 } });
+    server.restore();
+  });
+
+  it('drops a stored kind the user has turned off, as a live one would be', async () => {
+    const server = stubHistoryServer([
+      { id: 2, at: 2, read: false, notification: { kind: 'dump', title: 'ray()' } },
+      { id: 1, at: 1, read: false, notification: { kind: 'mail', title: 'New email' } }
+    ]);
+    const notify = await import('./notify');
+    notify.notifyDelivery.set('browser');
+    await notify.loadNotificationHistory();
+    expect(get(notify.notificationHistory).map((r) => r.kind)).toEqual(['mail']);
+    server.restore();
+  });
+
+  // A load and a live frame can carry the same row; a repeated key throws out
+  // of the keyed list and takes the dashboard down.
+  it('keeps one row when a live event and a load both carry it', async () => {
     const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
-    const first = await import('./notify');
+    const row = { id: 5, at: 5, read: false, notification: { kind: 'mail', title: 'New email' } };
+    let release: (r: Response) => void = () => {};
+    const spy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementationOnce(() => new Promise<Response>((r) => (release = r)))
+      .mockImplementation(async () => Response.json([row]));
+    const notify = await import('./notify');
     const { wsMessage } = await import('./ws');
-
-    first.initNotify();
-    wsMessage.set({
-      type: 'notification',
-      notification: { kind: 'op_failed', title: 'Migrate failed: mariadb', body: 'exit 127' }
-    });
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(get(first.unreadNotifications)).toBe(1);
-
-    // A reload re-reads the persisted list rather than starting empty.
-    vi.resetModules();
-    const reloaded = await import('./notify');
-    expect(get(reloaded.notificationHistory)).toHaveLength(1);
-    expect(get(reloaded.unreadNotifications)).toBe(1);
-
-    reloaded.markNotificationsRead();
-    expect(get(reloaded.unreadNotifications)).toBe(0);
-
-    reloaded.clearNotificationHistory();
-    expect(get(reloaded.notificationHistory)).toHaveLength(0);
+    notify.notifyDelivery.set('browser');
+    const loading = notify.loadNotificationHistory();
+    notify.initNotify();
+    // Both arrive while the load is in flight: 5 is in its answer, 6 is newer.
+    wsMessage.set({ type: 'notification', notification: { kind: 'mail', title: 'New email', history_id: 5 } });
+    wsMessage.set({ type: 'notification', notification: { kind: 'op_done', title: 'Later', history_id: 6 } });
+    release(Response.json([row]));
+    await loading;
+    expect(get(notify.notificationHistory).map((r) => r.id)).toEqual([6, 5]);
+    spy.mockRestore();
     hasFocus.mockRestore();
+  });
+
+  // A reload asked for while one is in flight, after another window read the
+  // list, must not be overwritten by the older answer arriving last.
+  it('keeps the newest load when an older one answers after it', async () => {
+    let releaseStale: (r: Response) => void = () => {};
+    const stale = new Promise<Response>((r) => (releaseStale = r));
+    const fresh = [{ id: 1, at: 1, read: true, notification: { kind: 'mail', title: 'New email' } }];
+    const spy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementationOnce(() => stale)
+      .mockImplementationOnce(async () => Response.json(fresh));
+    const notify = await import('./notify');
+    notify.notifyDelivery.set('browser');
+    const first = notify.loadNotificationHistory();
+    await notify.loadNotificationHistory();
+    releaseStale(Response.json([{ ...fresh[0], read: false }]));
+    await first;
+    expect(get(notify.unreadNotifications)).toBe(0);
+    spy.mockRestore();
+  });
+
+  it('empties when another window clears the list', async () => {
+    const server = stubHistoryServer([{ id: 3, at: 3, read: false, notification: { kind: 'mail', title: 'New email' } }]);
+    const notify = await import('./notify');
+    const { wsMessage } = await import('./ws');
+    notify.notifyDelivery.set('browser');
+    notify.initNotify();
+    await vi.waitFor(() => expect(get(notify.notificationHistory)).toHaveLength(1));
+    server.entries = [];
+    wsMessage.set({ type: 'notification_history' });
+    await vi.waitFor(() => expect(get(notify.notificationHistory)).toHaveLength(0));
+    server.restore();
+  });
+
+  // Hidden kinds still take rows on the server, so the cap is applied to what
+  // the user would see, or a run of dumps pushes the mail out.
+  it('shows the newest fifty the prefs let through', async () => {
+    const rows: StubEntry[] = [];
+    for (let id = 120; id >= 1; id--) {
+      rows.push({ id, at: id, read: false, notification: { kind: id > 60 ? 'dump' : 'mail', title: `n${id}` } });
+    }
+    const server = stubHistoryServer(rows);
+    const notify = await import('./notify');
+    notify.notifyDelivery.set('browser');
+    await notify.loadNotificationHistory();
+    const ids = get(notify.notificationHistory).map((r) => r.id);
+    expect(ids).toHaveLength(50);
+    expect(ids[0]).toBe(60);
+    server.restore();
+  });
+
+  // A popup's click can open a page whose list has not loaded yet; the server
+  // holds the row either way, so the read must reach it regardless.
+  it('sends a clicked route read before the list has loaded', async () => {
+    const server = stubHistoryServer([]);
+    const notify = await import('./notify');
+    notify.markReadAt('#services/mysql');
+    await vi.waitFor(() => expect(server.posts).toContainEqual({ path: '/api/notifications/read', body: { url: '#services/mysql' } }));
+    server.restore();
+  });
+
+  it('saves each of several failures reported at once exactly once', async () => {
+    const server = stubHistoryServer([]);
+    const notify = await import('./notify');
+    notify.notifyDelivery.set('browser');
+    notify.notifyLocalFailure('php_update', 'PHP 8.3 failed', 'x');
+    notify.notifyLocalFailure('php_update', 'PHP 8.4 failed', 'x');
+    await vi.waitFor(() => expect(get(notify.notificationHistory)).toHaveLength(2));
+    const saved = server.posts.filter((p) => p.path === '/api/notifications').map((p) => (p.body as { title: string }).title);
+    expect(saved.sort()).toEqual(['PHP 8.3 failed', 'PHP 8.4 failed']);
+    server.restore();
+  });
+
+  // A failure found while lerd-ui is unreachable is exactly the one to keep.
+  it('saves a page failure once lerd-ui is back when the first save failed', async () => {
+    let down = true;
+    const server = stubHistoryServer([]);
+    const inner = vi.mocked(globalThis.fetch).getMockImplementation()!;
+    vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+      if (down) throw new TypeError('lerd-ui is down');
+      return inner(input, init);
+    });
+    const notify = await import('./notify');
+    const { wsConnected } = await import('./ws');
+    notify.notifyDelivery.set('browser');
+    notify.initNotify();
+    // The update dialogs report one failure per item, all at once.
+    notify.notifyLocalFailure('php_update', 'PHP 8.3 failed', 'connection lost');
+    notify.notifyLocalFailure('php_update', 'PHP 8.4 failed', 'connection lost');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(server.posts).toHaveLength(0);
+    down = false;
+    wsConnected.set(false);
+    wsConnected.set(true);
+    await vi.waitFor(() => expect(get(notify.notificationHistory)).toHaveLength(2));
+    const saved = server.posts.filter((p) => p.path === '/api/notifications').map((p) => (p.body as { title: string }).title);
+    expect(saved.sort()).toEqual(['PHP 8.3 failed', 'PHP 8.4 failed']);
+    server.restore();
+  });
+
+  it('reloads the list when another window reads or clears it', async () => {
+    const server = stubHistoryServer([]);
+    const notify = await import('./notify');
+    const { wsMessage } = await import('./ws');
+    notify.notifyDelivery.set('browser');
+    notify.initNotify();
+    server.entries = [{ id: 1, at: 1, read: true, notification: { kind: 'mail', title: 'New email' } }];
+    wsMessage.set({ type: 'notification_history' });
+    await vi.waitFor(() => expect(get(notify.notificationHistory)).toHaveLength(1));
+    expect(get(notify.unreadNotifications)).toBe(0);
+    server.restore();
   });
 });
 
@@ -723,97 +1000,6 @@ describe('test notification', () => {
   });
 });
 
-describe('notification ids', () => {
-  beforeEach(() => {
-    MockNotification.instances = [];
-    MockNotification.permission = 'granted';
-    swShows.length = 0;
-    // @ts-expect-error test double
-    globalThis.Notification = MockNotification;
-    localStorage.clear();
-    installSWMock();
-    vi.resetModules();
-  });
-
-  afterEach(() => {
-    // @ts-expect-error reset
-    delete globalThis.Notification;
-    removeSWMock();
-  });
-
-  // A repeated id makes the keyed list throw each_key_duplicate, which takes
-  // the whole dashboard down, so ids have to outlive the page that made them.
-  // The stored list is renumbered on load for the same reason: a payload
-  // written by an older build can already carry repeats.
-  it('stay unique across a reload', async () => {
-    const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
-    const first = await import('./notify');
-    const { wsMessage } = await import('./ws');
-    first.initNotify();
-    wsMessage.set({ type: 'notification', notification: { kind: 'op_done', title: 'one' } });
-    await Promise.resolve();
-    await Promise.resolve();
-
-    vi.resetModules();
-    const reloaded = await import('./notify');
-    const ws2 = await import('./ws');
-    reloaded.initNotify();
-    ws2.wsMessage.set({ type: 'notification', notification: { kind: 'op_done', title: 'two' } });
-    await Promise.resolve();
-    await Promise.resolve();
-
-    const ids = get(reloaded.notificationHistory).map((r) => r.id);
-    expect(ids).toHaveLength(2);
-    expect(new Set(ids).size).toBe(2);
-    hasFocus.mockRestore();
-  });
-});
-
-describe('stored notification history', () => {
-  beforeEach(() => {
-    localStorage.clear();
-    vi.resetModules();
-  });
-
-  it('renumbers a stored list that repeats an id', async () => {
-    localStorage.setItem(
-      'lerd:notify:history',
-      JSON.stringify([
-        { id: 1, kind: 'op_failed', title: 'Migrate failed', body: '', url: '', failed: true, at: 1, read: false },
-        { id: 1, kind: 'op_done', title: 'Update finished', body: '', url: '', failed: false, at: 2, read: true }
-      ])
-    );
-
-    const { notificationHistory } = await import('./notify');
-    const ids = get(notificationHistory).map((r) => r.id);
-    expect(ids).toHaveLength(2);
-    expect(new Set(ids).size).toBe(2);
-  });
-
-  it('drops junk rather than rendering it', async () => {
-    localStorage.setItem('lerd:notify:history', JSON.stringify([null, 7, { id: 3 }]));
-    const { notificationHistory } = await import('./notify');
-    expect(get(notificationHistory)).toHaveLength(0);
-  });
-
-  // Entries written before debug notifications learned to open the site they
-  // came from still point at the global bridge view, and the list outlives the
-  // build that wrote it, so the stale route is rewritten on load (#1005).
-  it('retargets a stored debug notification away from the bridge view', async () => {
-    localStorage.setItem(
-      'lerd:notify:history',
-      JSON.stringify([
-        { id: 1, kind: 'nplusone', title: 'Possible N+1 query on acme', body: '', url: '#system/dump-bridge', failed: false, at: 1, read: false },
-        { id: 2, kind: 'op_done', title: 'Update finished', body: '', url: '#services/mysql', failed: false, at: 2, read: true }
-      ])
-    );
-
-    const { notificationHistory } = await import('./notify');
-    const urls = get(notificationHistory).map((r) => r.url);
-    expect(urls).toEqual(['#sites', '#services/mysql']);
-  });
-});
-
 describe('notification severity', () => {
   it('reads a detected problem as a warning, not a completed action', async () => {
     const { notificationSeverity } = await import('./notify');
@@ -834,6 +1020,7 @@ describe('notifyLocalFailure', () => {
   });
 
   it('puts a page-detected failure on the in-app surface and in the history', async () => {
+    const server = stubHistoryServer([]);
     const { notifyLocalFailure, inAppNotifications, notificationHistory } = await import('./notify');
 
     notifyLocalFailure('php_ini', 'PHP-FPM restart failed for PHP 8.4', 'unit did not come back');
@@ -845,7 +1032,13 @@ describe('notifyLocalFailure', () => {
     // failed entries are the ones NotificationToasts refuses to auto-dismiss.
     expect(inApp[0].failed).toBe(true);
 
-    expect(get(notificationHistory)[0].title).toBe('PHP-FPM restart failed for PHP 8.4');
+    await vi.waitFor(() => expect(get(notificationHistory)[0]?.title).toBe('PHP-FPM restart failed for PHP 8.4'));
+    expect(get(notificationHistory)[0].failed).toBe(true);
+    expect(server.posts[0]).toEqual({
+      path: '/api/notifications',
+      body: { kind: 'php_ini', title: 'PHP-FPM restart failed for PHP 8.4', body: 'unit did not come back', data: { result: 'failed' } }
+    });
+    server.restore();
   });
 
   it('does not depend on the window having focus, unlike pushed events', async () => {
@@ -880,5 +1073,61 @@ describe('notifyLocalInfo', () => {
     expect(inApp[0].failed).toBe(false);
 
     expect(get(notificationHistory)).toHaveLength(0);
+  });
+});
+
+describe('app badge', () => {
+  let setAppBadge: ReturnType<typeof vi.fn>;
+  let clearAppBadge: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    localStorage.clear();
+    vi.resetModules();
+    setAppBadge = vi.fn(async () => {});
+    clearAppBadge = vi.fn(async () => {});
+    Object.defineProperty(globalThis.navigator, 'setAppBadge', { configurable: true, value: setAppBadge });
+    Object.defineProperty(globalThis.navigator, 'clearAppBadge', { configurable: true, value: clearAppBadge });
+  });
+  afterEach(() => {
+    delete (globalThis.navigator as unknown as { setAppBadge?: unknown }).setAppBadge;
+    delete (globalThis.navigator as unknown as { clearAppBadge?: unknown }).clearAppBadge;
+  });
+
+  // The dock shows lerd's unread count, the bell's, and nothing else.
+  it('follows the unread notifications', async () => {
+    const { initNotify, notificationHistory, markNotificationsRead } = await import('./notify');
+    initNotify();
+    notificationHistory.set([
+      { id: 1, read: false },
+      { id: 2, read: false }
+    ] as never);
+    expect(setAppBadge).toHaveBeenLastCalledWith(2);
+    markNotificationsRead();
+    expect(clearAppBadge).toHaveBeenCalled();
+  });
+
+  // A click on an OS notification brings the dashboard to its route, from the
+  // service worker, or from the desktop app and native popups as a fresh load.
+  it('marks a notification read when its click opens the dashboard at its route', async () => {
+    const { markReadAt, notificationHistory } = await import('./notify');
+    notificationHistory.set([
+      { id: 1, url: '#services/mysql', read: false },
+      { id: 2, url: '#sites', read: false }
+    ] as never);
+    markReadAt('#services/mysql');
+    expect(get(notificationHistory).map((r) => r.read)).toEqual([true, false]);
+  });
+
+  // An embedded dashboard such as Mailpit badges the app with its own unread
+  // mail and raises its own popups; lerd's count wins and lerd tells of new mail.
+  it('mutes an embedded dashboard and puts lerd’s count back', async () => {
+    const { muteEmbeddedNotices, notificationHistory } = await import('./notify');
+    notificationHistory.set([{ id: 'a', read: false }] as never);
+    const embeddedSet = vi.fn();
+    const win = { navigator: { setAppBadge: embeddedSet, clearAppBadge: vi.fn() }, Notification: MockNotification } as unknown as Window;
+    muteEmbeddedNotices(win);
+    await (win.navigator as unknown as { setAppBadge(n: number): Promise<void> }).setAppBadge(9);
+    expect(embeddedSet).not.toHaveBeenCalled();
+    expect((win as unknown as { Notification?: unknown }).Notification).toBeUndefined();
+    expect(setAppBadge).toHaveBeenLastCalledWith(1);
   });
 });

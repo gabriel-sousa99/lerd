@@ -3,7 +3,7 @@
 All containers join the rootless Podman network `lerd`. Communication between Nginx and PHP-FPM uses container names as hostnames.
 
 ::: info Platform requirement
-On Linux, lerd requires systemd. Every container runs as a Podman Quadlet (systemd unit), every worker as a systemd user service, and the autostart flow uses systemd user linger. Non-systemd distros (OpenRC, runit, s6, sysvinit) are not supported. On macOS the same responsibilities are handled by launchd, which lerd manages automatically.
+On Linux, lerd requires systemd. Every container runs as a Podman Quadlet (systemd unit), every worker as a systemd user service, and the autostart flow uses systemd user linger. Non-systemd distros (OpenRC, runit, s6, sysvinit) are not supported. On macOS lerd has a single launchd job, lerd-supervisor, which runs lerd's daemons, workers, native PHP and host nginx in process. Containers (services, PHP-FPM, container-mode workers) are started straight through podman, which restarts them inside the VM, with their `podman run` arguments kept in `~/.local/share/lerd/containers/`. 
 :::
 
 ## Request flow
@@ -18,7 +18,7 @@ On Linux, lerd requires systemd. Every container runs as a Podman Quadlet (syste
                               │ forwards .test queries
                    ┌──────────┴──────────┐
                    │      lerd-dns       │
-                   │  (dnsmasq, :5300)   │
+                   │  (built-in, :5300)  │
                    └──────────┬──────────┘
                               │ resolves to 127.0.0.1
                               ▼
@@ -46,10 +46,10 @@ On Linux, lerd requires systemd. Every container runs as a Podman Quadlet (syste
 | PHP-FPM | Podman Quadlet per version (locally built image with all Laravel extensions) |
 | PHP CLI | `php` binary inside the FPM container (`podman exec`) |
 | Composer | pinned `composer.phar` run with the container's PHP, and bind-mounted over `/usr/local/bin/composer` so a shell inside the container runs it too rather than the older copy the image was built with |
-| Node | [fnm](https://github.com/Schniz/fnm) binary, version per project |
+| Node | [mise](https://mise.jdx.dev) or your own nvm, version per project |
 | Services | Podman Quadlet containers |
-| DNS | dnsmasq container + NetworkManager or systemd-resolved integration |
-| TLS | [mkcert](https://github.com/FiloSottile/mkcert), locally trusted CA |
+| DNS | built-in DNS server (`lerd dns-serve`) as a user service + NetworkManager or systemd-resolved integration |
+| TLS | Lerd's own local CA, in [mkcert](https://github.com/FiloSottile/mkcert)'s layout and format |
 | Debug bridge | Always-mounted `auto_prepend_file` PHP file in each FPM container; runtime sentinel toggles capture without a container restart. NDJSON to an in-process receiver inside `lerd-ui`, per-user Unix socket on Linux (`~/.local/share/lerd/run/lerd-dumps.sock`, via the `%h:%h` mount); TCP loopback `127.0.0.1:9913` on macOS (FPM reaches it via gvproxy's `host.containers.internal:9913` because unix sockets don't traverse the podman-machine virtio-fs boundary). See [features/dumps.md](../features/dumps.md). |
 | Notifications | Single in-process notifier inside `lerd-ui` dispatches every kind (mail, worker failures, finished service ops, service updates, dumps) through both WebSocket (open tabs at `/api/ws`) and Web Push (closed PWA / minimised tabs). Per-install VAPID keys at `~/.local/share/lerd/vapid-{private,public}.key`; subscription store at `push-subscriptions.json` with per-category preferences. See [features/notifications.md](../features/notifications.md). |
 

@@ -1,9 +1,10 @@
-// Package desktopnotify posts native desktop notifications from the daemon.
-// On Linux it calls org.freedesktop.Notifications on the session bus using the
-// godbus dependency lerd already ships; other platforms are no-ops for now.
+// Package desktopnotify posts native desktop notifications from the daemon:
+// org.freedesktop.Notifications over D-Bus on Linux, Windows toasts through
+// PowerShell inside WSL, and nothing elsewhere for now.
 package desktopnotify
 
 import (
+	"bytes"
 	_ "embed"
 	"os"
 	"path/filepath"
@@ -33,7 +34,8 @@ func IconPath() string {
 			return
 		}
 		p := filepath.Join(dir, "notify-icon.png")
-		if _, statErr := os.Stat(p); statErr != nil {
+		// Rewritten when it differs, so a new logo replaces one an older lerd cached.
+		if cur, readErr := os.ReadFile(p); readErr != nil || !bytes.Equal(cur, iconPNG) {
 			if err := os.WriteFile(p, iconPNG, 0o644); err != nil {
 				return
 			}

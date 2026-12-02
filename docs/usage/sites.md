@@ -12,7 +12,8 @@ This page covers getting a project registered and served: the init wizard, linki
 | `lerd unpark [dir]` | Remove a parked directory and unlink all its sites |
 | `lerd link [domain]` | Register the current directory as a site (domain name without TLD, defaults to directory name). On a fresh project in an interactive terminal it runs the `lerd init` wizard first |
 | `lerd unlink` | Unlink the current directory site (removes all domains) |
-| `lerd sites` | Table view of all registered sites |
+| `lerd unlink --delete-files` | Unlink the site and delete its project directory from disk, after confirming; add `--yes` to skip the confirmation |
+| `lerd sites` | Table view of all registered sites, with a Status column saying whether each one is running, stopped or paused |
 | `lerd sites:restore [backup]` | Put the site registry back from one of its automatic backups, showing what it would change and confirming first |
 | `lerd open [name]` | Open the site in the default browser |
 | `lerd code [name]` | Open the site's directory in the configured editor |
@@ -20,7 +21,7 @@ This page covers getting a project registered and served: the init wizard, linki
 | `lerd unsecure [name]` | Remove TLS and switch back to HTTP, updates `APP_URL` in `.env` |
 | `lerd env` | Configure `.env` for the current project with lerd service connection settings |
 
-`lerd code` opens the project the way `lerd open` opens the browser: no argument uses the site rooted at the current directory, a name comes from the registry, and inside a git worktree it opens that checkout rather than the parent it inherits its registration from. It runs the `editor` command from `~/.config/lerd/config.yaml` when you have set one, with `{file}` standing for the directory (a `{line}` in the template is dropped, a directory has no line to jump to). With nothing configured it uses the first of VS Code, Cursor, VSCodium, Windsurf, Sublime, Zed, PhpStorm or IntelliJ IDEA it finds on PATH, and if none of them are there it says so instead of handing the directory to your file manager.
+`lerd code` opens the project the way `lerd open` opens the browser: no argument uses the site rooted at the current directory, a name comes from the registry, and inside a git worktree it opens that checkout rather than the parent it inherits its registration from. It runs the `editor` command from `~/.config/lerd/config.yaml` when you have set one, with `{file}` standing for the directory (a `{line}` in the template is dropped, a directory has no line to jump to). With nothing configured it uses the first of VS Code, Cursor, VSCodium, Windsurf, Sublime, Zed, PhpStorm or IntelliJ IDEA it finds on PATH, and if none of them are there it says so instead of handing the directory to your file manager. On Linux, when `editor` names a listed JetBrains IDE installed through Toolbox, its launcher is found in Toolbox's scripts folder (`~/.local/share/JetBrains/Toolbox/scripts`) even when that folder is not on the PATH, which is how the dashboard's site header opens a project in it.
 
 The `lerd domain`, `lerd share`, `lerd pause` and `lerd workspace` commands are documented on the [Domains](domains.md), [Sharing Sites](sharing.md), [Pausing Sites](pausing.md) and [Workspaces](workspaces.md) pages.
 
@@ -32,7 +33,7 @@ The `lerd domain`, `lerd share`, `lerd pause` and `lerd workspace` commands are 
 
 `lerd link` and `lerd init` overlap on purpose. When you run `lerd link` on a project that has no `.lerd.yaml` yet and you're in an interactive terminal, link routes straight into the init wizard, so you don't have to know to reach for `init` first. If the project already has a `.lerd.yaml`, link just applies it. In a non-interactive shell (a script, CI, or any piped invocation) link does a fast auto-detected registration with no wizard, so automation never blocks on a prompt. Passing an explicit domain (`lerd link myapp`) also skips the wizard and links directly.
 
-Every way of linking a project resolves the same plan: the CLI, the dashboard's **+** button, `lerd park`, the parked-directory watcher, and the MCP `site link` action. They differ only in what they are allowed to do, and the difference is deliberate. A link you type can prompt, write `.php-version` and `.node-version`, install services, issue a certificate, and supervise a dev command the project declares. An unattended link (park and the watcher) reads the same committed configuration but never prompts, never writes into the project, and never runs anything the repository authored.
+Every way of linking a project resolves the same plan: the CLI, the dashboard's **+** button, `lerd park`, the parked-directory watcher, and the MCP `site link` action. They differ only in what they are allowed to do, and the difference is deliberate. A link you type can prompt, write `.php-version` and `.node-version`, install services, issue a certificate, and supervise a dev command the project declares. An unattended link (park and the watcher) reads the same committed configuration but never prompts, never writes into the project, and never runs anything the repository authored. It does build lerd's own PHP image when the project lands on a version this machine has not built yet, so the site serves instead of answering 502.
 
 ```bash
 cd ~/Projects/my-app
@@ -59,14 +60,14 @@ Linked: my-app -> my-app.test (PHP 8.5, Node 22, Framework: laravel)
 Wizard defaults are populated intelligently on first run:
 
 - **PHP version**: from the site registry if already linked, otherwise from `.php-version`, `composer.json`, or the global default
-- **Node version**: from `.lerd.yaml` if already saved, otherwise from `.nvmrc`, `.node-version`, `package.json` engines, or the global default; clear the field to save no version and keep following those
+- **Node version**: from `.lerd.yaml` if already saved, otherwise from `.nvmrc`, `.node-version`, `mise.toml` or `.tool-versions`, `package.json` engines, or the global default; clear the field to save no version and keep following those
 - **Enable HTTPS**: pre-checked if the site is already secured
 - **Database**: pre-selected from any database already in `.lerd.yaml`, otherwise from `DB_CONNECTION` in `.env` (or `.env.example` for a fresh clone), falling back to SQLite (Laravel's default for new projects)
 - **Services**: pre-checked based on what's detected in the project's `.env` file (only non-database services here, since the database is its own step)
 
 The Database step is a single choice rather than a multi-select, so picking MySQL automatically deselects SQLite and vice-versa. After the wizard completes, `lerd env` runs automatically to write your choices to `.env`:
 
-- **MySQL / PostgreSQL**: `DB_CONNECTION` and the related `DB_HOST` / `DB_PORT` / `DB_DATABASE` / `DB_USERNAME` / `DB_PASSWORD` keys are rewritten to point at `lerd-mysql` / `lerd-postgres`, the service is started if it isn't already, and the project database (plus a `_testing` variant) is created.
+- **MySQL / PostgreSQL**: `DB_CONNECTION` and the related `DB_HOST` / `DB_PORT` / `DB_DATABASE` / `DB_USERNAME` / `DB_PASSWORD` keys are rewritten to point at `lerd-mysql` / `lerd-postgres`, the service is started if it isn't already, and the project database is created, plus a `_testing` variant unless the project's tests run on another database.
 - **SQLite**: `DB_CONNECTION=sqlite` and `DB_DATABASE=database/database.sqlite` are written to `.env`, and the `database/database.sqlite` file is created if it doesn't exist. No service is started.
 
 The choice is authoritative: if `.env` already had `DB_CONNECTION=mysql` from a previous setup and you switch to SQLite (or vice versa) in the wizard, lerd skips the auto-detection of the old database and applies your new pick instead.
@@ -130,7 +131,7 @@ Some projects are reported as skipped rather than registered:
   command run, which an unattended sweep should not do on its own. Run `lerd
   link` in the project to set it up, after which the watcher leaves it alone.
 
-Use `lerd unpark <dir>` to stop watching a directory and unlink its sites.
+Use `lerd unpark <dir>` to stop watching a directory and unlink its sites. The directory can be given however you reach it, through a symlinked home such as Bazzite's `/home` or in another case on a macOS volume.
 
 ---
 
@@ -202,7 +203,7 @@ When a directory is parked or linked and another site is already registered with
 - **Same path**: treated as a re-link of the same site. The existing registration is updated and the TLS state is preserved.
 - **Different path**: the new site is registered with a numeric suffix (`myapp-2`, `myapp-3`, etc.) so both sites can coexist.
 
-Paths are compared after resolving symlinks, and the resolved path is what gets stored. On atomic images (Fedora Silverblue, Bazzite, and other ostree systems) `/home` is a symlink to `/var/home`, so linking a project through either spelling maps to the one site instead of registering it twice.
+Paths are compared after resolving symlinks, and the resolved path is what gets stored. On atomic images (Fedora Silverblue, Bazzite, and other ostree systems) `/home` is a symlink to `/var/home`, so linking a project through either spelling maps to the one site instead of registering it twice. Commands, workers and `lerd env` find the site from either spelling too, and the PHP and nginx containers mount both spellings of your home once, so a project under it never needs a mount of its own.
 
 ---
 
@@ -227,6 +228,12 @@ success.
 When you unlink a site that lives inside a parked directory, the vhost is removed but the registry entry is kept and marked as *ignored*; the watcher will not re-register it on its next scan. Running `lerd link` in that directory clears the ignored flag and restores the site.
 
 Either way, unlinking also drops the site's per-site [request-timing](../features/request-timing.md) and idle state: its rows in the durable request store, its entries in the persisted request-timing and idle-activity snapshots, and the running watcher's in-memory copy, so an unlinked site leaves no stale traffic history behind. A site's git worktrees are covered too.
+
+### Deleting the project directory
+
+Unlinking keeps the project's files. To remove them as well, run `lerd unlink --delete-files`, or tick **Also delete the project folder from disk** in the dashboard's unlink dialog. Before anything is unlinked, lerd names the folder and what goes with it: the worktrees inside it, worktrees beside it that stay behind with their git data gone, checkouts with uncommitted changes, and commits that are on no remote, counting a detached checkout, a tag, a stash or a submodule branch that only lives there. If git cannot read part of the project, say a damaged index, it says which part, since its work may be missing from the list. You then confirm by typing the site's name. Without a terminal, `--yes` is the confirmation, and the dashboard only offers the option when it is open on the lerd host itself.
+
+The folder is deleted permanently, not moved to the Trash, and only after the unlink has finished, so a failed delete leaves a cleanly unlinked site and says what is still on disk. A parked site's ignored entry is dropped too, since there is no folder left for the watcher to find. lerd refuses to delete a folder that is not a project: your home directory, a parked directory or mounted folder or any folder holding one, a folder holding another linked site (unlink that one first), lerd's own files, a symlink, or anything outside the folders its containers mount, judged by where the path really leads, so a folder above the project replaced by a symlink cannot send the delete elsewhere. A project linked outside your home directory counts, since lerd mounts it by its own path. The site's databases are left alone, and deleting a folder is not offered over MCP or in the TUI.
 
 ---
 

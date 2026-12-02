@@ -1,4 +1,11 @@
+---
+title: Install Lerd on Linux, macOS and Windows
+description: "Install Lerd with one command: curl -fsSL https://lerd.sh/install.sh | bash on Linux, Homebrew on macOS, Install-Lerd.exe on Windows. Packages for apt, dnf and Homebrew too."
+---
+
 # Installation
+
+To install Lerd on Linux, run `curl -fsSL https://lerd.sh/install.sh | bash`, then `lerd link` inside a project to serve it at `https://<name>.test`. On macOS use Homebrew (`brew install lerd-env/lerd/lerd`, then `lerd install`), and on Windows run [Install-Lerd.exe](/getting-started/windows). Lerd needs Podman and, on Linux, a systemd distro, see [Requirements](/getting-started/requirements).
 
 ## Linux
 
@@ -32,7 +39,7 @@ make install-installer  # installs lerd-installer to ~/.local/bin/
 
 The installer will:
 
-- Check and offer to install missing prerequisites (Podman, NetworkManager, unzip)
+- Check and offer to install missing prerequisites (Podman, NetworkManager)
 - Download the latest `lerd` binary for your architecture (amd64 / arm64)
 - Install it to `~/.local/bin/lerd`
 - Add `~/.local/bin` to your shell's `PATH` (bash, zsh, or fish)
@@ -41,26 +48,30 @@ The installer will:
 ::: info Setup asks for sudo once, up front
 Everything `lerd install` needs root for happens in one step at the very start, before any downloading or container work: the unprivileged-port sysctl so nginx can bind 80 and 443, systemd linger so your containers survive logout, and a passwordless sudoers rule for the DNS resolver operations. It runs as `sudo lerd bootstrap --system`, the same command the apt package runs as root, so both routes apply identical settings. The mkcert CA is trusted in the system store the same way once it has been generated.
 
-Reinstalling for an update or a test reuses what is already in place and does not ask again, and if a step cannot run through `sudo` it falls back to prompting for each one separately. Uninstalling takes the sudoers rule and the CA back out, so both last exactly as long as lerd does.
+Reinstalling for an update or a test reuses what is already in place and does not ask again, and if a step cannot run through `sudo` it falls back to prompting for each one separately. Uninstalling takes the sudoers rule and the CA back out, so both last exactly as long as lerd does, including a rule a package's `lerd bootstrap --system` wrote.
 :::
 
 After install, reload your shell or open a new terminal so `PATH` takes effect.
+
+On Omarchy a fresh install also turns the system tray off (`lerd tray off`) and adds the [Lerd Glance](https://github.com/lerd-env/lerd-omarchy-glance) plugin to the bar, which shows the same state where Omarchy already keeps it. `lerd tray on` brings the tray back.
 
 `lerd install` will:
 
 1. Check that the host ports lerd binds first (HTTP 80, HTTPS 443, DNS 5300) are free
 2. Create XDG config and data directories
 3. Create the `lerd` Podman network
-4. Download static binaries: Composer, fnm, mkcert
-5. Install the mkcert CA into your system trust store
+4. Download static binaries: Composer and mise
+5. Generate the local CA and trust it in your system and browser stores
 6. Write and start the `lerd-dns` and `lerd-nginx` Podman Quadlet containers
 7. Enable the `lerd-watcher` background service (auto-discovers new projects)
 8. Add `~/.local/share/lerd/bin` to your shell's `PATH`
 
-The downloaded tools are pinned to explicit versions, so a fresh install always gets the same Composer, fnm and mkcert regardless of what upstream shipped that day. The pins live in a small manifest published in the lerd repository: the binary fetches it before downloading and falls back to its embedded copy when offline, so a broken pin can be fixed for every install without waiting for a release. Downloads retry transient network and server errors with a short backoff, and a stalled transfer is cancelled and retried instead of hanging, so a momentary CDN hiccup doesn't abort the install. Already-installed tools are never touched by an upgrade; `lerd status` shows their versions and `lerd tools:update` brings them to the current pins when you want that.
+The downloaded tools are pinned to explicit versions, so a fresh install always gets the same Composer and mise regardless of what upstream shipped that day. The pins live in a small manifest published in the lerd repository: the binary fetches it before downloading and falls back to its embedded copy when offline, so a broken pin can be fixed for every install without waiting for a release. Downloads retry transient network and server errors with a short backoff, and a stalled transfer is cancelled and retried instead of hanging, so a momentary CDN hiccup doesn't abort the install. Already-installed tools are never touched by an upgrade; `lerd status` shows their versions and `lerd tools:update` brings them to the current pins when you want that. That includes the mise lerd installs as the Node manager when the host has none; a mise you installed yourself stays yours, and lerd never lists or replaces it.
 
 ::: info Running alongside Laravel Herd or another local stack
-If another tool is already serving sites on ports 80/443 (Laravel Herd, a system nginx/Apache) or holding the DNS port, install prints a warning naming each busy port and how to find the process. Install still continues, so stop the other stack to free the ports first, otherwise `lerd-nginx` and `lerd-dns` will fail to start.
+If another tool is already serving sites on ports 80/443 (Laravel Herd, a system nginx/Apache) or holding the DNS port, install prints a warning naming each busy port and how to find the process. Install still continues, so stop the other stack to free the ports first, otherwise `lerd-nginx` and `lerd-dns` will fail to start. When `lerd-nginx` cannot start, install finishes the rest of its setup and then exits with an error naming the busy port, instead of reporting a complete installation; free the port and run `lerd install` again.
+
+On macOS, Lerd also takes over `.test` by replacing `/etc/resolver/test`, so Herd's or Valet's sites stop resolving. It warns you, saves their file and puts it back on `lerd uninstall` or `lerd dns:disable`. Linking a project updates its `.env` for Lerd's services and saves the original as [`.env.before_lerd`](/features/env-setup#automatic-backup).
 :::
 
 ---
@@ -154,6 +165,8 @@ This applies to script and source installs in `~/.local/bin`. On a packaged inst
 
 Replacing the binary is only half of an update: quadlets, DNS, nginx config, the user services and the shims all have to be reapplied, which `lerd update` does for you by re-running `lerd install`. A package manager does none of that, so the first lerd command you run at a terminal after the new binary lands reapplies it for you and says so. It runs once per version, and never on a machine where `lerd install` has not run yet, in a script, or from a daemon.
 
+Nginx is only restarted when its image or its quadlet changed, or when it was not running. Otherwise it is reloaded, which picks up the regenerated config without dropping the ports it holds, so sites stay up through an update and a port taken by another process in the meantime cannot keep nginx from coming back.
+
 You can also re-run the installer:
 
 ::: code-group
@@ -200,14 +213,14 @@ To be offered betas while still on a stable version, turn on **Beta updates** on
 lerd uninstall
 ```
 
-Stops all containers, disables and removes Quadlet units, removes the watcher service, removes the binary, tears down the `lerd` podman network (including aardvark-dns runtime state), and cleans up the `PATH` entry from your shell config.
+Stops all containers, disables and removes Quadlet units, removes the watcher service, removes the binary, tears down the `lerd` podman network (including aardvark-dns runtime state), and cleans up the `PATH` entry from your shell config. It also deletes `/etc/sysctl.d/99-lerd-ports.conf` through `sudo`, so the lowered unprivileged port start that let Podman bind 80 and 443 no longer applies after the next reboot. On distros that build the initramfs with dracut (Fedora, Ubuntu 26.04), the image carries its own copy of the drop-in and applies it at boot until it is rebuilt, so uninstall prints `sudo dracut -f` when it finds one there.
 
 Four opt-in prompts before finishing:
 
-1. **Remove all config and data**: deletes `~/.config/lerd` and `~/.local/share/lerd` (takes your `sites.yaml`, bundled binaries, TLS certs, and all service data with it). Global npm packages that the `npm` shim installed into lerd's managed prefix are not silently lost: when a system npm exists you're offered a reinstall into your own prefix first, and otherwise the exact `npm install -g …` line to run afterwards is printed.
+1. **Remove all config and data**: deletes `~/.config/lerd` and `~/.local/share/lerd` (takes your `sites.yaml`, bundled binaries, TLS certs, and all service data with it). Global npm packages that the `npm` shim installed into lerd's managed prefix are not silently lost: when a system npm exists you're offered a reinstall into your own prefix first, and otherwise the exact `npm install -g …` line to run afterwards is printed. Keeping them also keeps a note of the built-in services that were installed, so the next install brings back the ones no site lists as well, unless you have removed one with `lerd service remove` since.
 2. **Remove MCP integration**: unregisters lerd from Claude Code, Cursor, Windsurf, and Junie at user scope, removes `~/.claude/skills/lerd/`, `~/.cursor/rules/lerd.mdc`, and strips the lerd block from `~/.junie/guidelines.md`. Also runs across every registered site to clean the same files per-project.
-3. **Uninstall mkcert CA**: runs `mkcert -uninstall` so browsers and OS trust stores stop trusting the lerd CA that `install` originally added.
-4. **Purge lerd-built container images**: removes `lerd-php*-fpm:local`, `lerd-custom-*:local`, and `lerd-dnsmasq:local`. Upstream pulled images (mysql/redis/postgres/etc.) are deliberately left alone; they're expensive to re-pull and your database/app data lives in host bind mounts, not inside the images, so nothing is lost by keeping them.
+3. **Uninstall the lerd CA**: removes the CA from the system and browser trust stores so they stop trusting the CA that `install` added, including an anchor an older install wrote through mkcert. The CA files themselves stay in the CA directory.
+4. **Purge lerd-built container images**: removes `lerd-php*-fpm:local` and `lerd-custom-*:local`, plus `lerd-dnsmasq:local` if an install before 1.37 left it. Upstream pulled images (mysql/redis/postgres/etc.) are deliberately left alone; they're expensive to re-pull and your database/app data lives in host bind mounts, not inside the images, so nothing is lost by keeping them.
 
 To answer yes to every prompt without interaction:
 
@@ -215,9 +228,19 @@ To answer yes to every prompt without interaction:
 lerd uninstall --force
 ```
 
+To uninstall without prompts but keep your config, databases and images for a later reinstall, the unattended form of answering no to prompts 1 and 4 and yes to 2 and 3:
+
+```bash
+lerd uninstall --keep-data
+```
+
+Run without a terminal and without either flag, `lerd uninstall` cannot ask, so it stops before touching anything and exits with an error.
+
 If lerd came from apt, dnf or Homebrew, the teardown is the same but the binary stays where it is: deleting a file the package manager owns would leave it believing lerd is still installed. `lerd uninstall` prints the matching removal command at that step, so finish with `sudo apt remove lerd`, `sudo dnf remove lerd` or `brew uninstall lerd`.
 
-The installer's own `--uninstall` stops the user units and removes the binary, but the DNS setup lives outside your home directory and only lerd can take it back out: the `lerd0` link unit, the NetworkManager rules and dispatcher, the drop-in that empties `FallbackDNS`, and the passwordless sudoers rule the DNS operations run under. So when it finds that configuration it offers to run `lerd dns:disable` first, and prints the root commands to clear it by hand if you decline or the binary has already gone.
+On Omarchy `lerd uninstall` also takes the Lerd Glance plugin off the bar.
+
+The installer's `--uninstall` runs `lerd uninstall`, so it does exactly the same teardown. [Uninstall Lerd](/getting-started/uninstall) covers every platform in one place.
 
 ---
 
@@ -250,8 +273,15 @@ The same installer powers Linux and macOS. On macOS it will:
 - Check for the `podman` CLI and offer to `brew install podman` if it's missing
 - Download the latest `darwin` binary for your architecture (amd64 / arm64)
 - Install it to `~/.local/bin/lerd` and add that directory to your `PATH`
-- Automatically run `lerd install`, which starts Podman Machine, mkcert, DNS, and nginx
+- Ask, on a first install, whether PHP should run in containers (the default) or natively on your Mac, and switch to native after `lerd install` when you choose it (see [PHP runtime](#php-runtime))
+- Automatically run `lerd install`, which starts Podman Machine, the local CA, DNS, and nginx
 - Put a **Lerd** app in `~/Applications` (see [Lerd in the app list](#lerd-in-the-app-list))
+
+Trusting the local CA writes it into the system keychain, which needs root, so `lerd install` asks for your password through `sudo` at that step. It asks again only when the CA is no longer trusted, for example after a macOS update cleared its trust settings.
+
+### PHP runtime
+
+The installer asks one more question on a first macOS install: whether PHP runs in containers inside the Podman VM, or natively on your Mac. Containers are the default. Native skips the VM's file sharing, which every file PHP reads otherwise crosses, and is markedly faster under load; it needs PHP 8.1 or newer. Choosing it runs `lerd php:runtime native` once `lerd install` has finished, the same switch the dashboard's System, Runtime card makes, so nothing else about the install changes. If the switch fails the install still completes on containers and prints the command to retry. Re-running the installer never asks again, and `lerd php:runtime` changes it any time.
 
 ::: info Homebrew is only used for Podman
 The installer itself doesn't require Homebrew. It's used only to install the `podman` dependency when it isn't already present, so you can also install Podman by any other means beforehand.
@@ -282,11 +312,13 @@ If you're running a local development build (a `git describe` version like `1.25
 
 ### Lerd in the app list
 
-`lerd install` writes a small **Lerd** app to `~/Applications`, so lerd shows up in Launchpad, Spotlight and Finder alongside everything else. Clicking it starts lerd if it isn't running and then opens the dashboard, which means the environment can be brought up without ever opening a terminal. If lerd is already serving it goes straight to the dashboard.
+`lerd install` writes a small **Lerd** app to `~/Applications`, so lerd shows up in Launchpad, Spotlight and Finder alongside everything else. Clicking it starts lerd if it isn't running and then opens the [Lerd desktop app](https://github.com/lerd-env/lerd-desktop) if you have it installed, or the dashboard in your browser if you do not, which means the environment can be brought up without ever opening a terminal. If lerd is already serving it goes straight to the dashboard.
 
 A start takes the better part of a minute, so the app shows a native progress window while it runs, naming each unit as it comes up and counting them off against the total. It waits for the start to actually finish rather than for nginx to answer, because the vhost is up well before the databases behind it and a dashboard opened at that moment shows sites returning 500. Nothing about it is a browser window: it is a real application, built at install time with the `osacompile` that ships with macOS.
 
 It is a launcher, not a second copy of lerd: it drives the same start the CLI does and hands the opening to `lerd dashboard`. Every `lerd install` and `lerd update` rebuilds it so it keeps pointing at the binary that is live, and `lerd uninstall` removes it.
+
+With the [Lerd desktop app](https://github.com/lerd-env/lerd-desktop) installed there is no launcher: the app is also called Lerd, starts lerd when it is down and opens the dashboard, so `lerd install` removes the launcher rather than leave two identical icons. On a fresh install, the one-line installer offers to install the app, downloading its notarized DMG, checking it is signed by Lerd and copying it to `/Applications`, or `~/Applications` when that is not writable. Accepting also selects native notifications, which on macOS the app raises.
 
 On **Linux** the same thing is a desktop entry at `~/.local/share/applications/lerd.desktop`, listed as **Lerd** in whatever your desktop uses to show applications. If you also have the Lerd desktop app, which ships an entry under that name of its own, this one is listed as **Start Lerd** instead so you are not looking at two identical icons. The app's entry is left alone rather than replaced, because it owns the `lerd://` association that lerd uses to open it. The name is decided when the entry is written, so installing the app afterwards is worth a `lerd install` to settle it. Clicking it behaves the same way: the environment starts if it is down, and then the Lerd desktop app opens if you have it installed, or your browser on the dashboard if you do not. Progress is reported through a desktop notification that rewrites itself as each unit comes up, which uses the same session bus lerd already posts its other notifications on rather than a dialog tool your desktop may not ship. A session with no notification daemon still starts normally, just without the progress popup.
 
@@ -301,25 +333,44 @@ lerd uninstall                                    # tears down launchd agents, D
 curl -fsSL https://raw.githubusercontent.com/gabriel-sousa99/lerd/oracle-oci8-support/install.sh | bash -s -- --uninstall
 ```
 
-Run `lerd uninstall` first (while the binary is still present) so the DNS resolver and Podman state are cleaned up, then the installer's `--uninstall` removes the launchd agents and the binary. If you installed via Homebrew, finish with `brew uninstall lerd` instead of the second command. On macOS the installer detects when the binary is still present and pauses to remind you to run `lerd uninstall` first, since the DNS resolver (`/etc/resolver/test`, removed with sudo) and the Podman machine are unreachable once the binary is gone; if it can't reach a terminal it prints the manual removal commands at the end instead.
+Tears down the launchd agents, the DNS resolver and the containers, then removes the binary. The Podman machine stays, remove it with `podman machine rm` if nothing else uses it. If you installed via Homebrew, finish with `brew uninstall lerd`. See [Uninstall Lerd](/getting-started/uninstall) for the full cleanup.
 
-## Windows (beta)
+## Windows
 
-There is no native Windows build. Lerd runs on Windows through WSL2, where the standard Linux build works unchanged once systemd and rootless Podman are set up. Windows support is **beta**, it works well for daily development but gets less testing than native Linux or macOS. See the [Windows (WSL2) guide](./wsl2) for the full walkthrough, including the `events_logger` Podman tweak and the mkcert root CA export to the Windows trust store.
+Lerd runs on Windows through WSL2, where the standard Linux build works unchanged once systemd and rootless Podman are set up. [Lerd for Windows](./windows) covers the one-click installer, and the [Windows (WSL2) guide](./wsl2) has the full walkthrough, including the `events_logger` Podman tweak and the mkcert root CA export to the Windows trust store.
 
 ## NixOS
 
 NixOS's declarative model doesn't fit the one-line installer's imperative DNS and self-install steps, so the community [`lerd-nixos`](https://github.com/lerd-env/lerd-nixos) flake packages the `lerd` binary and provides the `configuration.nix` blocks the stack needs (rootless Podman, `*.test`-only DNS routing, the mkcert CA, and the systemd fixes for `lerd-ui` / `lerd-watcher`). See the [NixOS guide](./nixos) for the complete runbook from a fresh install.
 
-::: warning Oracle Edition on NixOS
-That flake is upstream's and packages **upstream's** binary, which has no Oracle Instant Client and no `oci8`. The `configuration.nix` blocks it provides are still the right host setup, but fetch the binary from [this fork's releases](https://github.com/gabriel-sousa99/lerd/releases) instead of the flake's, or you lose the Oracle support this fork exists for.
-:::
+## Verifying a release
+
+Every release after 1.38.0 is signed and carries build provenance, both made by lerd's own release workflow with no key anyone holds. The `checksums.txt` on the release page lists every archive, and its signature sits beside it as `checksums.txt.sigstore.json`. Check the signature with [cosign](https://docs.sigstore.dev/cosign/system_config/installation/), then the archive against the checksums:
+
+```bash
+cosign verify-blob checksums.txt \
+  --bundle checksums.txt.sigstore.json \
+  --certificate-identity-regexp '^https://github.com/lerd-env/lerd/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum --ignore-missing -c checksums.txt          # Linux
+shasum -a 256 --ignore-missing -c checksums.txt      # macOS
+```
+
+The provenance records which commit and workflow run built each archive. The GitHub CLI checks it directly:
+
+```bash
+gh attestation verify lerd_<version>_linux_amd64.tar.gz --repo lerd-env/lerd
+```
 
 ## Desktop app (optional)
 
 The dashboard runs in any browser, but [Lerd Desktop](https://github.com/lerd-env/lerd-desktop) wraps it in a dedicated window with [native desktop notifications](../features/notifications) for captured mail, worker failures and finished operations. It is optional and entirely separate from the lerd install itself, which keeps working unchanged without it.
 
-It ships for Linux as a Flatpak:
+On **macOS** it is a DMG, signed and notarized by Apple, that updates itself. Download [Lerd-arm64.dmg](https://github.com/lerd-env/lerd-desktop/releases/latest/download/Lerd-arm64.dmg) for Apple silicon or [Lerd-x64.dmg](https://github.com/lerd-env/lerd-desktop/releases/latest/download/Lerd-x64.dmg) for Intel, open it and drag Lerd to Applications. The one-line installer offers to do this for you.
+
+On **Windows** it comes with the [Windows installer](https://github.com/lerd-env/lerd-desktop/releases/latest/download/Install-Lerd.exe), so there is nothing else to install.
+
+On **Linux** it ships as a Flatpak:
 
 ```bash
 flatpak install --user https://lerd.sh/lerd.flatpakref

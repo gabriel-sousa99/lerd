@@ -10,7 +10,6 @@ import (
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/dbview"
-	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/serviceops"
 )
 
@@ -137,7 +136,8 @@ func handleDatabases(w http.ResponseWriter, _ *http.Request) {
 	for _, name := range names {
 		engines = append(engines, databaseEngine(name, indexes[name]))
 	}
-	writeJSON(w, engines)
+	hidden, domains := streamingHiddenNow()
+	writeJSON(w, hideStreamingDatabases(engines, hidden, domains))
 }
 
 // handleDatabaseAction routes the mutating and export/import endpoints under
@@ -165,8 +165,8 @@ func handleDatabaseAction(w http.ResponseWriter, r *http.Request) {
 	}
 	action := parts[1]
 
-	// Exports stream from the browser and read from disk, so they run without the
-	// engine; every other action mutates and requires it running.
+	// A database export checks the engine itself as it streams; every other
+	// action below reaches into the engine and requires it running or asleep.
 	if action == "export" && r.Method == http.MethodGet {
 		handleDatabaseExport(w, r, service)
 		return
@@ -181,7 +181,7 @@ func handleDatabaseAction(w http.ResponseWriter, r *http.Request) {
 		handleSnapshotKeep(w, r, service)
 		return
 	}
-	if status, _ := podman.UnitStatus("lerd-" + service); status != "active" {
+	if !serviceUsable(service) {
 		writeDBError(w, "start the engine before running database operations")
 		return
 	}
@@ -239,17 +239,23 @@ func decodeDBBody(r *http.Request) (database, name string, ok bool) {
 	return strings.TrimSpace(body.Database), strings.TrimSpace(body.Name), true
 }
 
+// dropRequest is one drop: the database, whether its testing pair goes too,
+// and whether the snapshots of what is dropped are deleted with it.
+type dropRequest struct {
+	Name      string `json:"name"`
+	Testing   bool   `json:"testing"`
+	Snapshots bool   `json:"snapshots"`
+}
+
 // decodeDropBody reads the drop body, which carries the choice to take the
 // paired testing database along with the database named.
-func decodeDropBody(r *http.Request) (name string, withTesting, ok bool) {
-	var body struct {
-		Name    string `json:"name"`
-		Testing bool   `json:"testing"`
-	}
+func decodeDropBody(r *http.Request) (dropRequest, bool) {
+	var body dropRequest
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		return "", false, false
+		return body, false
 	}
-	return strings.TrimSpace(body.Name), body.Testing, true
+	body.Name = strings.TrimSpace(body.Name)
+	return body, true
 }
 
 // dropTargets is what one drop request removes: the database named, plus the
@@ -296,13 +302,13 @@ func handleDatabaseCreate(w http.ResponseWriter, r *http.Request, service string
 }
 
 func handleDatabaseDrop(w http.ResponseWriter, r *http.Request, service string) {
-	name, withTesting, ok := decodeDropBody(r)
+	req, ok := decodeDropBody(r)
 	if !ok {
 		return
 	}
 	// Both halves are validated before either is touched, so a sibling the
 	// suffix pushes past the length limit never costs the database it tests.
-	targets := dropTargets(name, withTesting)
+	targets := dropTargets(req.Name, req.Testing)
 	for _, target := range targets {
 		if !requireDatabaseName(w, target) {
 			return
@@ -316,6 +322,12 @@ func handleDatabaseDrop(w http.ResponseWriter, r *http.Request, service string) 
 		if _, err := serviceops.DropDatabase(service, target); err != nil {
 			writeDBError(w, fmt.Sprintf("dropping %s: %v", target, err))
 			return
+		}
+		if req.Snapshots {
+			if err := serviceops.DeleteDatabaseSnapshots(service, target); err != nil {
+				writeDBError(w, fmt.Sprintf("deleting the snapshots of %s: %v", target, err))
+				return
+			}
 		}
 	}
 	writeDBOK(w)
@@ -414,7 +426,7 @@ func handleDatabaseExport(w http.ResponseWriter, r *http.Request, service string
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if status, _ := podman.UnitStatus("lerd-" + service); status != "active" {
+	if !serviceUsable(service) {
 		http.Error(w, "start the engine before exporting", http.StatusConflict)
 		return
 	}

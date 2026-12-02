@@ -21,7 +21,7 @@
   <div class="px-5 py-4 space-y-3">
     <p class="text-sm text-gray-700 dark:text-gray-300">{m.worktreeDb_dropBody({ branch })}</p>
     {#if database}
-      <p class="text-[11px] font-mono text-gray-400 dark:text-gray-500">{database}</p>
+      <p class="text-[11px] font-mono text-gray-500 dark:text-gray-400">{database}</p>
     {/if}
   </div>
   {#snippet footer()}
@@ -33,7 +33,7 @@
     <button
       type="button"
       onclick={confirm}
-      class="text-xs px-3 py-1.5 rounded-sm bg-lerd-red hover:bg-lerd-redhov text-white transition-colors"
+      class="text-xs px-3 py-1.5 rounded-sm bg-lerd-red hover:bg-lerd-redhov text-lerd-onred transition-colors"
     >{m.worktreeDb_dropAction()}</button>
   {/snippet}
 </Modal>

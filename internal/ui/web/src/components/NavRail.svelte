@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { tab, goToTab, TABS, type TabId } from '$stores/route';
+  import { tab, goToTab, TABS, type RailTab } from '$stores/route';
   import IconButton from './IconButton.svelte';
   import Icon, { type IconName } from './Icon.svelte';
   import RailLogo from './RailLogo.svelte';
@@ -13,8 +13,11 @@
     dashboardOpen,
     openDashboard,
     openDocs,
-    openProfiler
+    openProfiler,
+    openPlugin
   } from '$stores/dashboard';
+  import { railPlugins, loadPlugins, pluginUpdates } from '$stores/plugins';
+  import PluginIcon from './PluginIcon.svelte';
   import { dashboardIconSvg } from '$lib/dashboardIcons';
   import { profilerEnabled, loadProfilerStatus } from '$stores/profiler';
   import { serviceLabel } from '$stores/services';
@@ -28,13 +31,14 @@
 
   onMount(() => {
     void loadProfilerStatus();
+    void loadPlugins();
   });
 
   // Hide host-local launchers only when dashboard-control authority is
   // unavailable. Authenticated remote dashboards receive authority.
   const remote = $derived(!$accessMode.localControl);
 
-  const labels = $derived<Record<TabId, string>>({
+  const labels = $derived<Record<RailTab, string>>({
     dashboard: m.nav_dashboard(),
     sites: m.nav_sites(),
     services: m.nav_services(),
@@ -42,7 +46,7 @@
     system: m.nav_system()
   });
 
-  const icons: Record<TabId, IconName> = {
+  const icons: Record<RailTab, IconName> = {
     dashboard: 'dashboard',
     sites: 'sites',
     services: 'services',
@@ -52,11 +56,11 @@
 </script>
 
 <aside
-  class="hidden md:flex flex-col items-center w-14 shrink-0 bg-white dark:bg-lerd-card border-r border-gray-200 dark:border-lerd-border py-3 z-20"
+  class="hidden md:flex flex-col items-center w-14 shrink-0 min-h-0 bg-lerd-header-light dark:bg-lerd-header py-2 gap-3 z-20"
 >
   <RailLogo />
 
-  <div class="flex flex-col gap-1">
+  <div class="flex flex-col gap-1 shrink-0">
     {#each TABS.filter((t) => t !== 'dashboard') as t (t)}
       <IconButton
         title={labels[t]}
@@ -69,7 +73,10 @@
   </div>
 
   {#if !remote}
-    <div class="flex flex-col items-center gap-1 mt-3 pt-3 border-t border-gray-200 dark:border-lerd-border w-8">
+    <span aria-hidden="true" class="rail-rule shrink-0 w-10"></span>
+    <div
+      class="flex flex-col items-center gap-1 w-10 min-h-0 flex-1 overflow-y-auto overscroll-contain no-scrollbar"
+    >
       <IconButton
         title={m.nav_profiler()}
         active={$dashboardOpen?.name === 'profiler'}
@@ -82,7 +89,7 @@
           {#if $profilerEnabled}
             <span
               title={m.profiler_toggle_on()}
-              class="absolute -top-1 -right-1.5 w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-white dark:ring-lerd-card"
+              class="absolute -top-1 -right-1.5 w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-lerd-header-light dark:ring-lerd-header"
             ></span>
           {/if}
         </span>
@@ -105,12 +112,41 @@
           />
         </IconButton>
       {/each}
+      <!-- Plugin pages are the user's own additions, set apart from lerd's under a rule of
+           their own and closed by the way to the Plugins page, so plugins can be found here. -->
+      <span aria-hidden="true" data-rail-divider class="rail-rule shrink-0 w-10 my-2"></span>
+      {#each $railPlugins as p (p.name)}
+        <IconButton title={p.page?.title ?? p.name} active={$dashboardOpen?.plugin === p.name} onclick={() => openPlugin(p)}>
+          <PluginIcon icon={p.page?.icon} />
+        </IconButton>
+      {/each}
+      <IconButton title={m.system_plugins_title()} active={!$dashboardOpen && $tab === 'plugins'} onclick={() => goToTab('plugins')}>
+        <span class="relative flex items-center justify-center">
+          <Icon name="puzzle" />
+          {#if $pluginUpdates > 0}
+            <span
+              aria-label={m.system_plugins_updatesBadge({ count: $pluginUpdates })}
+              class="absolute -top-1 -right-1.5 min-w-3.5 h-3.5 px-0.5 rounded-full bg-lerd-red text-lerd-onred text-[9px] font-semibold flex items-center justify-center"
+            >{$pluginUpdates > 9 ? '9+' : $pluginUpdates}</span>
+          {/if}
+        </span>
+      </IconButton>
     </div>
   {/if}
 
-  <div class="mt-auto flex flex-col items-center gap-2">
+  <div class="mt-auto shrink-0 flex flex-col items-center gap-2">
+    <!-- Ordered by how often they need you: the badge first, the settings last. -->
+    <NotificationCenter size="sm" />
+    <IconButton
+      title={m.nav_documentation()}
+      active={$dashboardOpen?.name === 'docs'}
+      onclick={openDocs}
+      size="sm"
+    >
+      <Icon name="docs" />
+    </IconButton>
     {#if showOpenInApp}
-      <IconButton title={m.nav_open_in_app()} onclick={openInDesktopApp}>
+      <IconButton title={m.nav_open_in_app()} onclick={openInDesktopApp} size="sm">
         <svg
           class="w-5 h-5"
           fill="none"
@@ -124,14 +160,6 @@
         </svg>
       </IconButton>
     {/if}
-    <IconButton
-      title={m.nav_documentation()}
-      active={$dashboardOpen?.name === 'docs'}
-      onclick={openDocs}
-    >
-      <Icon name="docs" />
-    </IconButton>
-    <NotificationCenter size="sm" />
     <ThemeSwitcher size="sm" />
     <VersionLabel />
   </div>

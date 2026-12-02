@@ -1,14 +1,15 @@
 package cli
 
 import (
+	"context"
 	"os"
 	"os/exec"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/envpass"
+	"github.com/gabriel-sousa99/lerd/internal/execguard"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 )
 
 // NewConsoleCmd returns the console command — runs framework console in the project's container.
@@ -34,6 +35,10 @@ func consoleCmdArgs(cwd, container, consoleCmd string, tty bool, args []string) 
 	}
 	cmdArgs := append(execFlags, terminalColorEnvArgs()...)
 	cmdArgs = append(cmdArgs, envpass.Args(cwd, os.Environ())...)
+	cmdArgs = append(cmdArgs, debugSiteEnvArgs(cwd)...)
+	if path := withContainerNode(cwd, podman.ContainerPath); path != podman.ContainerPath {
+		cmdArgs = append(cmdArgs, "--env", "PATH="+path)
+	}
 	cmdArgs = append(cmdArgs, "-w", cwd, container, "php", consoleCmd)
 	return append(cmdArgs, args...)
 }
@@ -49,6 +54,9 @@ func runConsole(_ *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+
+	// Before any branch: the host and native paths reach the same services.
+	ensureServicesForCwd(cwd)
 
 	// `lerd artisan native:run` has to reach the same host binary `lerd php
 	// artisan native:run` does, so the console name is put back in front of the
@@ -89,13 +97,13 @@ func runConsole(_ *cobra.Command, args []string) error {
 	}
 
 	podman.EnsurePathMounted(cwd, version)
-	ensureServicesForCwd(cwd)
+	ensureContainerBindings(cwd)
 
-	cmd := podman.Cmd(consoleCmdArgs(cwd, container, consoleCmd, term.IsTerminal(int(os.Stdin.Fd())), args)...)
+	cmd := podman.Cmd(consoleCmdArgs(cwd, container, consoleCmd, containerTTY(), args)...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
+	if err := execguard.Run(context.Background(), cmd, container); err != nil {
 		if exit, ok := err.(*exec.ExitError); ok {
 			os.Exit(exit.ExitCode())
 		}

@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/envfile"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
+	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
 	"github.com/spf13/cobra"
 )
 
@@ -67,6 +69,22 @@ func externalDBPicked(external map[string]bool) bool {
 	return false
 }
 
+// dropServerKeys removes from overrides the connection keys of a server the site
+// chose, since a stale host or password there would quietly beat that choice. The
+// database name stays, it is what the developer's own data is called.
+func dropServerKeys(overrides map[string]string, wired []string, nameKey string) []string {
+	var dropped []string
+	for _, kv := range wired {
+		k, _, _ := strings.Cut(kv, "=")
+		if _, ok := overrides[k]; ok && k != nameKey {
+			delete(overrides, k)
+			dropped = append(dropped, k)
+		}
+	}
+	slices.Sort(dropped)
+	return dropped
+}
+
 // overrideOr returns the override value for key when present, else the base
 // (existing .env) value. Used so key generation that gates on the current env
 // (APP_KEY, BROADCAST_CONNECTION) sees values supplied via the override file.
@@ -85,9 +103,10 @@ func NewEnvOverrideCmd() *cobra.Command {
 		Short: "Create/edit a personal, gitignored per-project .env override file",
 		Long: `Create (and optionally seed) .env.lerd_override for this project.
 
-This file is personal and never committed: lerd adds it to .gitignore. Every
-KEY=VALUE in it is layered on top of what 'lerd env' writes, winning over
-lerd's defaults. Keep your own credentials there, e.g.:
+This file is personal and never committed: lerd adds it to .git/info/exclude,
+leaving your .gitignore alone. Every KEY=VALUE in it is layered on top of what
+'lerd env' writes, winning over lerd's defaults. Keep your own credentials
+there, e.g.:
 
   lerd env:override DB_USERNAME=postgres DB_PASSWORD=secret
 
@@ -153,17 +172,6 @@ func applyEnvOverrideFile(cwd string, args []string) (created bool, err error) {
 		}
 	}
 
-	ensureOverrideGitignored(cwd)
+	_ = gitpkg.ExcludeFile(cwd, envOverrideFile)
 	return created, nil
-}
-
-// ensureOverrideGitignored makes sure .gitignore lists the override file,
-// creating .gitignore when the project has none.
-func ensureOverrideGitignored(cwd string) {
-	gitignore := filepath.Join(cwd, ".gitignore")
-	if _, err := os.Stat(gitignore); os.IsNotExist(err) {
-		_ = os.WriteFile(gitignore, []byte(envOverrideFile+"\n"), 0644)
-		return
-	}
-	addToGitignore(cwd, envOverrideFile)
 }

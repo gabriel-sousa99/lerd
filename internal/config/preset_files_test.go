@@ -317,3 +317,158 @@ func TestMySQLPresetExcludesRemovedDirectives(t *testing.T) {
 		}
 	}
 }
+
+// A console whose build is rooted at a path of its own is served there, not at
+// the /_svc/ mount, or its own asset and router paths point nowhere.
+func TestDashboardMountPathForOwnPath(t *testing.T) {
+	svc := DefaultPresetService("rustfs")
+	if svc == nil {
+		t.Fatal("no synthesised service for rustfs")
+	}
+	if !DashboardProxyAtOwnPath(svc) {
+		t.Fatal("rustfs should be served at its own path")
+	}
+	if got := DashboardMountPath(svc); got != "/rustfs/console/" {
+		t.Errorf("DashboardMountPath = %q, want /rustfs/console/", got)
+	}
+	if !DashboardProxyKeepsHost(svc) {
+		t.Error("rustfs signs its requests, so the browser's Host must be kept")
+	}
+	if got := DashboardMounts()["rustfs"]; got != "/rustfs/console/" {
+		t.Errorf("DashboardMounts[rustfs] = %q, want /rustfs/console/", got)
+	}
+}
+
+// A service with no path of its own keeps the /_svc/<name>/ mount.
+func TestDashboardMountPathDefault(t *testing.T) {
+	svc := DefaultPresetService("mailpit")
+	if got := DashboardMountPath(svc); got != DashboardProxyPath("mailpit") {
+		t.Errorf("DashboardMountPath = %q, want %q", got, DashboardProxyPath("mailpit"))
+	}
+	if _, ok := DashboardMounts()["mailpit"]; ok {
+		t.Error("mailpit should not claim a path of its own")
+	}
+}
+
+func TestDashboardLoginScript(t *testing.T) {
+	svc := DefaultPresetService("rustfs")
+	script := DashboardLoginScript(svc)
+	for _, want := range []string{"#accessKey", "#secretKey", "lerd", "lerdpassword", "auth.credentials", "/rustfs/console/auth/login/"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("login script missing %q", want)
+		}
+	}
+	// The form belongs to a framework that tracks its inputs, so a value has to
+	// be announced rather than assigned.
+	if !strings.Contains(script, "dispatchEvent") {
+		t.Error("login script assigns values without announcing them")
+	}
+	if DashboardLoginScript(DefaultPresetService("mailpit")) != "" {
+		t.Error("a preset that declares no login form should get no script")
+	}
+}
+
+// A session that has run out leaves its key in place, so the key's presence
+// alone cannot stand for being logged in.
+func TestDashboardLoginScriptReadsSessionExpiry(t *testing.T) {
+	script := DashboardLoginScript(DefaultPresetService("rustfs"))
+	for _, want := range []string{`,X="Expiration"`, "Date.parse(e)>Date.now()"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("login script missing %q", want)
+		}
+	}
+	if n := strings.Count(script, "localStorage.getItem(D)"); n != 1 {
+		t.Errorf("the stored key is read in %d places; only the session check should read it", n)
+	}
+	if opens, closes := strings.Count(script, "{"), strings.Count(script, "}"); opens != closes {
+		t.Errorf("login script braces unbalanced: %d open, %d close", opens, closes)
+	}
+}
+
+// pgAdmin builds its palette in JavaScript, so the media queries the overlay
+// flips reach nothing. It asks the browser which scheme it is in, and that is
+// the question lerd answers.
+func TestDashboardColorSchemeScript(t *testing.T) {
+	script := DashboardColorSchemeScript("")
+	for _, want := range []string{
+		"parent.document.documentElement",
+		"window.matchMedia=function(q)",
+		"prefers-color-scheme",
+		"parent.MutationObserver",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("colour scheme script missing %q", want)
+		}
+	}
+	// A query the page asks for anything else has to reach the browser unchanged.
+	if !strings.Contains(script, "return real(q);") {
+		t.Error("colour scheme script swallows every media query, not just the scheme")
+	}
+	if opens, closes := strings.Count(script, "{"), strings.Count(script, "}"); opens != closes {
+		t.Errorf("colour scheme script braces unbalanced: %d open, %d close", opens, closes)
+	}
+	// An app that remembers a side it was given never asks again, so what it was
+	// told is forgotten on the way in.
+	keyed := DashboardColorSchemeScript("mode")
+	if !strings.Contains(keyed, `K="mode"`) || !strings.Contains(keyed, "localStorage.removeItem(K)") {
+		t.Errorf("colour scheme script does not forget the remembered scheme\n%s", keyed)
+	}
+	if strings.Contains(script, "removeItem") && !strings.Contains(script, `K=""`) {
+		t.Error("a dashboard that remembers nothing should have nothing cleared")
+	}
+}
+
+// An app that namespaces its storage by where it is served cannot name the key
+// outright, so the preset writes the mount into it.
+func TestDashboardSchemeKeyCarriesTheMount(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	writeStorePreset(t, "ri", "name: ri\nimage: example/ri:1\ndashboard_scheme_key: \"{{mount}}_theme\"\n")
+	svc := &CustomService{Name: "ri", Preset: "ri", Dashboard: "http://localhost:8085"}
+	if got := DashboardSchemeKey(svc); got != "_svc/ri_theme" {
+		t.Errorf("DashboardSchemeKey = %q, want _svc/ri_theme", got)
+	}
+}
+
+func TestPgadminIsToldItsColourScheme(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	svc := &CustomService{Name: "pgadmin", Preset: "pgadmin", Dashboard: "http://localhost:8081"}
+	if !DashboardFollowsColorScheme(svc) {
+		t.Error("pgadmin has a dark theme of its own and must be told which scheme it is in")
+	}
+	// A dashboard whose design answers the media query needs no such telling.
+	if DashboardFollowsColorScheme(&CustomService{Name: "adminer", Preset: "adminer", Dashboard: "http://localhost:8080"}) {
+		t.Error("adminer themes itself from the query the overlay flips")
+	}
+}
+
+// The wrapper has to hand a rebuilt request a body it can send: a Request built
+// from a Request carries a stream, which a browser refuses over HTTP/1.1.
+func TestDashboardRerouteScriptShape(t *testing.T) {
+	script := DashboardRerouteScript("rustfs", "/rustfs/console/")
+	for _, want := range []string{"/_svc/rustfs", "/rustfs/console/", "return m+u;}", "arrayBuffer", "XMLHttpRequest.prototype.open"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("reroute script missing %q", want)
+		}
+	}
+	if opens, closes := strings.Count(script, "{"), strings.Count(script, "}"); opens != closes {
+		t.Errorf("reroute script braces unbalanced: %d open, %d close", opens, closes)
+	}
+}
+
+// Umami's admin login is the app's own default, never set on the container, so
+// it is only found among the env_vars handed to sites.
+func TestTokenLoginBody(t *testing.T) {
+	login := &DashboardTokenLogin{Body: map[string]string{"username": "APP_USER", "password": "APP_PASS"}}
+	svc := &CustomService{
+		Environment: map[string]string{"APP_USER": "admin"},
+		EnvVars:     []string{"APP_URL=http://x", "APP_PASS=secret"},
+	}
+	body, ok := tokenLoginBody(login, svc, &Preset{})
+	if !ok || body["username"] != "admin" || body["password"] != "secret" {
+		t.Fatalf("body = %v, %v", body, ok)
+	}
+	svc.EnvVars = nil
+	if _, ok := tokenLoginBody(login, svc, &Preset{}); ok {
+		t.Error("a credential lerd does not hold should leave the dashboard on its own login")
+	}
+}

@@ -131,3 +131,101 @@ describe('suggestionFor', () => {
     expect(get(suggestionFor(svc({ name: 'postgres-17', preset: 'postgres' })))).toBeNull();
   });
 });
+
+describe('admin preference', () => {
+  it('picks the admin with the highest rank, not the first in the list', async () => {
+    const { adminServiceFor } = await import('./presetSuggestions');
+    const engine = { name: 'mysql', preset: 'mysql' } as never;
+    const list = [
+      { name: 'adminer', preset: 'adminer', admin_for: ['mysql'], admin_rank: 10 },
+      { name: 'phpmyadmin', preset: 'phpmyadmin', admin_for: ['mysql'] }
+    ] as never[];
+    expect(adminServiceFor(engine, list)?.name).toBe('adminer');
+    // Order in the list must not decide it.
+    expect(adminServiceFor(engine, [...list].reverse())?.name).toBe('adminer');
+  });
+
+  it('keeps list order when no one declares a rank', async () => {
+    const { adminServiceFor } = await import('./presetSuggestions');
+    const engine = { name: 'mysql', preset: 'mysql' } as never;
+    const list = [
+      { name: 'phpmyadmin', preset: 'phpmyadmin', admin_for: ['mysql'] },
+      { name: 'zzadmin', preset: 'zzadmin', admin_for: ['mysql'] }
+    ] as never[];
+    expect(adminServiceFor(engine, list)?.name).toBe('phpmyadmin');
+  });
+
+  it('suggests the highest ranked admin that is not installed', async () => {
+    const { presets } = await import('./presets');
+    const { suggestedPresetFor, dismissedSuggestions } = await import('./presetSuggestions');
+    dismissedSuggestions.set([]);
+    presets.set([
+      { name: 'pgadmin', admin_for: ['postgres'], installed: false },
+      { name: 'adminer', admin_for: ['postgres'], installed: false, admin_rank: 10 }
+    ] as never[]);
+    expect(suggestedPresetFor({ name: 'postgres', preset: 'postgres' } as never)?.name).toBe(
+      'adminer'
+    );
+  });
+});
+
+describe('suggestion when an admin is already installed', () => {
+  it('stays quiet once an installed service administers the engine', async () => {
+    const { presets } = await import('./presets');
+    const { services } = await import('./services');
+    const { suggestedPresetFor, dismissedSuggestions } = await import('./presetSuggestions');
+    dismissedSuggestions.set([]);
+
+    presets.set([
+      { name: 'adminer', admin_for: ['mysql'], installed: false },
+      { name: 'phpmyadmin', admin_for: ['mysql'], installed: true }
+    ] as never[]);
+    services.set([
+      { name: 'mysql', preset: 'mysql' },
+      { name: 'phpmyadmin', preset: 'phpmyadmin', admin_for: ['mysql'] }
+    ] as never[]);
+
+    expect(suggestedPresetFor({ name: 'mysql', preset: 'mysql' } as never)).toBeNull();
+  });
+
+  it('still suggests one when nothing administers the engine yet', async () => {
+    const { presets } = await import('./presets');
+    const { services } = await import('./services');
+    const { suggestedPresetFor, dismissedSuggestions } = await import('./presetSuggestions');
+    dismissedSuggestions.set([]);
+
+    presets.set([{ name: 'adminer', admin_for: ['mysql'], installed: false }] as never[]);
+    services.set([{ name: 'mysql', preset: 'mysql' }] as never[]);
+
+    expect(suggestedPresetFor({ name: 'mysql', preset: 'mysql' } as never)?.name).toBe('adminer');
+  });
+});
+
+// A preset that works alongside a service rather than administering it names the
+// service in suggest_for: spamassassin scores the mail Mailpit catches.
+describe('suggest_for', () => {
+  const spamassassin: Preset = {
+    name: 'spamassassin',
+    description: 'Spam scoring for the mail catcher',
+    installed: false,
+    suggest_for: ['mailpit']
+  };
+
+  it('suggests a companion on the service it names', () => {
+    presets.set([pgadmin, spamassassin]);
+    expect(suggestedPresetFor(svc({ name: 'mailpit' }))?.name).toBe('spamassassin');
+  });
+
+  it('suggests nothing once the companion is installed or dismissed', () => {
+    presets.set([{ ...spamassassin, installed: true }]);
+    expect(suggestedPresetFor(svc({ name: 'mailpit' }))).toBeNull();
+    presets.set([spamassassin]);
+    dismissedSuggestions.set(['spamassassin']);
+    expect(suggestedPresetFor(svc({ name: 'mailpit' }))).toBeNull();
+  });
+
+  it('leaves the admin tool first where both apply', () => {
+    presets.set([{ ...spamassassin, suggest_for: ['postgres'] }, pgadmin]);
+    expect(suggestedPresetFor(svc({ name: 'postgres' }))?.name).toBe('pgadmin');
+  });
+});

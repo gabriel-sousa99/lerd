@@ -110,6 +110,7 @@ describe('ws focus reporting', () => {
   });
 
   it('reports focus on open and on every focus change', async () => {
+    const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
     const { connectWs, disconnectWs } = await import('./ws');
     connectWs();
     const sock = MockWebSocket.instances[0];
@@ -122,6 +123,65 @@ describe('ws focus reporting', () => {
 
     window.dispatchEvent(new Event('blur'));
     expect(sock.sent.at(-1)).toBe(JSON.stringify({ type: 'focus', focused: false }));
+    disconnectWs();
+    hasFocus.mockRestore();
+  });
+
+  it('keeps saying so while it holds focus, so the lease does not run out', async () => {
+    const { connectWs, disconnectWs } = await import('./ws');
+    const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    connectWs();
+    const sock = MockWebSocket.instances[0];
+    sock.readyState = MockWebSocket.OPEN;
+    sock.fire('open', {});
+    const before = sock.sent.length;
+
+    vi.advanceTimersByTime(25_000);
+
+    const renewals = sock.sent
+      .slice(before)
+      .filter((m: string) => m === JSON.stringify({ type: 'focus', focused: true }));
+    expect(renewals.length).toBeGreaterThan(0);
+    hasFocus.mockRestore();
+    disconnectWs();
+  });
+
+  it('says it is gone on the way out rather than leaving the claim to expire', async () => {
+    const { connectWs, disconnectWs } = await import('./ws');
+    const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    connectWs();
+    const sock = MockWebSocket.instances[0];
+    sock.readyState = MockWebSocket.OPEN;
+    sock.fire('open', {});
+
+    disconnectWs();
+    expect(sock.sent).toContain(JSON.stringify({ type: 'focus', focused: false }));
+    hasFocus.mockRestore();
+  });
+
+  it('tells the server which site the request list shows, again after a reconnect', async () => {
+    const { connectWs, watchRequests, disconnectWs } = await import('./ws');
+    connectWs();
+    const first = MockWebSocket.instances[0];
+    first.readyState = MockWebSocket.OPEN;
+    first.fire('open', {});
+    const other = watchRequests('acme.test', 'feature');
+    const unwatch = watchRequests('acme.test', 'feature');
+    const watching = JSON.stringify({ type: 'requests', domain: 'acme.test', branch: 'feature' });
+    expect(first.sent).toContain(watching);
+
+    first.fire('close', {});
+    vi.advanceTimersByTime(1000);
+    const second = MockWebSocket.instances[1];
+    second.readyState = MockWebSocket.OPEN;
+    second.fire('open', {});
+    expect(second.sent).toContain(watching);
+
+    // A second list on the same site going away leaves the first one watched.
+    unwatch();
+    expect(second.sent.at(-1)).toBe(watching);
+    other();
+    expect(second.sent.at(-1)).toBe(JSON.stringify({ type: 'requests', domain: '', branch: '' }));
     disconnectWs();
   });
 });

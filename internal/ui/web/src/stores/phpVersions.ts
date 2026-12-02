@@ -1,15 +1,29 @@
 import { m } from '../paraglide/messages.js';
-import { writable } from 'svelte/store';
-import { apiJson, apiFetch, decodeJSONResult } from '$lib/api';
+import { get, writable } from 'svelte/store';
+import { apiJson, apiFetch, decodeJSONResult, sharedJson } from '$lib/api';
 import { readSSE } from '$lib/sse';
 import { confirmDownload } from './downloadConfirm';
+import { status, statusLoaded } from './status';
 import type { SiteNginxBackup, LoadNginxBackupsResult, ResetNginxResult, SaveNginxResult, RestoreNginxResult } from './sites';
+import { fetchBackupList, fetchBackupText } from '$lib/backups';
 
 export const phpVersions = writable<string[]>([]);
+// phpVersionsLoaded tells "not fetched yet" apart from "none installed", which
+// both read as an empty list.
+export const phpVersionsLoaded = writable(false);
 
 // Shown wherever a prerelease version is offered, so it never reads as an
-// ordinary choice. Short enough to sit inside the version card.
-export const PRERELEASE_LABEL = 'beta';
+// ordinary choice. Short enough to sit inside the version card. Generic, since
+// the stage is only known once a build exists to read it from.
+export const PRERELEASE_LABEL = 'preview';
+
+// prereleaseStage reads the stage from a probed build ("8.6.0RC1" → "RC"), which
+// moves through alpha, beta and RC upstream without a lerd release.
+export function prereleaseStage(build: string): string {
+  const stage = /(alpha|beta|RC)\d*$/i.exec(build)?.[1];
+  if (!stage) return PRERELEASE_LABEL;
+  return stage.toLowerCase() === 'rc' ? 'RC' : stage.toLowerCase();
+}
 
 export interface PhpOption {
   value: string;
@@ -64,12 +78,25 @@ export function phpOptionsForSite(
 
 export async function loadPhpVersions() {
   try {
-    const list = await apiJson<string[]>('/api/php-versions');
+    const list = await sharedJson<string[]>('/api/php-versions');
     phpVersions.set(Array.isArray(list) ? list : []);
+    phpVersionsLoaded.set(true);
   } catch {
     /* keep previous */
   }
 }
+
+// A link, a resumed site or the CLI installs and removes versions without this
+// page asking, so the list follows the versions the live status reports. It is
+// compared with its last report, since under the native runtime the two differ.
+let reported: string | null = null;
+status.subscribe((s) => {
+  const fpms = s.php_fpms ?? [];
+  if (!get(statusLoaded) && fpms.length === 0) return;
+  const now = fpms.map((f) => f.version).sort().join(',');
+  if (reported !== null && now !== reported) void loadPhpVersions();
+  reported = now;
+});
 
 // installablePhpVersions returns the supported PHP versions not yet installed,
 // so the add-version modal can offer them in a dropdown. Throws on request
@@ -88,6 +115,23 @@ export interface PhpInstallEvent {
   error?: string;
 }
 
+// readBuildStream turns a build's SSE stream into log lines and the final
+// done payload, shared by install and rebuild.
+async function readBuildStream(res: Response, onEvent: (e: PhpInstallEvent) => void): Promise<void> {
+  await readSSE(res, (event, data) => {
+    if (event === 'done') {
+      try {
+        const r = JSON.parse(data) as { ok?: boolean; version?: string; error?: string };
+        onEvent({ done: true, ok: Boolean(r.ok), version: r.version, error: r.error });
+      } catch {
+        onEvent({ done: true, ok: false, error: 'bad done payload' });
+      }
+    } else {
+      onEvent({ line: data });
+    }
+  });
+}
+
 // streamPhpInstall POSTs to the SSE endpoint and invokes onEvent for each build
 // log line and the final done payload. Mirrors streamWorktreeAdd. Pass a signal
 // to abort the client read when the modal closes; the server build continues and
@@ -101,18 +145,7 @@ export async function streamPhpInstall(
     method: 'POST',
     signal
   });
-  await readSSE(res, (event, data) => {
-    if (event === 'done') {
-      try {
-        const r = JSON.parse(data) as { ok?: boolean; version?: string; error?: string };
-        onEvent({ done: true, ok: Boolean(r.ok), version: r.version, error: r.error });
-      } catch {
-        onEvent({ done: true, ok: false, error: 'bad done payload' });
-      }
-    } else {
-      onEvent({ line: data });
-    }
-  });
+  await readBuildStream(res, onEvent);
 }
 
 // confirmPhpDownload asks before a PHP build spends bandwidth on the prebuilt
@@ -133,18 +166,52 @@ export async function streamPhpRebuild(
     method: 'POST',
     signal
   });
-  await readSSE(res, (event, data) => {
-    if (event === 'done') {
-      try {
-        const r = JSON.parse(data) as { ok?: boolean; version?: string; error?: string };
-        onEvent({ done: true, ok: Boolean(r.ok), version: r.version, error: r.error });
-      } catch {
-        onEvent({ done: true, ok: false, error: 'bad done payload' });
-      }
-    } else {
-      onEvent({ line: data });
-    }
-  });
+  await readBuildStream(res, onEvent);
+}
+
+export interface PhpUpdateResult {
+  name: string;
+  ok: boolean;
+  error?: string;
+}
+
+// updatePhpVersion runs one rebuild and always answers: a failure is carried in
+// the result so the rest of a batch still runs.
+async function updatePhpVersion(
+  version: string,
+  online?: (version: string, line: string) => void
+): Promise<PhpUpdateResult> {
+  // Stays a failure unless the stream reaches its done frame with ok.
+  let result: PhpUpdateResult = { name: version, ok: false, error: m.common_failed() };
+  try {
+    await streamPhpRebuild(version, (ev) => {
+      if (ev.done) result = ev.ok ? { name: version, ok: true } : { name: version, ok: false, error: ev.error || m.common_failed() };
+      else if (ev.line?.trim()) online?.(version, ev.line);
+    });
+  } catch (e) {
+    result = { name: version, ok: false, error: e instanceof Error ? e.message : m.common_requestFailed() };
+  }
+  return result;
+}
+
+// updatePhpVersions follows the terminal: images rebuild together like `lerd
+// php:rebuild`, with the server taking restarts in turn, and native builds go
+// one at a time like `lerd php:update`. The batch is already confirmed.
+export async function updatePhpVersions(
+  versions: string[],
+  parallel: boolean,
+  onresult?: (result: PhpUpdateResult) => void,
+  online?: (version: string, line: string) => void
+): Promise<PhpUpdateResult[]> {
+  const one = async (version: string) => {
+    const result = await updatePhpVersion(version, online);
+    onresult?.(result);
+    return result;
+  };
+  if (parallel) return Promise.all(versions.map(one));
+  const results: PhpUpdateResult[] = [];
+  for (const version of versions) results.push(await one(version));
+  return results;
 }
 
 // BaseImageStatus compares a version's image against the prebuilt base it was
@@ -274,22 +341,11 @@ export async function savePhpIni(v: string, content: string, backup: boolean = f
 }
 
 export async function loadPhpIniBackups(v: string): Promise<LoadNginxBackupsResult> {
-  try {
-    const res = await apiFetch(phpConfigUrl(v, 'backups'));
-    if (!res.ok) {
-      return { ok: false, list: [], error: m.common_backupsLoadFailed({ status: res.status }) };
-    }
-    const list = (await res.json()) as SiteNginxBackup[];
-    return { ok: true, list: Array.isArray(list) ? list : [] };
-  } catch (e) {
-    return { ok: false, list: [], error: e instanceof Error ? e.message : m.common_requestFailed() };
-  }
+  return fetchBackupList<SiteNginxBackup>(phpConfigUrl(v, 'backups'));
 }
 
 export async function loadPhpIniBackupContent(v: string, name: string): Promise<string> {
-  const res = await apiFetch(phpConfigUrl(v, 'backups/' + encodeURIComponent(name)));
-  if (!res.ok) throw new Error(m.common_backupLoadFailed({ status: res.status }));
-  return await res.text();
+  return fetchBackupText(phpConfigUrl(v, 'backups/' + encodeURIComponent(name)));
 }
 
 export async function resetPhpIni(v: string): Promise<ResetNginxResult> {

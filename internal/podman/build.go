@@ -6,25 +6,18 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/composer"
 	"github.com/gabriel-sousa99/lerd/internal/config"
-	"github.com/gabriel-sousa99/lerd/internal/imagepull"
-	"github.com/gabriel-sousa99/lerd/internal/nativephp"
 	"github.com/gabriel-sousa99/lerd/internal/origin"
 )
-
-// WriteContainerUnitFn writes a container unit file for the given name and content.
-// Defaults to writing a systemd quadlet (.container) file.
-// Override this on macOS to write a launchd plist instead.
-var WriteContainerUnitFn func(name, content string) error = WriteQuadlet
 
 // DaemonReloadFn reloads the service manager after a unit file change.
 // Defaults to systemctl --user daemon-reload.
@@ -71,7 +64,7 @@ func ExtraVolumePaths() []string {
 			present = append(present, p)
 		}
 	}
-	return extraVolumePaths(present, home)
+	return append(homeAliasMounts(home), extraVolumePaths(present, home)...)
 }
 
 // bindMountable reports whether a host path is safe to bind-mount into a
@@ -96,18 +89,13 @@ func bindMountable(path string) bool {
 // other path through the ancestor reduction below. Empty, non-absolute, home,
 // and under-home candidates are dropped too.
 func extraVolumePaths(candidates []string, home string) []string {
-	homePrefix := home
-	if !strings.HasSuffix(homePrefix, "/") {
-		homePrefix += "/"
-	}
-
 	seen := map[string]bool{}
 	for _, p := range candidates {
 		if !bindMountable(p) {
 			continue
 		}
 		p = filepath.Clean(p)
-		if p == home || strings.HasPrefix(p, homePrefix) {
+		if config.PathWithin(p, home) {
 			continue
 		}
 		seen[p] = true
@@ -154,21 +142,14 @@ func sortPaths(paths []string) {
 	}
 }
 
-// mkcertPath returns the path to the mkcert binary managed by lerd.
-func mkcertPath() string {
-	return filepath.Join(config.BinDir(), "mkcert")
-}
-
-// mkcertCABlock copies the mkcert rootCA.pem into tmpDir and returns the
-// Containerfile snippet that installs it into the Alpine trust store.
-// Returns empty string if mkcert is not installed or the CA does not exist.
-func mkcertCABlock(tmpDir string) string {
-	out, err := exec.Command(mkcertPath(), "-CAROOT").Output()
+// mkcertCABlock copies the root CA into tmpDir and returns the Containerfile
+// snippet that trusts it, or "" when no CA has been generated.
+func mkcertCABlock(tmpDir string, packages []string) string {
+	root, err := config.CARootDir()
 	if err != nil {
 		return ""
 	}
-	rootCA := filepath.Join(strings.TrimSpace(string(out)), "rootCA.pem")
-	src, err := os.ReadFile(rootCA)
+	src, err := os.ReadFile(filepath.Join(root, "rootCA.pem"))
 	if err != nil {
 		return ""
 	}
@@ -176,9 +157,60 @@ func mkcertCABlock(tmpDir string) string {
 	if err := os.WriteFile(dest, src, 0644); err != nil {
 		return ""
 	}
-	return "# Lerd mkcert CA — trust local .test HTTPS inside the container\n" +
+	return mkcertTrustBlock(packages)
+}
+
+// mkcertTrustBlock installs the CA copied in as mkcert-ca.crt. Chromium reads
+// trust anchors from the NSS database under $HOME, not the system store, and
+// lerd's chromium shim runs it with HOME=/root, so the CA is imported there too.
+func mkcertTrustBlock(packages []string) string {
+	block := "# Lerd mkcert CA — trust local .test HTTPS inside the container\n" +
 		"COPY mkcert-ca.crt /usr/local/share/ca-certificates/mkcert-ca.crt\n" +
 		"RUN update-ca-certificates\n"
+	if slices.Contains(packages, "chromium") {
+		block += "RUN apk add --no-cache nss-tools \\\n" +
+			"    && mkdir -p /root/.pki/nssdb \\\n" +
+			"    && certutil -d sql:/root/.pki/nssdb -N --empty-password \\\n" +
+			"    && certutil -d sql:/root/.pki/nssdb -A -t \"C,,\" -n lerd-mkcert -i /usr/local/share/ca-certificates/mkcert-ca.crt\n"
+	}
+	return block
+}
+
+// caTrustBlock is the image's trust store step: the mkcert CA, then the roots
+// the host has distrusted.
+func caTrustBlock(tmpDir string, packages []string) string {
+	return mkcertCABlock(tmpDir, packages) + hostDistrustBlock()
+}
+
+// hostCAConfPath is where Debian, Ubuntu and Alpine list the CA roots
+// update-ca-certificates installs, a leading "!" marking one distrusted.
+var hostCAConfPath = "/etc/ca-certificates.conf"
+
+// distrustedRootRe is a distrusted entry as the file writes it. Anything else
+// is left out, so the host file cannot put shell into the build.
+var distrustedRootRe = regexp.MustCompile(`^![A-Za-z0-9_.+/-]+\.crt$`)
+
+// hostDistrustBlock keeps roots the host distrusts out of the image, even while
+// Alpine still ships them. Empty when the host has no such file or distrusts nothing.
+func hostDistrustBlock() string {
+	data, err := os.ReadFile(hostCAConfPath)
+	if err != nil {
+		return ""
+	}
+	var exprs []string
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if !distrustedRootRe.MatchString(line) {
+			continue
+		}
+		entry := strings.ReplaceAll(line[1:], ".", `\.`)
+		exprs = append(exprs, "-e 's|^"+entry+"$|!"+line[1:]+"|'")
+	}
+	if len(exprs) == 0 {
+		return ""
+	}
+	return "# CA roots the host distrusts in /etc/ca-certificates.conf stay distrusted here\n" +
+		"RUN sed -i " + strings.Join(exprs, " ") + " /etc/ca-certificates.conf && update-ca-certificates\n"
 }
 
 // ContainerfileHash returns the SHA-256 hash of the embedded PHP-FPM Containerfile.
@@ -266,6 +298,13 @@ func FPMImageCurrent(version string) bool {
 	}
 	return fpmImageCurrent(FPMImageName(version), hash,
 		customSetHash(version, cfg.GetExtensions(), cfg.AllExtApkDeps(), cfg.GetPackages()))
+}
+
+// FPMImageWouldBuild reports whether a non-forced build of version's image
+// would really build, so a disclosure names only that work: the image is stale
+// or missing, and offline mode is not keeping the one that exists.
+func FPMImageWouldBuild(version string) bool {
+	return !FPMImageCurrent(version) && !OfflineKeeps(FPMImageName(version))
 }
 
 // imageLabel reads a single label from a local image. Returns "" on any
@@ -513,9 +552,16 @@ func buildFPMImage(version string, force, local bool, customExts []string, extDe
 	// Offline defers a refresh of an image that still runs: the rebuild would
 	// re-download the whole base. A missing image is built anyway, and
 	// `lerd php:rebuild` forces its way through.
-	if !force && imagepull.Offline() && ImageExists(imageName) {
+	if !force && OfflineKeeps(imageName) {
 		fmt.Fprintf(w, "  Offline: keeping the current PHP %s image, run `lerd php:rebuild` to refresh it\n", version)
 		return false, nil
+	}
+
+	// Read before the build replaces the tag, so the rebuild can say which
+	// packages it changed, the fixes a security rebuild exists to bring in.
+	var before map[string]string
+	if force {
+		before = imagePackages(imageName)
 	}
 
 	fmt.Fprintf(w, "\n  Building PHP %s image...\n", version)
@@ -540,7 +586,7 @@ func buildFPMImage(version string, force, local bool, customExts []string, extDe
 				mysqlClientCompatBlock +
 				buildCustomExtBlockWithToolchain(version, customExts, extDeps) +
 				buildCustomPackagesBlock(packages) +
-				mkcertCABlock(tmp)
+				caTrustBlock(tmp, packages)
 			goto build
 		}
 	}
@@ -559,15 +605,16 @@ func buildFPMImage(version string, force, local bool, customExts []string, extDe
 			return false, tmplErr
 		}
 		// The placeholder carries the upstream php image tag, which is not the
-		// lerd version for a prerelease: 8.6 has no plain -fpm-alpine tag yet.
+		// lerd version for a prerelease, which has no plain -fpm-alpine tag yet.
 		containerfile = strings.ReplaceAll(tmpl, "{{.Version}}", config.UpstreamPHPTag(version))
 		containerfile = strings.ReplaceAll(containerfile, "{{.CustomExtensions}}", buildCustomExtBlock(version, customExts, extDeps))
 		containerfile = strings.ReplaceAll(containerfile, "{{.CustomExtensionsRuntime}}", buildCustomExtRuntimeDeps(version, customExts, extDeps))
 		containerfile = strings.ReplaceAll(containerfile, "{{.CustomPackages}}", buildCustomPackagesBlock(packages))
-		containerfile = strings.ReplaceAll(containerfile, "{{.MkcertCA}}", mkcertCABlock(tmp))
+		containerfile = strings.ReplaceAll(containerfile, "{{.MkcertCA}}", caTrustBlock(tmp, packages))
 	}
 
 build:
+	containerfile = trustHostCAsFirst(containerfile, hostAddedCABlock(tmp))
 	cfPath := filepath.Join(tmp, "Containerfile")
 	if err := os.WriteFile(cfPath, []byte(containerfile), 0644); err != nil {
 		return false, err
@@ -592,10 +639,81 @@ build:
 	forgetRecordedBaseDigest(version)
 
 	fmt.Fprintf(w, "  PHP %s image built successfully.\n", version)
+	if before != nil {
+		writePackageChanges(w, before, imagePackages(imageName))
+	}
 	if OnImageRebuilt != nil {
 		OnImageRebuilt()
 	}
 	return true, nil
+}
+
+// imagePackages lists the Alpine packages image carries, name to version, or
+// nil when the image does not exist or cannot run.
+func imagePackages(image string) map[string]string {
+	out, err := execCommand(PodmanBin(), "run", "--rm", "--network", "none", image, "apk", "info", "-v").Output()
+	if err != nil {
+		return nil
+	}
+	pkgs := map[string]string{}
+	for _, line := range strings.Fields(string(out)) {
+		if name, ver, ok := splitApkPackage(line); ok {
+			pkgs[name] = ver
+		}
+	}
+	return pkgs
+}
+
+// splitApkPackage splits apk's name-version-rN at the hyphen before the
+// version: Alpine versions hold no hyphen, so it is the second-to-last one.
+func splitApkPackage(s string) (name, version string, ok bool) {
+	rel := strings.LastIndex(s, "-")
+	if rel <= 0 {
+		return "", "", false
+	}
+	i := strings.LastIndex(s[:rel], "-")
+	if i <= 0 || !strings.HasPrefix(s[rel+1:], "r") {
+		return "", "", false
+	}
+	return s[:i], s[i+1:], true
+}
+
+// packageChanges lists what moved between two package sets, sorted by name.
+func packageChanges(before, after map[string]string) []string {
+	var changes []string
+	for name, old := range before {
+		switch cur, ok := after[name]; {
+		case !ok:
+			changes = append(changes, name+" "+old+" removed")
+		case cur != old:
+			changes = append(changes, name+" "+old+" → "+cur)
+		}
+	}
+	for name, cur := range after {
+		if _, ok := before[name]; !ok {
+			changes = append(changes, name+" "+cur+" added")
+		}
+	}
+	sort.Strings(changes)
+	return changes
+}
+
+// writePackageChanges reports the diff, or says so when the new image could
+// not be read rather than listing every old package as removed.
+func writePackageChanges(w io.Writer, before, after map[string]string) {
+	if after == nil {
+		fmt.Fprintln(w, "  Could not read the new image's packages.")
+		return
+	}
+	changes := packageChanges(before, after)
+	if len(changes) == 0 {
+		fmt.Fprintln(w, "  No package changes.")
+		return
+	}
+	fmt.Fprintln(w, "  Package changes:")
+	for _, c := range changes {
+		fmt.Fprintln(w, "    "+c)
+	}
 }
 
 // extApkDeps maps a custom PHP extension to the Alpine packages its build needs.
@@ -607,6 +725,7 @@ build:
 // result afterward.
 var extApkDeps = map[string][]string{
 	"imap": {"imap-dev", "krb5-dev", "openssl-dev", "c-client"},
+	"amqp": {"rabbitmq-c-dev"},
 }
 
 // validApkPkgName matches Alpine package names; used to reject anything that
@@ -866,33 +985,16 @@ func WriteXdebugIni(version, mode, start string) error {
 	if start == "" {
 		start = "trigger"
 	}
-	content := xdebugIniContent(mode, start, nativeXdebugModule(version), config.XdebugClientPort)
+	content := xdebugIniContent(mode, start, config.XdebugClientPort)
 	return os.WriteFile(path, []byte(content), 0644)
 }
 
-// xdebugIniContent builds the ini body. A container image installs xdebug as a
-// package and its own ini loads it, so there only settings are needed. A native
-// build ships the .so beside the binary with nothing loading it, and the IDE
-// listens on the host rather than across the podman gateway.
-func xdebugIniContent(mode, start, modulePath string, port int) string {
-	clientHost := "host.containers.internal"
-	load := ""
-	if modulePath != "" {
-		clientHost = "127.0.0.1"
-		load = "zend_extension=" + modulePath + "\n"
-	}
-	return fmt.Sprintf("[xdebug]\n%sxdebug.mode=%s\nxdebug.start_with_request=%s\nxdebug.client_host=%s\nxdebug.client_port=%d\n",
-		load, mode, start, clientHost, port)
-}
-
-// nativeXdebugModule returns the path the native build's xdebug.so lives at, or
-// "" under the container runtime or when the build did not ship one.
-func nativeXdebugModule(version string) string {
-	cfg, err := config.LoadGlobal()
-	if err != nil || cfg.PHPRuntimeMode() != config.PHPRuntimeNative {
-		return ""
-	}
-	return nativephp.XdebugExtensionPath(version)
+// xdebugIniContent builds the ini body every container mounts, so it is always
+// container-shaped: the image's own ini loads xdebug and the IDE is reached
+// across the podman gateway. The native runtime adds its own lines (nativephp).
+func xdebugIniContent(mode, start string, port int) string {
+	return fmt.Sprintf("[xdebug]\nxdebug.mode=%s\nxdebug.start_with_request=%s\nxdebug.client_host=host.containers.internal\nxdebug.client_port=%d\n",
+		mode, start, port)
 }
 
 // healStaleHostsDir removes a directory podman auto-created at a hosts
@@ -930,6 +1032,7 @@ func ensureFPMHostsFile() error {
 		return err
 	}
 	hostIP := DetectHostGatewayIP()
+	config.GuardRealWrite(hostsPath)
 	return os.WriteFile(hostsPath, []byte(
 		"127.0.0.1 localhost\n"+
 			"::1 localhost\n"+
@@ -957,6 +1060,7 @@ func EnsureServiceHostsFile(shareHosts bool) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
+	config.GuardRealWrite(path)
 	return os.WriteFile(path, []byte("127.0.0.1 localhost\n::1 localhost\n"), 0644)
 }
 
@@ -965,14 +1069,34 @@ func hasHostGatewayEntry(path string) bool {
 	return err == nil && strings.Contains(string(body), "host.containers.internal")
 }
 
+// RefreshXdebugInis rewrites the xdebug ini of each version from the runtime in
+// force. The file names a module path and a client host that belong to whichever
+// runtime wrote it, and nothing else revisits it, so a switch would leave a
+// native xdebug.so named inside a container or no xdebug at all on the host.
+func RefreshXdebugInis(versions []string) error {
+	cfg, err := config.LoadGlobal()
+	if err != nil {
+		return err
+	}
+	for _, v := range versions {
+		if err := WriteXdebugIni(v, cfg.GetXdebugMode(v), cfg.GetXdebugStart(v)); err != nil {
+			return fmt.Errorf("php %s: %w", v, err)
+		}
+	}
+	return nil
+}
+
 // EnsureXdebugIni creates the xdebug ini file for the given PHP version if it doesn't
 // already exist as a regular file. This prevents Podman from auto-creating a directory
 // at the bind-mount source path when the container starts before the file is written.
 func EnsureXdebugIni(version string) error {
+	if !config.ValidPHPVersion(version) {
+		return fmt.Errorf("invalid PHP version %q", version)
+	}
 	path := config.PHPConfFile(version)
 	info, err := os.Stat(path)
-	if err == nil && !info.IsDir() {
-		return nil // already a regular file
+	if err == nil && !info.IsDir() && !loadsModuleByPath(path) {
+		return nil // already a regular, container-shaped file
 	}
 	cfg, cfgErr := config.LoadGlobal()
 	if cfgErr != nil {
@@ -981,41 +1105,58 @@ func EnsureXdebugIni(version string) error {
 	return WriteXdebugIni(version, cfg.GetXdebugMode(version), cfg.GetXdebugStart(version))
 }
 
+// loadsModuleByPath reports an ini written for the native runtime before that
+// moved to its own override file. Containers mount it, and it names a host .so.
+func loadsModuleByPath(path string) bool {
+	data, err := os.ReadFile(path)
+	return err == nil && strings.Contains(string(data), "zend_extension=")
+}
+
 // WriteFPMQuadlet writes the systemd quadlet for a PHP-FPM version and reloads the
 // systemd daemon if the content changed. It also ensures the xdebug and user ini files exist.
 func WriteFPMQuadlet(version string) error {
+	_, err := WriteFPMQuadletDiff(version)
+	return err
+}
+
+// WriteFPMQuadletDiff is WriteFPMQuadlet, also reporting whether the unit
+// changed, so a caller can move a running container onto the new one.
+func WriteFPMQuadletDiff(version string) (bool, error) {
 	short := strings.ReplaceAll(version, ".", "")
 	unitName := "lerd-php" + short + "-fpm"
 
 	if err := EnsureUserIni(version); err != nil {
-		return fmt.Errorf("creating user ini: %w", err)
+		return false, fmt.Errorf("creating user ini: %w", err)
 	}
 	if err := EnsureSharedIni(); err != nil {
-		return fmt.Errorf("creating shared ini: %w", err)
+		return false, fmt.Errorf("creating shared ini: %w", err)
+	}
+	if err := EnsureOdbcInst(); err != nil {
+		return false, fmt.Errorf("creating odbcinst registry: %w", err)
 	}
 	if err := EnsureXdebugIni(version); err != nil {
-		return fmt.Errorf("creating xdebug ini: %w", err)
+		return false, fmt.Errorf("creating xdebug ini: %w", err)
 	}
 	if err := EnsureDumpAssets(); err != nil {
-		return fmt.Errorf("ensuring dump assets: %w", err)
+		return false, fmt.Errorf("ensuring dump assets: %w", err)
 	}
 	if err := EnsureProfilerAssets(); err != nil {
-		return fmt.Errorf("ensuring profiler assets: %w", err)
+		return false, fmt.Errorf("ensuring profiler assets: %w", err)
 	}
 	if err := EnsureDevtoolsAssets(); err != nil {
-		return fmt.Errorf("ensuring devtools assets: %w", err)
+		return false, fmt.Errorf("ensuring devtools assets: %w", err)
 	}
 	if err := EnsureMailAssets(); err != nil {
-		return fmt.Errorf("ensuring mail assets: %w", err)
+		return false, fmt.Errorf("ensuring mail assets: %w", err)
 	}
 
 	if err := ensureFPMHostsFile(); err != nil {
-		return err
+		return false, err
 	}
 
 	content, err := renderFPMQuadletContent(version)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Publish this version's extra shell ports on the SHARED FPM container only.
 	// generateCustomFPMQuadlet reuses renderFPMQuadletContent without these lines,
@@ -1030,30 +1171,15 @@ func WriteFPMQuadlet(version string) error {
 	if !SkipQuadletUpToDateCheck {
 		existingPath := filepath.Join(config.QuadletDir(), unitName+".container")
 		if existing, err := os.ReadFile(existingPath); err == nil && string(existing) == content {
-			return nil
+			return false, nil
 		}
 	}
 
 	changed, err := WriteQuadletDiff(unitName, content)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := DaemonReloadFn(); err != nil {
-		return err
-	}
-	// If the container is already running with the OLD quadlet (e.g. user
-	// reinstalled or re-linked a site on the same PHP version), the running
-	// FPM picks up the new mounts only after a restart. Without this, the
-	// next `podman exec -w /new/path ...` fails with `runc chdir failed:
-	// no such file or directory` even though the quadlet on disk is correct.
-	// Skip the restart for brand-new versions whose container hasn't been
-	// started yet — the next `lerd start` will pick up the fresh config.
-	if changed && ContainerRunningQuiet(unitName) {
-		if err := RestartUnit(unitName); err != nil {
-			return fmt.Errorf("restart %s after quadlet update: %w", unitName, err)
-		}
-	}
-	return nil
+	return changed, DaemonReloadFn()
 }
 
 // renderFPMQuadletContent renders the PHP-FPM container template for a version
@@ -1072,7 +1198,11 @@ func renderFPMQuadletContent(version string) (string, error) {
 	content = strings.ReplaceAll(content, "{{.XdebugIniPath}}", config.PHPConfFile(version))
 	content = strings.ReplaceAll(content, "{{.UserIniPath}}", config.PHPUserIniFile(version))
 	content = strings.ReplaceAll(content, "{{.SharedIniPath}}", config.SharedIniFile())
+	content = strings.ReplaceAll(content, "{{.OdbcInstMountLine}}", odbcFPMMountLines())
 	content = strings.ReplaceAll(content, "{{.DumpsDir}}", config.DumpsAssetsDir())
+	mount, pre := providedEnvLines()
+	content = strings.ReplaceAll(content, "{{.ProvidedEnvMountLine}}", mount)
+	content = strings.ReplaceAll(content, "{{.ProvidedEnvExecStartPre}}", pre)
 	content = strings.ReplaceAll(content, "{{.DumpsIniPath}}", config.DumpsIniFile())
 	content = strings.ReplaceAll(content, "{{.DevtoolsIniPath}}", config.DevtoolsIniFile())
 	content = strings.ReplaceAll(content, "{{.MailIniPath}}", config.MailIniFile())
@@ -1082,6 +1212,7 @@ func renderFPMQuadletContent(version string) (string, error) {
 	content = strings.ReplaceAll(content, "{{.HostSSHDir}}", hostSSHDir())
 	content = strings.ReplaceAll(content, "{{.OracleTNSAdminDir}}", hostOracleTNSAdminDir())
 	content = strings.ReplaceAll(content, "{{.ComposerMountLine}}", composerMountLine())
+	content = strings.ReplaceAll(content, "{{.ContainerPath}}", ContainerPath)
 	content = applyShellMounts(content, short)
 	content = InjectExtraVolumes(content, ExtraVolumePaths())
 	return content, nil
@@ -1092,6 +1223,8 @@ func renderFPMQuadletContent(version string) (string, error) {
 // paths change so that extra volume mounts stay in sync.
 func RewriteFPMQuadlets() error {
 	extraPaths := ExtraVolumePaths()
+	home, _ := os.UserHomeDir()
+	aliases := homeAliasMounts(home)
 	versions, _ := listInstalledPHPVersions()
 
 	var changedUnits []string
@@ -1113,19 +1246,20 @@ func RewriteFPMQuadlets() error {
 		// An unchanged file is not proof the container has the mounts: an
 		// earlier writer in the same run may have written them without ever
 		// restarting the unit (#914).
-		if changed || UnitMissingMounts(unitName, extraPaths) || composerMountDrifted(unitName) {
+		if changed || UnitMissingMounts(unitName, extraPaths) || unitMissingHomeAliases(unitName, aliases) || composerMountDrifted(unitName) {
 			changedUnits = append(changedUnits, unitName)
 		}
 	}
 
-	// Also rewrite nginx quadlet with the same extra volumes.
-	if nginxContent, err := GetQuadletTemplate("lerd-nginx.container"); err == nil {
+	// Also rewrite nginx quadlet with the same extra volumes, unless nginx runs
+	// on the host, where its own unit carries that name.
+	if nginxContent, err := GetQuadletTemplate("lerd-nginx.container"); err == nil && !config.NginxOnHost() {
 		httpPort, httpsPort := config.NginxPorts()
 		nginxContent = ApplyNginxPorts(nginxContent, httpPort, httpsPort)
 		nginxContent = InjectExtraVolumes(nginxContent, extraPaths)
-		if changed, err := WriteQuadletDiff("lerd-nginx", nginxContent); err == nil {
-			if changed || UnitMissingMounts("lerd-nginx", extraPaths) {
-				changedUnits = append(changedUnits, "lerd-nginx")
+		if changed, err := WriteQuadletDiff(WebServerUnit, nginxContent); err == nil {
+			if changed || UnitMissingMounts(WebServerUnit, extraPaths) || unitMissingHomeAliases(WebServerUnit, aliases) {
+				changedUnits = append(changedUnits, WebServerUnit)
 			}
 		}
 	}
@@ -1258,6 +1392,13 @@ func applyShellMounts(content, versionShort string) string {
 	content = strings.ReplaceAll(content, "{{.PlaywrightVolumeDir}}", PlaywrightVolumeDir())
 	return content
 }
+
+// ContainerPath is the PATH every FPM container runs with, and the PATH lerd
+// gives every exec into one. The opt-in bun volume (lerd php:bun install) leads
+// it because nothing in the image can put a mounted volume on PATH; the rest is
+// what the php:*-fpm-alpine base ships, spelled out because both users of this
+// replace the image's PATH rather than extending it.
+const ContainerPath = "/root/.bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 // BunVolumeDir is the host directory backing the container's /root/.bun mount,
 // where an opt-in in-container musl bun lives (lerd php:bun install). Shared
@@ -1395,7 +1536,7 @@ func PathVisible(path, phpVersion string) bool {
 	if !bindMountable(path) {
 		return false
 	}
-	if home, _ := os.UserHomeDir(); home != "" && (path == home || strings.HasPrefix(path, strings.TrimSuffix(home, "/")+"/")) {
+	if home, _ := os.UserHomeDir(); home != "" && config.PathWithin(path, home) {
 		return true
 	}
 	short := strings.ReplaceAll(phpVersion, ".", "")
@@ -1403,7 +1544,13 @@ func PathVisible(path, phpVersion string) bool {
 	if err != nil {
 		return false
 	}
-	for _, line := range strings.Split(string(content), "\n") {
+	return volumeCovers(string(content), path)
+}
+
+// volumeCovers reports whether a quadlet already bind-mounts path, through its
+// own Volume line or an ancestor's.
+func volumeCovers(content, path string) bool {
+	for _, line := range strings.Split(content, "\n") {
 		spec, ok := strings.CutPrefix(strings.TrimSpace(line), "Volume=")
 		if !ok {
 			continue
@@ -1436,14 +1583,7 @@ func EnsurePathMounted(path, phpVersion string) {
 		path = root
 	}
 	home, _ := os.UserHomeDir()
-	if home == "" {
-		return
-	}
-	homePrefix := home
-	if !strings.HasSuffix(homePrefix, "/") {
-		homePrefix += "/"
-	}
-	if path == home || strings.HasPrefix(path, homePrefix) {
+	if home == "" || config.PathWithin(path, home) {
 		return
 	}
 
@@ -1472,7 +1612,7 @@ func EnsurePathMounted(path, phpVersion string) {
 		unitName := "lerd-php" + short + "-fpm"
 		quadlets = append(quadlets, quadletInfo{unitName, filepath.Join(config.QuadletDir(), unitName+".container")})
 	}
-	quadlets = append(quadlets, quadletInfo{"lerd-nginx", filepath.Join(config.QuadletDir(), "lerd-nginx.container")})
+	quadlets = append(quadlets, quadletInfo{WebServerUnit, filepath.Join(config.QuadletDir(), "lerd-nginx.container")})
 	// Custom-FPM sites serve from their own container, so an out-of-home path
 	// has to reach that quadlet too, not just the shared per-version ones.
 	if reg, regErr := config.LoadSites(); regErr == nil {
@@ -1505,6 +1645,11 @@ func EnsurePathMounted(path, phpVersion string) {
 			continue
 		}
 
+		// A line of its own under a mounted ancestor, a worktree inside its
+		// project, is left behind when that folder goes and stops the container.
+		if volumeCovers(string(existing), path) {
+			continue
+		}
 		updated := InjectExtraVolumes(string(existing), []string{path})
 		if updated == string(existing) {
 			continue

@@ -3,25 +3,24 @@
 package cli
 
 import (
-	"context"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 
 	"github.com/gabriel-sousa99/lerd/internal/certs"
-	"github.com/gabriel-sousa99/lerd/internal/composer"
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/dns"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
-	"github.com/gabriel-sousa99/lerd/internal/phpantom"
+	"github.com/gabriel-sousa99/lerd/internal/pfredirect"
+	"github.com/gabriel-sousa99/lerd/internal/podman"
+	"github.com/gabriel-sousa99/lerd/internal/portforward"
 )
 
 // runSystemSetup applies the root-level steps individually. macOS has no
-// `lerd bootstrap` to route them through, and both of these are no-ops here:
-// the port sysctl does not exist and there is no linger. The resolver grant is
-// deliberately not part of this pass, see ensureResolverSudoers.
+// `lerd bootstrap` to route them through; the port sysctl and linger are
+// no-ops here. The resolver grant is deliberately not part of this pass, see
+// ensureResolverSudoers.
 func runSystemSetup(_ bool) error {
 	if err := ensureUnprivilegedPorts(); err != nil {
 		return err
@@ -29,7 +28,83 @@ func runSystemSetup(_ bool) error {
 	if err := ensureSystemdLinger(); err != nil {
 		feedback.Warn("%v", err)
 	}
+	ensureLoopbackRedirect()
 	return nil
+}
+
+// ensureLoopbackRedirect installs the launchd jobs that keep nginx's 80 and
+// 443 on loopback; without them gvproxy can only publish them on every interface.
+func ensureLoopbackRedirect() {
+	user := os.Getenv("USER")
+	if portforward.Pending(user) {
+		pauseNginx()
+		feedback.Sudo("Keeping nginx ports on loopback (launchd port forward)")
+	}
+	moved, err := portforward.Install(user, dns.SudoWriteFile)
+	loopbackRedirectAdded = moved
+	noteNginxRestart(moved)
+	if err != nil {
+		feedback.Warn("port forward for nginx, ports 80 and 443 stay reachable from the network: %v", err)
+	}
+}
+
+// Vars so tests can stand in for podman.
+var (
+	nginxRunningFn = func() bool { r, _ := podman.ContainerRunning(podman.WebServerUnit); return r }
+	stopNginxFn    = func() error { return podman.StopUnit(podman.WebServerUnit) }
+	nginxWideFn    = nginxPublishesWide
+)
+
+// pauseNginx stops a nginx holding 0.0.0.0:80, which launchd could not take
+// then. Install starts it again once its unit is rewritten for the forward.
+func pauseNginx() {
+	if !nginxWideFn() {
+		return
+	}
+	nginxRestartOwed = nginxRunningFn()
+	stopNginxFn() //nolint:errcheck // not running is fine
+}
+
+// noteNginxRestart owes a running nginx a restart when its publish moved, even
+// with autostart off, or it stays on a port nothing forwards to.
+func noteNginxRestart(moved bool) {
+	if moved && nginxRunningFn() {
+		nginxRestartOwed = true
+	}
+}
+
+// nginxPublishesWide reports whether nginx's unit binds its ports on every
+// interface: LAN exposed, or widened because nothing forwards loopback.
+func nginxPublishesWide() bool {
+	if portforward.Installed() {
+		return false
+	}
+	if cfg, err := config.LoadGlobal(); err != nil || cfg == nil || cfg.LAN.Exposed {
+		return true
+	}
+	wide, err := podman.UnitLoopbackPortsPublishedWide(podman.WebServerUnit)
+	return err != nil || len(wide) > 0
+}
+
+// applyLoopbackRedirect re-loads the legacy pf anchor, which a reboot drops,
+// until lerd install replaces it with the launchd port forward.
+func applyLoopbackRedirect() {
+	if err := pfredirect.Apply(); err != nil {
+		feedback.Warn("loading the pf redirect for nginx: %v", err)
+	}
+}
+
+// removeLoopbackRedirect undoes ensureLoopbackRedirect.
+func removeLoopbackRedirect() {
+	if len(portforward.Redirected()) == 0 {
+		if _, err := os.Stat(pfredirect.AnchorPath); err != nil {
+			return
+		}
+	}
+	feedback.Sudo("Removing the port forward for nginx")
+	if err := portforward.Remove(); err != nil {
+		feedback.Warn("removing the port forward: %v", err)
+	}
 }
 
 // ensureResolverSudoers writes the passwordless grant once the DNS choice has
@@ -41,89 +116,41 @@ func ensureResolverSudoers() {
 	dns.InstallSudoers() //nolint:errcheck
 }
 
-// ensureMkcertCA installs the root CA. mkcert reaches the system keychain by
-// itself here (prompting for the admin password via a GUI dialog the first
-// time), so generation and trust are normally the same call.
-//
-// The one case that isn't: a reinstall where the CA cert is already present
-// in the keychain but its trust settings were cleared independent of the
-// cert item itself (a macOS update is the most common real trigger — see
-// certs.CAPresentButUntrusted's doc comment). mkcert's own "already
-// installed" self-check can't tell that state apart from a genuinely trusted
-// CA — it verifies the self-signed root against itself, which succeeds
-// cryptographically regardless of trust settings — so it would silently skip
-// re-establishing trust exactly when that's what's needed. Repairing trust
-// directly first, before mkcert gets a chance to (wrongly) decide there's
-// nothing to do, is what actually fixes it.
-func ensureMkcertCA(unattended bool) {
-	if !unattended && certs.CAPresentButUntrusted() {
-		feedback.Sudo("Repairing mkcert CA trust (present in the keychain but not trusted)")
-		// Named rather than swallowed: macOS draws the authorization dialog
-		// itself, so a run with no window server behind it fails here, and a
-		// silent failure would leave every site's HTTPS invalid with nothing
-		// said about why.
-		if err := certs.RepairSystemTrust(); err != nil {
-			feedback.Warn("repairing mkcert CA trust: %v", err)
-		}
+// ensureCA generates the root CA and trusts it in the browser stores and the
+// system keychain. CATrusted reads trust settings, not the keychain item, so a
+// CA whose trust a macOS update cleared gets the keychain write again.
+func ensureCA(unattended bool) {
+	if err := certs.EnsureCA(); err != nil {
+		feedback.Warn("generating the lerd CA: %v", err)
+		return
 	}
-	cmd := exec.Command(certs.MkcertPath(), "-install")
-	switch {
-	case unattended:
-		cmd.Env = append(os.Environ(), "TRUST_STORES=nss")
-		cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
-	case certs.CATrusted():
-		cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
-	default:
-		feedback.Sudo("Installing mkcert CA")
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	for _, err := range certs.InstallBrowserTrust() {
+		feedback.Warn("trusting the lerd CA in a browser store, %v", err)
 	}
-	cmd.Run() //nolint:errcheck
+	if unattended || certs.CATrusted() {
+		return
+	}
+	feedback.Sudo("Trusting the lerd CA in the system keychain")
+	// Named rather than swallowed: macOS draws the authorization dialog
+	// itself, so a run with no window server behind it fails here.
+	if err := certs.RepairSystemTrust(); err != nil {
+		feedback.Warn("trusting the lerd CA: %v", err)
+	}
 }
 
-// removeSystemTrustAnchor is a no-op on macOS: mkcert -uninstall removes its own
-// keychain entry, and nothing here writes a separate anchor.
-func removeSystemTrustAnchor() {}
-
-func downloadBinaries(w io.Writer) error {
-	var pins pinnedTools
-
-	// composer
-	composerPharPath := composer.PharPath()
-	if _, err := os.Stat(composerPharPath); os.IsNotExist(err) {
-		if err := replaceTool(&pins, "composer", composerPharPath, w); err != nil {
-			return fmt.Errorf("composer download: %w", err)
-		}
+// removeSystemTrustAnchor drops the keychain trust ensureCA set.
+func removeSystemTrustAnchor() {
+	if !certs.CATrusted() {
+		return
 	}
-
-	// fnm — macOS universal binary. Skipped when the user drives Node via their
-	// own nvm, since lerd never provisions nvm and fnm would sit unused.
-	// Switching back with `lerd node:manager fnm` calls ensureFnmBinary on demand.
-	cfg, _ := config.LoadGlobal()
-	if cfg == nil || cfg.NodeManager() != "nvm" {
-		if err := ensureFnmBinary(w); err != nil {
-			return err
-		}
+	feedback.Sudo("Removing the lerd CA from the system keychain")
+	if err := certs.RemoveSystemTrust(); err != nil {
+		feedback.Warn("removing the lerd CA: %v", err)
 	}
-
-	// mkcert
-	mkcertPath := certs.MkcertPath()
-	if _, err := os.Stat(mkcertPath); os.IsNotExist(err) {
-		if err := replaceTool(&pins, "mkcert", mkcertPath, w); err != nil {
-			return fmt.Errorf("mkcert download: %w", err)
-		}
-	}
-
-	// phpantom_lsp powers tinker autocomplete in the web UI. Best-effort:
-	// the UI also fetches it lazily on first tinker connect, so a failure
-	// here (offline install, unsupported arch) must not abort setup.
-	if !phpantom.Installed() {
-		if err := phpantom.EnsureBinary(context.Background(), w); err != nil {
-			feedback.WarnOn(w, "phpantom_lsp download failed (%v); tinker autocomplete loads on first use instead", err)
-		}
-	}
-
-	return nil
 }
+
+// removePortDropIn is a no-op on macOS, which has no port sysctl to undo.
+func removePortDropIn() {}
 
 // ensurePortForwarding installs the podman-mac-helper, which allows Podman
 // Machine to bind to privileged ports (80, 443) as a regular user on macOS.

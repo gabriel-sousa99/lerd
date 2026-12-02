@@ -5,26 +5,45 @@ FROM docker.io/library/composer:latest AS composer-bin
 # the runtime stage via COPY at the bottom.
 FROM docker.io/library/php:{{.Version}}-fpm-alpine AS builder
 
-# PHP 8.6 removed PEAR, so `pecl` is gone from the upstream image. Where it is
-# missing, the release tarball on pecl.php.net is the same source pecl fetches,
-# so every PECL install below goes through one wrapper instead of branching.
-# The optional second argument is the answer pecl would prompt for, which the
-# phpize path has to spell as a --with-<ext>= flag instead; oci8 needs it to
-# find the Instant Client and is the only caller that passes one.
+# PECL is deprecated in favour of PIE, which builds the extension from its
+# GitHub source, so PIE goes first wherever it runs (PHP 8.1+). pecl stays as
+# the fallback and for older versions; 8.6 has no pecl, so it fetches the tarball.
 RUN printf '%s\n' \
       '#!/bin/sh' \
-      'set -e' \
       'spec="$1"' \
       'cfg="${2:-}"' \
-      'if command -v pecl >/dev/null 2>&1; then' \
-      '  if [ -n "$cfg" ]; then echo "$cfg" | pecl install "$spec"; else yes "" | pecl install "$spec"; fi' \
-      '  exit 0' \
+      'from_pie() {' \
+      '  case "$spec" in' \
+      '    xdebug) pkg=xdebug/xdebug ;;' \
+      '    pcov) pkg=pecl/pcov ;;' \
+      '    redis) pkg=phpredis/phpredis ;;' \
+      '    imagick) pkg=imagick/imagick ;;' \
+      '    # Packagist only has release candidates of igbinary, which PIE skips unless asked.' \
+      '    igbinary) pkg="igbinary/igbinary:^3.2@RC" ;;' \
+      '    mongodb) pkg=mongodb/mongodb-extension ;;' \
+      '    *) echo "no PIE package known for $spec" >&2; return 1 ;;' \
+      '  esac' \
+      '  if [ ! -f /usr/local/bin/pie ]; then' \
+      '    wget -qO /tmp/pie.phar https://github.com/php/pie/releases/download/1.5.2/pie.phar && echo "fe70c59738cf56ec00a818cf9cb9593da171aac86f5f1f859995b8839dfd2cc7  /tmp/pie.phar" | sha256sum -c - && mv /tmp/pie.phar /usr/local/bin/pie || return 1' \
+      '  fi' \
+      '  php /usr/local/bin/pie install --skip-enable-extension "$pkg"' \
+      '}' \
+      '# pecl.php.net serves gzipped metadata from its CDN, which the pecl in older' \
+      '# images cannot parse, so a failed pecl install builds from the release tarball.' \
+      'from_pecl() {' \
+      '  if command -v pecl >/dev/null 2>&1; then' \
+      '    if [ -n "$cfg" ]; then echo "$cfg" | pecl install "$spec" && return 0' \
+      '    else yes "" | pecl install "$spec" && return 0; fi' \
+      '  fi' \
+      '  dir=$(mktemp -d)' \
+      '  wget -qO- "https://pecl.php.net/get/$spec" | tar xz -C "$dir" && (cd "$dir"/*/ && phpize && ./configure ${cfg:+--with-${spec%%-*}=$cfg} && make -j"$(nproc)" && make install)' \
+      '  rc=$?; rm -rf "$dir"; return $rc' \
+      '}' \
+      'if [ -z "$cfg" ] && [ "$(php -r "echo PHP_VERSION_ID;")" -ge 80100 ]; then' \
+      '  from_pie && exit 0' \
+      '  echo "PIE could not install $spec, falling back to pecl" >&2' \
       'fi' \
-      'dir=$(mktemp -d)' \
-      'wget -qO- "https://pecl.php.net/get/$spec" | tar xz -C "$dir"' \
-      'cd "$dir"/*/' \
-      'phpize && ./configure ${cfg:+--with-${spec%%-*}=$cfg} && make -j"$(nproc)" && make install' \
-      'rm -rf "$dir"' \
+      'from_pecl' \
     > /usr/local/bin/lerd-pecl-install \
     && chmod +x /usr/local/bin/lerd-pecl-install
 
@@ -44,6 +63,7 @@ RUN apk update && apk add --no-cache \
         oniguruma-dev \
         libxml2-dev \
         postgresql-dev \
+        unixodbc-dev \
         imagemagick-dev \
         gmp-dev \
         bzip2-dev \
@@ -69,10 +89,15 @@ RUN apk update && apk add --no-cache \
        else \
            docker-php-ext-configure ftp --with-ftp-ssl; \
        fi \
+    # pdo_odbc defaults to the IBM DB2 backend and fails the build; unixODBC has
+    # to be named. This is what makes an odbc: DSN work once a vendor driver is
+    # registered in /etc/odbcinst.ini.
+    && docker-php-ext-configure pdo_odbc --with-pdo-odbc=unixODBC,/usr \
     && docker-php-ext-install -j$(nproc) \
         curl \
         pdo_mysql \
         pdo_pgsql \
+        pdo_odbc \
         bcmath \
         mbstring \
         xml \
@@ -127,6 +152,19 @@ RUN apk update && apk add --no-cache \
           && docker-php-ext-enable spx) || true; } \
     && mkdir -p /usr/local/share/misc/php-spx/assets/web-ui \
     && rm -rf /tmp/php-spx /tmp/pear /var/cache/apk/*
+
+# ext/odbc (odbc_* functions, odbc.defaultlrl/defaultbinmode) needs a pass of its
+# own: built statically, every --with-<backend> defaults to on, so configure stops
+# at the first backend it cannot find. Neutering PHP_ALWAYS_SHARED leaves only the
+# unixODBC backend asked for here (docker-library/php#103).
+RUN set -eux; \
+    docker-php-source extract; \
+    { echo 'AC_DEFUN([PHP_ALWAYS_SHARED],[])'; echo; cat /usr/src/php/ext/odbc/config.m4; } > /tmp/odbc-config.m4; \
+    mv /tmp/odbc-config.m4 /usr/src/php/ext/odbc/config.m4; \
+    docker-php-ext-configure odbc --with-unixODBC=shared,/usr; \
+    docker-php-ext-install -j"$(nproc)" odbc; \
+    docker-php-source delete; \
+    rm -rf /var/cache/apk/*
 
 # Xdebug compiled in the builder too. Legacy PHP needs older xdebug majors.
 # 5.6 stops at xdebug 2.5.5 (last release with 5.x support).
@@ -202,7 +240,7 @@ RUN set -eux; \
 # rebuilds the base; TestDevtoolsSourceMarkerInSync keeps the marker honest.
 # No-op at runtime on PHP < 8.0 (no zend_observer); the || true degrades a
 # compile failure to "Debug window unavailable" rather than bricking the image.
-# lerd_devtools-src-sha256: f3b7353d45f2
+# lerd_devtools-src-sha256: ae941f4a6cd6
 COPY internal/podman/devtools /tmp/lerd-devtools
 RUN { cd /tmp/lerd-devtools && phpize && ./configure --enable-lerd-devtools && make -j$(nproc) && make install && docker-php-ext-enable lerd_devtools; } || true; \
     rm -rf /tmp/lerd-devtools /var/cache/apk/*
@@ -214,9 +252,10 @@ RUN { cd /tmp/lerd-devtools && phpize && ./configure --enable-lerd-devtools && m
 # ── Runtime stage ───────────────────────────────────────────────────────────
 FROM docker.io/library/php:{{.Version}}-fpm-alpine
 
-# Runtime libraries only (no -dev headers, no toolchain). PHP's
-# compiled extensions dlopen these.
-RUN apk update && apk add --no-cache \
+# Runtime libraries only, which PHP's extensions dlopen; gcompat + libstdc++ let
+# unixODBC load a vendor ODBC driver. The upgrade brings Alpine's fixes to the
+# packages upstream php already ships, which apk add never touches (#2333).
+RUN apk update && apk upgrade --no-cache && apk add --no-cache \
         ghostscript \
         imagemagick \
         libgomp \
@@ -236,6 +275,7 @@ RUN apk update && apk add --no-cache \
         oniguruma \
         libxml2 \
         libpq \
+        unixodbc \
         gmp \
         bzip2 \
         libldap \
@@ -244,6 +284,8 @@ RUN apk update && apk add --no-cache \
         libmemcached-libs \
         rabbitmq-c \
         openssh-client \
+        gcompat \
+        libstdc++ \
     && rm -rf /var/cache/apk/*
 
 # icu-data-full carries the full CLDR locale set for ext-intl (#332). Alpine
@@ -283,6 +325,13 @@ RUN mkdir -p /opt/oracle/network/admin /opt/oracle/instantclient/network \
 ENV ORACLE_HOME=/opt/oracle/instantclient \
     LD_LIBRARY_PATH=/opt/oracle/instantclient \
     TNS_ADMIN=/opt/oracle/network/admin
+# pg_dump/psql for framework commands like schema:dump. pg_dump refuses a newer
+# server and each Alpine release carries different majors, so take the newest
+# the index lists; picking by index keeps a failed download from downgrading.
+RUN apk update -q \
+    && pg=$(for v in 18 17 16 15 14; do apk search -qe postgresql${v}-client | grep -q . && echo $v && break; done) \
+    && { if [ -n "$pg" ]; then apk add --no-cache "postgresql${pg}-client"; else apk add --no-cache postgresql-client; fi; } \
+    && rm -rf /var/cache/apk/*
 
 # Runtime system libs for user-configured custom extensions (e.g.
 # imap needs c-client.so). Empty when no custom exts have apk deps.
@@ -342,7 +391,9 @@ RUN apk add --no-cache zsh fzf \
     && printf 'export EDITOR=vi\nexport PAGER=less\nexport HISTFILE=/root/.zsh_state/history\nexport HISTSIZE=10000\nexport SAVEHIST=10000\nsetopt INC_APPEND_HISTORY SHARE_HISTORY\nautoload -Uz compinit && compinit -u\nif command -v starship >/dev/null 2>&1; then\n  eval "$(starship init zsh)"\nfi\n' \
         > /etc/zsh/zshrc
 
-# Override pool: run workers as root, log errors to stderr
-RUN printf '[www]\nuser=root\ngroup=root\ncatch_workers_output=yes\nphp_flag[display_errors]=off\nphp_admin_value[error_log]=/proc/self/fd/2\nphp_admin_flag[log_errors]=on\n' > /usr/local/etc/php-fpm.d/zz-lerd.conf
+# Override pool: run workers as root, log errors to stderr. The access log goes
+# nowhere: docker.conf puts it on stderr, which journald stamps priority err, and
+# nginx's lerd_access feed already records every request.
+RUN printf '[www]\nuser=root\ngroup=root\ncatch_workers_output=yes\naccess.log=/dev/null\nphp_flag[display_errors]=off\nphp_admin_value[error_log]=/proc/self/fd/2\nphp_admin_flag[log_errors]=on\n' > /usr/local/etc/php-fpm.d/zz-lerd.conf
 
 {{.MkcertCA}}

@@ -153,7 +153,11 @@ func runWizard(cwd string, defaults *config.ProjectConfig) (*config.ProjectConfi
 	if alreadyCustom {
 		return runCustomContainerWizard(cwd, defaults, gcfg)
 	}
-	if !hasFramework && !hasComposer && hasContainerfile {
+	devServer := frameworkDevServer(framework, cwd)
+	if devServer != nil && !hasContainerfile {
+		return runHostProxyWizard(cwd, defaults, gcfg)
+	}
+	if (devServer != nil || !hasFramework) && !hasComposer && hasContainerfile {
 		return runCustomContainerWizard(cwd, defaults, gcfg)
 	}
 	if !hasFramework && !hasComposer {
@@ -221,6 +225,7 @@ func runWizard(cwd string, defaults *config.ProjectConfig) (*config.ProjectConfi
 	dbOptions, dbNameSet := buildDatabaseOptions(dbFramework)
 	nonDBServiceOptions := nonDatabaseServiceNames(dbNameSet)
 	dbChoice, nonDBSelected := wizardServiceDefaults(cwd, defaults, dbNameSet)
+	nonDBServiceOptions, nonDBSelected, suggested := addSuggestedServices(nonDBServiceOptions, nonDBSelected, dbFramework, dbNameSet, len(defaults.Services) > 0, presetAvailable, serviceInstalled)
 
 	phpVersion := phpDefault
 	nodeVersion := defaults.NodeVersion
@@ -276,7 +281,7 @@ func runWizard(cwd string, defaults *config.ProjectConfig) (*config.ProjectConfi
 			Title("Database").
 			Options(dbOptions...).
 			Value(&dbChoice),
-		newMultiSelect("Services", "", nonDBServiceOptions, &nonDBSelected),
+		newMultiSelectOptions("Services", "", serviceOptions(nonDBServiceOptions, suggested), &nonDBSelected),
 	)
 
 	formGroups := []*huh.Group{huh.NewGroup(firstGroupFields...)}
@@ -409,6 +414,7 @@ func runWizard(cwd string, defaults *config.ProjectConfig) (*config.ProjectConfi
 		CustomWorkers:    filteredCustomWorkers,
 		AppURL:           defaults.AppURL,
 		Domains:          defaults.Domains,
+		AppName:          defaults.AppName,
 		Runtime:          runtime,
 		RuntimeWorker:    runtimeWorker,
 		Oracle:           oracleCfg,
@@ -528,6 +534,7 @@ func runCustomContainerWizard(cwd string, defaults *config.ProjectConfig, gcfg *
 		Container:     containerCfg,
 		AppURL:        defaults.AppURL,
 		Domains:       defaults.Domains,
+		AppName:       defaults.AppName,
 		// This wizard never asks about Node, so a pin the project carries is
 		// not its to drop.
 		NodeVersion: defaults.NodeVersion,
@@ -555,14 +562,6 @@ func nonDatabaseServiceOptions() []string {
 // resolving built-ins, presets, and inline custom services. Shared by the
 // container and host-proxy wizards.
 func buildProjectServices(selectedServices []string, defaults *config.ProjectConfig) []config.ProjectService {
-	builtIn := make(map[string]bool)
-	for _, s := range knownServices() {
-		builtIn[s] = true
-	}
-	// Oracle is an external database choice, not a service preset. Keeping it
-	// as a bare project service records the selection without trying to load or
-	// install a non-existent custom service.
-	builtIn["oracle"] = true
 	inlineByName := map[string]*config.CustomService{}
 	for _, svc := range defaults.Services {
 		if svc.Custom != nil {
@@ -572,34 +571,36 @@ func buildProjectServices(selectedServices []string, defaults *config.ProjectCon
 
 	services := make([]config.ProjectService, len(selectedServices))
 	for i, name := range selectedServices {
-		if builtIn[name] {
-			services[i] = config.ProjectService{Name: name}
-			continue
-		}
-		var loaded *config.CustomService
-		if svc, err := config.LoadCustomService(name); err == nil {
-			loaded = svc
-		} else if existing := inlineByName[name]; existing != nil {
-			loaded = existing
-		}
-		if loaded != nil && loaded.Preset != "" {
-			services[i] = config.ProjectService{
-				Name:          name,
-				Preset:        loaded.Preset,
-				PresetVersion: loaded.PresetVersion,
-			}
-			continue
-		}
-		// A bundled tool preset (e.g. phpmyadmin, pgadmin) selected but not yet
-		// installed has no on-disk custom service; record it as a preset so link
-		// installs it, rather than a bare name that resolves to nothing and warns.
-		if loaded == nil && config.PresetExists(name) && !config.IsDefaultPreset(name) {
-			services[i] = config.ProjectService{Name: name, Preset: name}
-			continue
-		}
-		services[i] = config.ProjectService{Name: name, Custom: loaded}
+		services[i] = ProjectServiceFor(name, inlineByName[name])
 	}
 	return services
+}
+
+// ProjectServiceFor is the .lerd.yaml entry for a service by name: a bare name
+// for a default preset, a preset reference, or an inline definition, with inline
+// standing in for one this machine does not have.
+func ProjectServiceFor(name string, inline *config.CustomService) config.ProjectService {
+	if isKnownService(name) {
+		return config.ProjectService{Name: name}
+	}
+	loaded := inline
+	if svc, err := config.LoadCustomService(name); err == nil {
+		loaded = svc
+	}
+	// An external server is this machine's, so only its name is committed.
+	if loaded != nil && loaded.External != nil {
+		return config.ProjectService{Name: name}
+	}
+	if loaded != nil && loaded.Preset != "" {
+		return config.ProjectService{Name: name, Preset: loaded.Preset, PresetVersion: loaded.PresetVersion}
+	}
+	// A bundled tool preset (e.g. phpmyadmin, pgadmin) selected but not yet
+	// installed has no on-disk custom service; record it as a preset so link
+	// installs it, rather than a bare name that resolves to nothing and warns.
+	if loaded == nil && config.PresetExists(name) && !config.IsDefaultPreset(name) {
+		return config.ProjectService{Name: name, Preset: name}
+	}
+	return config.ProjectService{Name: name, Custom: loaded}
 }
 
 // runHostProxyWizard runs the init wizard for a host-proxy project (Node, or
@@ -617,12 +618,9 @@ func runHostProxyWizard(cwd string, defaults *config.ProjectConfig, gcfg *config
 	if defaults.Proxy != nil {
 		command = defaults.Proxy.Command
 	}
+	devServer := detectedDevServer(cwd)
 	if command == "" {
-		if len(devScripts) > 0 {
-			command = devScripts[0]
-		} else {
-			command = defaultDevCommand(cwd)
-		}
+		command = devServerDefaultCommand(devServer, cwd, devScripts)
 	}
 	commandDesc := "How lerd starts the app (lerd supervises and restarts it). Blank = run it yourself."
 	if len(devScripts) > 0 {
@@ -643,7 +641,7 @@ func runHostProxyWizard(cwd string, defaults *config.ProjectConfig, gcfg *config
 			if s, err := config.FindSiteByPath(cwd); err == nil {
 				siteName = s.Name
 			}
-			port = allocateHostPort(defaultDevServerPort, siteName)
+			port = allocateHostPort(devServerStartPort(devServer), siteName)
 		}
 	}
 	portStr := strconv.Itoa(port)
@@ -707,12 +705,21 @@ func runHostProxyWizard(cwd string, defaults *config.ProjectConfig, gcfg *config
 		fmt.Println("all interfaces, otherwise the proxy can't reach it.")
 	}
 
+	// Rails answers unknown Host headers with "Blocked hosts" in development.
+	// Recent versions allow .test and .localhost; other TLDs are blocked.
+	if isRailsApp(cwd) {
+		fmt.Println("\nNote: Rails blocks proxied requests by their Host header. Recent Rails allows")
+		fmt.Println(".test and .localhost; on another TLD, add your site domain to config.hosts in")
+		fmt.Println("config/environments/development.rb, or requests fail with \"Blocked hosts\".")
+	}
+
 	return &config.ProjectConfig{
 		Secured:     persistedSecured(secured, httpsAvailable, defaults.Secured),
 		Services:    buildProjectServices(selectedServices, defaults),
-		Proxy:       &config.ProxyConfig{Command: command, Port: port, SSL: false},
+		Proxy:       proxyConfigFor(devServer, command, port),
 		AppURL:      defaults.AppURL,
 		Domains:     defaults.Domains,
+		AppName:     defaults.AppName,
 		NodeVersion: defaults.NodeVersion,
 	}, nil
 }
@@ -1025,41 +1032,73 @@ type projectRuntime struct {
 	// project at runtime (same absolute path), so it needs no COPY or WORKDIR; it
 	// only provides the base image and global tools, app deps come from the mount.
 	container string
+	// toolDirs hold the toolchain outside a dev server's fixed PATH, relative to
+	// home unless absolute. They follow lerd's own shims, so its php still wins.
+	toolDirs []string
+	// fallbackDirs follow the system dirs, as installers that say to append them
+	// expect, so a distro or Homebrew toolchain keeps precedence.
+	fallbackDirs []string
 }
+
+// Shim dirs of the version managers that serve any language. A mise shim with
+// no version set falls through to the next PATH entry; asdf needs one set.
+const (
+	miseShims = ".local/share/mise/shims"
+	asdfShims = ".asdf/shims"
+)
+
+var rubyToolDirs = []string{miseShims, ".rbenv/shims", asdfShims}
 
 // knownRuntimes is the single source of truth for non-PHP runtime support.
 // First match wins on detection. Node's manifests mirror isNodeProject so the
 // two agree on what a Node project is.
 var knownRuntimes = []projectRuntime{
+	// Rack leads because a Rails app with jsbundling also has a package.json.
+	// rackup ignores PORT/HOST, so the command reads them through a shell.
+	{
+		label:      "Rack",
+		manifests:  []string{"config.ru"},
+		devCommand: `sh -c 'exec bundle exec rackup --host "$HOST" --port "$PORT"'`,
+		container:  "FROM docker.io/library/ruby:3.3-slim\nRUN apt-get update && apt-get install -y build-essential && rm -rf /var/lib/apt/lists/*\nCMD [\"sh\", \"-c\", \"bundle install && exec bundle exec rackup --host 0.0.0.0 --port {port}\"]\n",
+		toolDirs:   rubyToolDirs,
+	},
 	{
 		label:      "Node",
 		manifests:  []string{"package.json", ".nvmrc", ".node-version"},
 		devCommand: "npm run dev",
-		container:  "FROM node:20-alpine\nRUN npm install -g nodemon\nCMD [\"npm\", \"run\", \"dev\"]\n",
+		container:  "FROM docker.io/library/node:20-alpine\nRUN npm install -g nodemon\nCMD [\"npm\", \"run\", \"dev\"]\n",
 	},
 	{
 		label:      "Go",
 		manifests:  []string{"go.mod"},
 		devCommand: "go run .",
-		container:  "FROM golang:1.23-alpine\n# Optional hot reload: RUN go install github.com/air-verse/air@latest (then CMD [\"air\"])\nCMD [\"go\", \"run\", \".\"]\n",
+		container:  "FROM docker.io/library/golang:1.23-alpine\n# Optional hot reload: RUN go install github.com/air-verse/air@latest (then CMD [\"air\"])\nCMD [\"go\", \"run\", \".\"]\n",
+		toolDirs:   []string{miseShims, asdfShims},
+		// go.dev's installer unpacks to /usr/local/go; go install puts tools such as air in ~/go/bin.
+		fallbackDirs: []string{"/usr/local/go/bin", "go/bin"},
 	},
 	{
 		label:      "Python",
 		manifests:  []string{"pyproject.toml", "requirements.txt", "Pipfile", "manage.py"},
 		devCommand: "python app.py",
-		container:  "FROM python:3.12-slim\n# Install app deps at build time only if they aren't in the mounted project.\nCMD [\"python\", \"app.py\"]\n",
+		container:  "FROM docker.io/library/python:3.12-slim\n# Install app deps at build time only if they aren't in the mounted project.\nCMD [\"python\", \"app.py\"]\n",
+		toolDirs:   []string{miseShims, ".pyenv/shims", asdfShims},
 	},
 	{
 		label:      "Ruby",
 		manifests:  []string{"Gemfile"},
 		devCommand: "ruby app.rb",
-		container:  "FROM ruby:3.3-alpine\nCMD [\"ruby\", \"app.rb\"]\n",
+		container:  "FROM docker.io/library/ruby:3.3-alpine\nCMD [\"ruby\", \"app.rb\"]\n",
+		toolDirs:   rubyToolDirs,
 	},
 	{
 		label:      "Rust",
 		manifests:  []string{"Cargo.toml"},
 		devCommand: "cargo run",
-		container:  "FROM rust:1-alpine\nCMD [\"cargo\", \"run\"]\n",
+		container:  "FROM docker.io/library/rust:1-alpine\nCMD [\"cargo\", \"run\"]\n",
+		// rustup installs cargo into ~/.cargo/bin. CARGO_HOME is not followed: the
+		// watcher and UI rewrite these units without the user's shell environment.
+		toolDirs: []string{miseShims, asdfShims, ".cargo/bin"},
 	},
 }
 
@@ -1068,13 +1107,74 @@ var knownRuntimes = []projectRuntime{
 // treating anything without a package.json as an unknown blob.
 func detectProjectRuntime(cwd string) (*projectRuntime, bool) {
 	for i := range knownRuntimes {
-		for _, f := range knownRuntimes[i].manifests {
-			if fileExists(filepath.Join(cwd, f)) {
-				return &knownRuntimes[i], true
-			}
+		if knownRuntimes[i].presentIn(cwd) {
+			return &knownRuntimes[i], true
 		}
 	}
 	return nil, false
+}
+
+// presentIn reports whether any of the runtime's manifests is in dir.
+func (rt *projectRuntime) presentIn(dir string) bool {
+	for _, f := range rt.manifests {
+		if fileExists(filepath.Join(dir, f)) {
+			return true
+		}
+	}
+	return false
+}
+
+// proxyDefaultCommand is the dev command offered when none is saved: the first
+// package.json dev script, except for a Rack app, whose scripts only build the
+// assets while the server itself is rackup or rails.
+func proxyDefaultCommand(cwd string, devScripts []string) string {
+	if rt, ok := detectProjectRuntime(cwd); ok && rt.label == "Rack" {
+		return defaultDevCommand(cwd)
+	}
+	if len(devScripts) > 0 {
+		return devScripts[0]
+	}
+	return defaultDevCommand(cwd)
+}
+
+// frameworkDevServer is the dev server framework name declares, or nil.
+func frameworkDevServer(name, dir string) *config.FrameworkDevServer {
+	fw, ok := config.GetFrameworkForDir(name, dir)
+	if !ok {
+		return nil
+	}
+	return fw.DevServer
+}
+
+func detectedDevServer(dir string) *config.FrameworkDevServer {
+	name, _ := config.DetectFrameworkForDir(dir)
+	return frameworkDevServer(name, dir)
+}
+
+// devServerDefaultCommand is the framework's declared command, else the guess
+// from the project's own scripts.
+func devServerDefaultCommand(d *config.FrameworkDevServer, cwd string, devScripts []string) string {
+	if d != nil && d.Command != "" {
+		return d.Command
+	}
+	return proxyDefaultCommand(cwd, devScripts)
+}
+
+// proxyConfigFor is the proxy block init saves, carrying the variables the
+// framework says its server reads.
+func proxyConfigFor(d *config.FrameworkDevServer, command string, port int) *config.ProxyConfig {
+	proxy := &config.ProxyConfig{Command: command, Port: port}
+	if d != nil {
+		proxy.PortEnvKey, proxy.HostEnvKey = d.PortEnvKey, d.HostEnvKey
+	}
+	return proxy
+}
+
+func devServerStartPort(d *config.FrameworkDevServer) int {
+	if d != nil && d.Port > 0 {
+		return d.Port
+	}
+	return defaultDevServerPort
 }
 
 // defaultDevCommand guesses the host-proxy dev command from the detected
@@ -1089,7 +1189,15 @@ func defaultDevCommand(cwd string) string {
 	if rt.label == "Python" && fileExists(filepath.Join(cwd, "manage.py")) {
 		return "python manage.py runserver"
 	}
+	// Rails reads PORT itself but binds from BINDING, not HOST.
+	if isRailsApp(cwd) {
+		return `sh -c 'exec bin/rails server --binding "$HOST"'`
+	}
 	return rt.devCommand
+}
+
+func isRailsApp(cwd string) bool {
+	return fileExists(filepath.Join(cwd, "config.ru")) && fileExists(filepath.Join(cwd, "bin", "rails"))
 }
 
 // starterContainerfile returns a commented starter Containerfile.lerd tailored
@@ -1101,9 +1209,9 @@ func starterContainerfile(cwd string, port int) string {
 		"# Your project is bind-mounted into the container at runtime (no COPY or WORKDIR\n"+
 		"# needed) so your edits are live. Install global dev tools here; app dependencies\n"+
 		"# come from the mounted project. Your app must listen on port %d.\n\n", port)
-	body := "FROM alpine:latest\n# RUN <install the global dev tools your app needs>\n# CMD [\"<command that starts your server>\"]\n"
+	body := "FROM docker.io/library/alpine:latest\n# RUN <install the global dev tools your app needs>\n# CMD [\"<command that starts your server>\"]\n"
 	if rt, ok := detectProjectRuntime(cwd); ok {
-		body = rt.container
+		body = strings.ReplaceAll(rt.container, "{port}", strconv.Itoa(port))
 	}
 	return header + body
 }
@@ -1290,8 +1398,7 @@ func runSetupInit(cwd string, skipWizard bool) error {
 		// run `lerd env` explicitly to wire them to lerd's managed services
 		// when that's actually wanted. No interactive data import.
 		linkSkipSetupPrompt = true
-		linkSkipDataImport = true
-		defer func() { linkSkipSetupPrompt = false; linkSkipDataImport = false }()
+		defer func() { linkSkipSetupPrompt = false }()
 		if err := runLink([]string{}); err != nil {
 			return err
 		}

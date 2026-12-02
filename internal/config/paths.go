@@ -3,9 +3,10 @@ package config
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
+
+	"github.com/gabriel-sousa99/lerd/internal/platform"
 )
 
 // DumpsTCPPort is the loopback port the dump receiver binds on darwin
@@ -31,6 +32,14 @@ func xdgDataHome() string {
 	return filepath.Join(home, ".local", "share")
 }
 
+func xdgStateHome() string {
+	if v := os.Getenv("XDG_STATE_HOME"); v != "" {
+		return v
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".local", "state")
+}
+
 // ConfigDir returns ~/.config/lerd/ (or $XDG_CONFIG_HOME/lerd/).
 func ConfigDir() string {
 	return filepath.Join(xdgConfigHome(), "lerd")
@@ -50,6 +59,16 @@ func CacheDir() string {
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".cache", "lerd")
+}
+
+// CARootDir resolves the root CA's directory the way mkcert does, the CAROOT
+// variable or else the platform data directory, so a CA either generated is
+// the one the other finds.
+func CARootDir() (string, error) {
+	if dir := os.Getenv("CAROOT"); dir != "" {
+		return dir, nil
+	}
+	return defaultCARootDir()
 }
 
 // BinDir returns the lerd bin directory.
@@ -191,20 +210,6 @@ func SystemdUserDir() string {
 	return filepath.Join(xdgConfigHome(), "systemd", "user")
 }
 
-// LaunchAgentsDir returns the directory macOS keeps lerd's launchd units in,
-// empty on Linux, whose unit dirs follow the XDG vars instead. This one follows
-// HOME, which is why isolating only the XDG vars leaves it exposed.
-func LaunchAgentsDir() string {
-	if runtime.GOOS != "darwin" {
-		return ""
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return ""
-	}
-	return filepath.Join(home, "Library", "LaunchAgents")
-}
-
 // PHPImageHashFile returns the path to the stored PHP-FPM Containerfile hash.
 // InstalledVersionFile records the lerd version whose `lerd install` last ran,
 // so a binary replaced by a package manager can be told from one this install
@@ -233,6 +238,13 @@ func PHPUserIniFile(version string) string {
 // per-version file still overrides it (conf.d loads alphabetically, last wins).
 func SharedIniFile() string {
 	return filepath.Join(DataDir(), "php", "shared", "95-shared.ini")
+}
+
+// OdbcInstFile returns the host path for the generated unixODBC driver registry.
+// One file for every PHP version, bind-mounted read-only at /etc/odbcinst.ini,
+// so a driver registered once resolves in every container.
+func OdbcInstFile() string {
+	return filepath.Join(DataDir(), "php", "shared", "odbcinst.ini")
 }
 
 // SharedIniBkpDir holds timestamped backups of the shared ini produced by the
@@ -288,6 +300,19 @@ func DumpsIniFile() string {
 	return filepath.Join(DumpsAssetsDir(), "97-lerd-dump.ini")
 }
 
+// ProvidedEnvContainerDir is where ProvidedEnvDir is mounted in FPM containers.
+const ProvidedEnvContainerDir = "/run/lerd/env"
+
+// ProvidedEnvFile is the provided-env file for a site, named after the site
+// because that is the LERD_SITE value nginx and the exec paths hand PHP.
+func ProvidedEnvFile(siteName string) string {
+	dir := ProvidedEnvDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, siteName+".env")
+}
+
 // DevtoolsCollectorFile is the host path for the framework-neutral collector
 // (agnostic mail and other shared-library capture), loaded lazily by the
 // lerd_devtools extension. Lives in the dumps assets dir (mounted at
@@ -325,6 +350,18 @@ func SpxEntryFile() string {
 // volume in every FPM container surfaces it at the same path inside.
 func DumpsSocketPath() string {
 	return filepath.Join(RunDir(), "lerd-dumps.sock")
+}
+
+// DumpsBufferFile is where lerd-ui before 1.37 saved its debug buffer on
+// shutdown; a newer one imports it once into DebugEventsDB and deletes it.
+func DumpsBufferFile() string {
+	return filepath.Join(DataDir(), "dumps-buffer.json")
+}
+
+// DebugEventsDB holds the debug buffer, on disk so lerd-ui keeps no events in
+// memory and a restart keeps what Inspect can open.
+func DebugEventsDB() string {
+	return filepath.Join(DataDir(), "debug-events.db")
 }
 
 // DumpsEnabledFlagFile is the sentinel the debug bridge checks on every
@@ -373,7 +410,7 @@ func SpxWebUIDir() string {
 // host.containers.internal:7073 fallback). On Linux the unix socket is
 // reachable inside FPM via the %h:%h bind mount.
 func DumpsListenNetwork() string {
-	if runtime.GOOS == "darwin" {
+	if platform.Current.UsesMachineVM {
 		return "tcp"
 	}
 	return "unix"
@@ -381,7 +418,7 @@ func DumpsListenNetwork() string {
 
 // DumpsListenAddr is the address paired with DumpsListenNetwork.
 func DumpsListenAddr() string {
-	if runtime.GOOS == "darwin" {
+	if platform.Current.UsesMachineVM {
 		return "127.0.0.1:" + DumpsTCPPort
 	}
 	return DumpsSocketPath()
@@ -393,7 +430,7 @@ func DumpsListenAddr() string {
 // the lerd-ui process on the host; on Linux the FPM container hits the
 // host unix socket directly via the %h:%h bind mount.
 func DumpsBridgeTarget() string {
-	if runtime.GOOS == "darwin" {
+	if platform.Current.UsesMachineVM {
 		return "tcp://host.containers.internal:" + DumpsTCPPort
 	}
 	return "unix://" + DumpsSocketPath()
@@ -532,9 +569,10 @@ func BackupBinaryFile() string {
 	return filepath.Join(DataDir(), "lerd.bak")
 }
 
-// BackupTrayFile returns the path to the backup lerd-tray binary used for rollback.
-func BackupTrayFile() string {
-	return filepath.Join(DataDir(), "lerd-tray.bak")
+// BackupCompanionFile returns the rollback backup of a binary shipped beside
+// lerd, such as lerd-tray.
+func BackupCompanionFile(name string) string {
+	return filepath.Join(DataDir(), name+".bak")
 }
 
 // BackupVersionFile returns the path to the file storing the pre-update version string.
@@ -573,7 +611,7 @@ func UISocketPath() string {
 // Mirrors the DumpsListenNetwork/Addr split. The port matches lerd-ui's fixed
 // listen port (internal/ui/server.go listenAddr).
 func UIClientNetwork() string {
-	if runtime.GOOS == "darwin" {
+	if platform.Current.UsesMachineVM {
 		return "tcp"
 	}
 	return "unix"
@@ -581,7 +619,7 @@ func UIClientNetwork() string {
 
 // UIClientAddr is the address paired with UIClientNetwork.
 func UIClientAddr() string {
-	if runtime.GOOS == "darwin" {
+	if platform.Current.UsesMachineVM {
 		return "127.0.0.1:7073"
 	}
 	return UISocketPath()
@@ -599,6 +637,12 @@ func IdleActivityFile() string {
 // and only the watcher binds the nginx access feed. Ephemeral, lives in RunDir.
 func RequestStatsFile() string {
 	return filepath.Join(RunDir(), "request-stats.json")
+}
+
+// NotificationsDB keeps the dashboard bell's list, so what lerd raised while no
+// dashboard was open is still there when one opens.
+func NotificationsDB() string {
+	return filepath.Join(DataDir(), "notifications.db")
 }
 
 // RequestStatsDB is the durable SQLite store of individual requests the watcher
@@ -633,7 +677,7 @@ func AccessFeedListenAddr() string {
 // bind-mounted unix socket on Linux, or host.containers.internal over gvproxy
 // UDP on macOS where nginx lives in the VM and the host socket isn't reachable.
 func AccessLogTarget() string {
-	if runtime.GOOS == "darwin" {
+	if platform.Current.UsesMachineVM {
 		return "host.containers.internal:" + AccessFeedUDPPort
 	}
 	return "unix:" + AccessSocketPath()
@@ -644,6 +688,12 @@ func AccessLogTarget() string {
 // toggle, and "activity <site>" from the CLI shims and MCP.
 func ControlSocketPath() string {
 	return filepath.Join(RunDir(), "lerd-idle-control.sock")
+}
+
+// ServiceWakeSocketPath is the unix socket the lerd-watcher answers on when a
+// lerd process asks it to bring a service up, so each is started once.
+func ServiceWakeSocketPath() string {
+	return filepath.Join(RunDir(), "lerd-service-wake.sock")
 }
 
 // stoppedMarkerPath is the sentinel `lerd stop` writes and `lerd start` clears.
@@ -707,6 +757,29 @@ func ConsumeWatcherManagedStop() bool {
 	st, err := os.Stat(watcherManagedStopMarkerPath())
 	guardRealWrite(watcherManagedStopMarkerPath())
 	_ = os.Remove(watcherManagedStopMarkerPath())
+	return err == nil && time.Since(st.ModTime()) < watcherManagedStopTTL
+}
+
+func supervisorRestartMarkerPath() string {
+	return filepath.Join(RunDir(), "supervisor-restart")
+}
+
+// MarkSupervisorRestart records that lerd-supervisor is about to be restarted
+// rather than stopped, so it leaves its workers running for the next one.
+func MarkSupervisorRestart() error {
+	if err := os.MkdirAll(RunDir(), 0755); err != nil {
+		return err
+	}
+	guardRealWrite(supervisorRestartMarkerPath())
+	return os.WriteFile(supervisorRestartMarkerPath(), []byte("restart\n"), 0644)
+}
+
+// ConsumeSupervisorRestart reports whether lerd-supervisor is being restarted
+// rather than stopped, clearing the marker either way, with the managed stop's TTL.
+func ConsumeSupervisorRestart() bool {
+	st, err := os.Stat(supervisorRestartMarkerPath())
+	guardRealWrite(supervisorRestartMarkerPath())
+	_ = os.Remove(supervisorRestartMarkerPath())
 	return err == nil && time.Since(st.ModTime()) < watcherManagedStopTTL
 }
 

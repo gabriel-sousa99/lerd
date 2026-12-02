@@ -2,6 +2,7 @@ package podman
 
 import (
 	"context"
+	"io"
 	"maps"
 	"strings"
 	"sync"
@@ -31,6 +32,11 @@ type ContainerCache struct {
 	// background loop skips its podman ps call so a worker-mode migration
 	// doesn't compete with the cache poller for podman API connections.
 	pauseCount int32
+
+	// eventsLive is true while the podman events stream is open, which lets
+	// the loop poll only as a slow resync. eventsFn opens it; nil means podman.
+	eventsLive atomic.Bool
+	eventsFn   func(ctx context.Context) (io.ReadCloser, error)
 
 	// pollFn fetches container states; defaults to the real podman ps call.
 	// Swappable in tests.
@@ -109,6 +115,9 @@ func (c *ContainerCache) Running(name string) bool {
 // containerRunningBounded is the non-started fallback's container check, bounded
 // by pollTimeout so a stalled VM returns fast (false) instead of hanging.
 func containerRunningBounded(name string) bool {
+	if _, running, listed := memoRunID(name); running || listed {
+		return running
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), pollTimeout)
 	defer cancel()
 	out, err := CmdContext(ctx, "inspect", "--format={{.State.Running}}", name).Output()
@@ -172,11 +181,17 @@ func (c *ContainerCache) PollNow() {
 	c.poll()
 }
 
-// SetInterval changes the background polling interval. Safe to call from any goroutine.
+// SetInterval changes the background polling interval. Safe to call from any
+// goroutine. A shorter one polls at once, since the wait under way still runs
+// on the old interval.
 func (c *ContainerCache) SetInterval(d time.Duration) {
 	c.intervalMu.Lock()
+	shorter := d < c.interval
 	c.interval = d
 	c.intervalMu.Unlock()
+	if shorter {
+		c.Refresh()
+	}
 }
 
 // Pause suspends the background poll loop. Refcounted: nested Pause/Resume
@@ -194,7 +209,7 @@ func (c *ContainerCache) loop(ctx context.Context) {
 	var lastStopped map[string]bool
 	for {
 		c.intervalMu.Lock()
-		d := c.interval
+		d := effectiveInterval(c.interval, c.eventsLive.Load())
 		c.intervalMu.Unlock()
 
 		select {

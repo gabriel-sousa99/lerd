@@ -102,20 +102,8 @@ Re-running this command rotates the password.`,
 				}
 			}
 
-			password, err := readPasswordTwice()
-			if err != nil {
+			if err := saveDashboardCredentials(cfg, username); err != nil {
 				return err
-			}
-
-			hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-			if err != nil {
-				return fmt.Errorf("hashing password: %w", err)
-			}
-
-			cfg.UI.Username = username
-			cfg.UI.PasswordHash = string(hash)
-			if err := config.SaveGlobal(cfg); err != nil {
-				return fmt.Errorf("saving config: %w", err)
 			}
 
 			feedback.Begin()
@@ -276,21 +264,26 @@ func promptAndPersistRemoteControl() error {
 			username = trimmed
 		}
 	}
-	password, err := readPasswordTwice()
-	if err != nil {
+	if err := saveDashboardCredentials(cfg, username); err != nil {
 		return err
-	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	if err != nil {
-		return fmt.Errorf("hashing password: %w", err)
-	}
-	cfg.UI.Username = username
-	cfg.UI.PasswordHash = string(hash)
-	if err := config.SaveGlobal(cfg); err != nil {
-		return fmt.Errorf("saving config: %w", err)
 	}
 	feedback.Note("saved dashboard credentials for " + username)
 	return nil
+}
+
+// readPasswordOnce prompts for a password that may be empty, as a local database
+// user's often is.
+func readPasswordOnce() (string, error) {
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		return "", fmt.Errorf("no terminal to ask for the password on, pipe it in with --password-stdin")
+	}
+	fmt.Fprint(os.Stderr, "Password: ")
+	pw, err := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Fprintln(os.Stderr)
+	if err != nil {
+		return "", fmt.Errorf("reading password: %w", err)
+	}
+	return string(pw), nil
 }
 
 // readPasswordTwice prompts for a password on stdin twice and returns it
@@ -321,4 +314,23 @@ func readPasswordTwice() (string, error) {
 		return "", fmt.Errorf("passwords do not match")
 	}
 	return strings.TrimSpace(string(first)), nil
+}
+
+// saveDashboardCredentials asks for the password twice and stores username with
+// its bcrypt hash as the dashboard's Basic auth credentials.
+func saveDashboardCredentials(cfg *config.GlobalConfig, username string) error {
+	password, err := readPasswordTwice()
+	if err != nil {
+		return err
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return fmt.Errorf("hashing password: %w", err)
+	}
+	cfg.UI.Username = username
+	cfg.UI.PasswordHash = string(hash)
+	if err := config.SaveGlobal(cfg); err != nil {
+		return fmt.Errorf("saving config: %w", err)
+	}
+	return nil
 }

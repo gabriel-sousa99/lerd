@@ -1,30 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { apiUrl, wsUrl, apiFetch } from './api';
-
-describe('dashboard API transport', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
-    vi.resetModules();
-  });
-
-  it('uses IPv4 loopback from lerd.localhost when Windows localhost forwarding fails', async () => {
-    vi.stubGlobal('location', new URL('http://lerd.localhost/'));
-    vi.resetModules();
-    const api = await import('./api');
-
-    expect(api.apiUrl('/api/settings')).toBe('http://127.0.0.1:7073/api/settings');
-    expect(api.wsUrl('/api/ws')).toBe('ws://127.0.0.1:7073/api/ws');
-  });
-
-  it('keeps direct and remote dashboard requests on their current origin', async () => {
-    vi.stubGlobal('location', new URL('https://192.168.1.20:7073/'));
-    vi.resetModules();
-    const api = await import('./api');
-
-    expect(api.apiUrl('/api/services')).toBe('/api/services');
-    expect(api.wsUrl('/api/ws')).toBe('wss://192.168.1.20:7073/api/ws');
-  });
-});
+import { apiUrl, wsUrl, apiFetch, sharedJson, sendAction, postAction } from './api';
 
 describe('apiUrl', () => {
   it('passes absolute URLs through', () => {
@@ -85,45 +60,44 @@ describe('wsUrl', () => {
   });
 });
 
-describe('apiFetch CSRF header', () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
+describe('sharedJson', () => {
+  it('answers concurrent reads of one path from a single request, each with its own copy', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ theme: 'breeze' }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const [a, b] = await Promise.all([sharedJson<{ theme: string }>('/api/settings'), sharedJson<{ theme: string }>('/api/settings')]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(a).toEqual(b);
+    a.theme = 'changed';
+    expect(b.theme).toBe('breeze');
+    vi.unstubAllGlobals();
   });
 
-  function captureHeaders(): () => Headers | undefined {
-    let seen: Headers | undefined;
-    vi.spyOn(globalThis, 'fetch').mockImplementation(((_url: unknown, init?: RequestInit) => {
-      seen = new Headers(init?.headers);
-      return Promise.resolve(new Response(null, { status: 204 }));
-    }) as typeof fetch);
-    return () => seen;
-  }
+  it('reads again once the first answer is in', async () => {
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await sharedJson('/api/settings');
+    await sharedJson('/api/settings');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    vi.unstubAllGlobals();
+  });
+});
 
-  for (const method of ['POST', 'PUT', 'DELETE', 'PATCH']) {
-    it(`adds X-Lerd-CSRF on ${method}`, async () => {
-      const get = captureHeaders();
-      await apiFetch('/api/anything', { method });
-      expect(get()?.get('X-Lerd-CSRF')).toBe('1');
-    });
-  }
+describe('sendAction', () => {
+  afterEach(() => vi.unstubAllGlobals());
 
-  for (const method of ['GET', 'HEAD']) {
-    it(`omits X-Lerd-CSRF on ${method}`, async () => {
-      const get = captureHeaders();
-      await apiFetch('/api/anything', { method });
-      expect(get()?.get('X-Lerd-CSRF')).toBeNull();
-    });
-  }
-
-  it('default GET (no method) omits the header', async () => {
-    const get = captureHeaders();
-    await apiFetch('/api/anything');
-    expect(get()?.get('X-Lerd-CSRF')).toBeNull();
+  it('sends a JSON body and passes the answer through', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify({ ok: true, message: 'done' })));
+    vi.stubGlobal('fetch', fetchMock);
+    const res = await sendAction('/api/workspaces/layout', 'PUT', { workspaces: [] });
+    expect(res).toEqual({ ok: true, error: undefined, message: 'done' });
+    const init = fetchMock.mock.calls[0][1]!;
+    expect(init.method).toBe('PUT');
+    expect(init.body).toBe('{"workspaces":[]}');
+    expect(new Headers(init.headers).get('Content-Type')).toBe('application/json');
   });
 
-  it('preserves an explicit caller value', async () => {
-    const get = captureHeaders();
-    await apiFetch('/api/anything', { method: 'POST', headers: { 'X-Lerd-CSRF': 'caller-value' } });
-    expect(get()?.get('X-Lerd-CSRF')).toBe('caller-value');
+  it('folds a network failure into an error result', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('offline'); }));
+    expect(await postAction('/api/x')).toEqual({ ok: false, error: 'offline' });
   });
 });

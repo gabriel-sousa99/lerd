@@ -1,5 +1,6 @@
 <script lang="ts">
   import EnvEditor from '$components/EnvEditor.svelte';
+  import EditorTextSize from '$components/EditorTextSize.svelte';
   import Dropdown from '$components/Dropdown.svelte';
   import {
     loadSiteEnv,
@@ -347,6 +348,7 @@
         {/if}
       </div>
       <div class="flex items-center gap-2 shrink-0">
+        <EditorTextSize />
         <button
           type="button"
           onclick={copy}
@@ -377,7 +379,7 @@
           type="button"
           onclick={save}
           disabled={!dirty || loading}
-          class="text-xs px-3 py-1 rounded-sm bg-lerd-red hover:bg-lerd-redhov text-white disabled:opacity-40 transition-colors"
+          class="text-xs px-3 py-1 rounded-sm bg-lerd-red hover:bg-lerd-redhov text-lerd-onred disabled:opacity-40 transition-colors"
         >
           {m.common_save()}
         </button>
@@ -438,7 +440,7 @@
         </p>
       {/if}
       <div class="h-full min-h-64">
-        <EnvEditor bind:value={text} {highlightLines} />
+        <EnvEditor bind:value={text} {highlightLines} onSave={() => dirty && !loading && save()} />
       </div>
     {/if}
   </div>

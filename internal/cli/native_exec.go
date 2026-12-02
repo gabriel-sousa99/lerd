@@ -1,14 +1,21 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	"github.com/gabriel-sousa99/lerd/internal/execguard"
 	"github.com/gabriel-sousa99/lerd/internal/nativephp"
+	phpDet "github.com/gabriel-sousa99/lerd/internal/php"
 )
+
+// runsInOwnContainerFn is a seam so the routing can be tested without a site
+// registry or an image to probe.
+var runsInOwnContainerFn = phpDet.RunsInOwnContainer
 
 // nativeExecCommand builds the command that runs PHP for a native site. The
 // project is already on the host filesystem at the path the caller gave, so
@@ -33,6 +40,11 @@ func nativeRuntimeVersion(cwd string) (string, bool) {
 	if err != nil || cfg.PHPRuntimeMode() != config.PHPRuntimeNative {
 		return "", false
 	}
+	// A site with its own PHP container is not served from the host, and its
+	// .env names container hosts, so its commands take the container path.
+	if runsInOwnContainerFn(cwd) {
+		return "", false
+	}
 	if v, err := phpVersionForDir(cwd); err == nil && v != "" {
 		return v, true
 	}
@@ -52,6 +64,8 @@ func runNativePHP(cwd, phpVersion string, args []string, extraEnv []string) (int
 	if err := nativephp.EnsureInstalled(phpVersion, binary); err != nil {
 		return 0, err
 	}
+	// An ini still loading xdebug by path would load it twice beside the overrides.
+	_ = ensureXdebugIni(phpVersion)
 	if err := nativephp.WriteOverrides(phpVersion); err != nil {
 		return 0, fmt.Errorf("writing native php overrides: %w", err)
 	}
@@ -59,9 +73,7 @@ func runNativePHP(cwd, phpVersion string, args []string, extraEnv []string) (int
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	groupNativeRun(cmd)
-	defer reapProcessGroup(cmd)
-	if err := cmd.Run(); err != nil {
+	if err := execguard.Run(context.Background(), cmd, ""); err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
 			return exit.ExitCode(), nil
@@ -69,6 +81,24 @@ func runNativePHP(cwd, phpVersion string, args []string, extraEnv []string) (int
 		return 0, err
 	}
 	return 0, nil
+}
+
+// runHostExec runs a command built by execOnHostIfNative; a var so tests can
+// see what would run without a real php.
+var runHostExec = func(c *exec.Cmd) error { return execguard.Run(context.Background(), c, "") }
+
+// execOnHostIfNative runs argv on the host in place of a podman exec when the
+// native runtime serves dir, and reports whether it did.
+func execOnHostIfNative(dir string, argv []string, extraEnv ...string) (bool, error) {
+	if _, ok := nativeRuntimeVersion(dir); !ok {
+		return false, nil
+	}
+	c, err := nativephp.HostCommand(dir, argv, extraEnv...)
+	if err != nil {
+		return true, err
+	}
+	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+	return true, runHostExec(c)
 }
 
 // nativeShellRefusal returns the error `lerd shell` should fail with under the
@@ -105,6 +135,17 @@ func nativeImageCommandRefusal(command string) error {
 		return nil
 	}
 	return fmt.Errorf("%s needs the container runtime: PHP runs from a binary here, with its extensions compiled in and no image to add packages to. Switch with 'lerd php:runtime container', or keep the site on a version whose native build already carries what you need", command)
+}
+
+// nativePestBrowserRefusal returns the error pest:browser fails with under the
+// native runtime. Its setup lives in the FPM image, but here Pest runs on this
+// machine and Playwright launches its own browser, which trusts the keychain.
+func nativePestBrowserRefusal() error {
+	cfg, err := config.LoadGlobal()
+	if err != nil || cfg.PHPRuntimeMode() != config.PHPRuntimeNative {
+		return nil
+	}
+	return errors.New("pest:browser sets up a browser inside the PHP container, which the native runtime does not use: Pest runs on this machine and Playwright launches its own browser here, trusting lerd's certificates through the keychain. Install it in the project with 'lerd npx playwright install chromium'")
 }
 
 // nativeTinkerCommand builds the tinker invocation for the native runtime: the

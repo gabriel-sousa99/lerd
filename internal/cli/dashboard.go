@@ -6,6 +6,8 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/dashboard"
 	"github.com/gabriel-sousa99/lerd/internal/desktopapp"
 	"github.com/gabriel-sousa99/lerd/internal/desktopnotify"
+	"github.com/gabriel-sousa99/lerd/internal/platform"
+	"github.com/gabriel-sousa99/lerd/internal/wsl"
 	"github.com/spf13/cobra"
 )
 
@@ -45,9 +47,17 @@ func runDashboard(withSplash bool) error {
 			return nil
 		}
 	}
+	// In WSL the dashboard installed as an app (PWA) opens from its Start Menu
+	// shortcut; a Linux browser's app window does not reach Windows.
+	if platform.Current.WindowsSide {
+		if lnk, ok := wsl.PWAShortcut(); ok && wsl.Open(lnk) == nil {
+			fmt.Println("Opening the Lerd app")
+			return nil
+		}
+	}
 	url := dashboard.URL()
 	fmt.Printf("Opening %s\n", url)
-	return openBrowser(url)
+	return openDashboard(url)
 }
 
 // startForDashboard runs the start, drawing a progress window when the caller

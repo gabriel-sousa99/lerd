@@ -58,6 +58,11 @@ find "$cache" -type f \( -name chrome-headless-shell -o -name headless_shell -o 
   cat > "$b" <<'LERDSHIM'
 #!/bin/sh
 export HOME=/root
+# The container's DNS fails *.site.test for chromium on macOS (#2374): send linked
+# sites' subdomains to 127.0.0.1, where Pest serves, and leave nginx's names alone.
+rules=$(awk '$1 !~ /^(127\.|::1$)/ { for (i = 2; i <= NF; i++) if ($i !~ /\.internal$/) print $i }' /etc/hosts | sort -u |
+  awk '{ ex = ex "EXCLUDE " $0 ", "; mp = mp ", MAP *." $0 " 127.0.0.1" } END { if (NR) print substr(ex, 1, length(ex) - 2) mp }')
+[ -n "$rules" ] && set -- "--host-resolver-rules=$rules" "$@"
 case " $* " in
   *" --headless"*) exec /usr/bin/chromium --no-sandbox "$@" ;;
 esac
@@ -203,6 +208,9 @@ func newPestBrowserInstallCmd() *cobra.Command {
 			"Re-run it after bumping the Playwright version in your project.",
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
+			if err := nativePestBrowserRefusal(); err != nil {
+				return err
+			}
 			version, err := phpExtVersion(args)
 			if err != nil {
 				return err
@@ -225,6 +233,14 @@ func playwrightVolumeMounted(container string) bool {
 func playwrightEnvBaked(container string) bool {
 	out, err := podman.Cmd("exec", container, "printenv", "PLAYWRIGHT_BROWSERS_PATH").Output()
 	return err == nil && strings.TrimSpace(string(out)) != ""
+}
+
+// chromiumTrustsCA reports whether chromium's own NSS database in container
+// holds lerd's CA. An image built with no CA, mkcert being absent, has nothing to
+// trust and passes.
+func chromiumTrustsCA(container string) bool {
+	return podman.Cmd("exec", container, "sh", "-c",
+		"[ ! -f /usr/local/share/ca-certificates/mkcert-ca.crt ] || certutil -L -d sql:/root/.pki/nssdb -n lerd-mkcert >/dev/null 2>&1").Run() == nil
 }
 
 func installPestBrowser(version string, w io.Writer) error {
@@ -273,8 +289,8 @@ func installPestBrowser(version string, w io.Writer) error {
 	}
 
 	// Rebuild when chromium was just opted in, or when an image from an older
-	// install lacks the baked PLAYWRIGHT_BROWSERS_PATH the test runner relies on.
-	needRebuild := len(added) > 0 || !playwrightEnvBaked(container)
+	// install lacks the baked PLAYWRIGHT_BROWSERS_PATH or chromium's trust in the CA.
+	needRebuild := len(added) > 0 || !playwrightEnvBaked(container) || !chromiumTrustsCA(container)
 	if needRebuild {
 		fmt.Fprintf(w, "Baking chromium and Xvfb into the PHP %s image...\n", version)
 		if err := podman.RebuildFPMImageTo(version, false, w); err != nil {
@@ -356,6 +372,9 @@ func newPestBrowserRemoveCmd() *cobra.Command {
 			"with other PHP versions); delete it manually to reclaim disk.",
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
+			if err := nativePestBrowserRefusal(); err != nil {
+				return err
+			}
 			version, err := phpExtVersion(args)
 			if err != nil {
 				return err
@@ -413,6 +432,9 @@ func newPestBrowserDoctorCmd() *cobra.Command {
 		Short: "Diagnose the Pest browser testing setup for a PHP version",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
+			if err := nativePestBrowserRefusal(); err != nil {
+				return err
+			}
 			version, err := phpExtVersion(args)
 			if err != nil {
 				return err
@@ -459,6 +481,10 @@ func doctorPestBrowser(version string, w io.Writer) error {
 	chromiumOK := podman.Cmd("exec", container, "chromium", "--version").Run() == nil
 	check(chromiumOK, "chromium present in the container", "lerd pest:browser install")
 
+	// The system store alone passes curl and PHP while chromium still refuses
+	// every .test certificate, so a secured site's Vite assets never load.
+	check(chromiumOK && chromiumTrustsCA(container), "chromium trusts lerd's certificate authority", "lerd pest:browser install")
+
 	xvfbOK := podman.Cmd("exec", container, "sh", "-c", "command -v xvfb-run >/dev/null").Run() == nil
 	check(xvfbOK, "Xvfb present for headed runs", "lerd pest:browser install")
 
@@ -466,7 +492,7 @@ func doctorPestBrowser(version string, w io.Writer) error {
 	check(playwrightOK, "playwright npm package installed", "lerd npm install playwright")
 
 	shimOK := podman.Cmd("exec", container, "sh", "-c",
-		`fs=$(find "${PLAYWRIGHT_BROWSERS_PATH:-`+pestBrowserCachePath+`}" -type f \( -name chrome-headless-shell -o -name headless_shell -o -name chrome \) 2>/dev/null); [ -n "$fs" ] || exit 1; for b in $fs; do head -1 "$b" | grep -q '#!/bin/sh' || exit 1; done`).Run() == nil
+		`fs=$(find "${PLAYWRIGHT_BROWSERS_PATH:-`+pestBrowserCachePath+`}" -type f \( -name chrome-headless-shell -o -name headless_shell -o -name chrome \) 2>/dev/null); [ -n "$fs" ] || exit 1; for b in $fs; do head -1 "$b" | grep -q '#!/bin/sh' && grep -q host-resolver-rules "$b" || exit 1; done`).Run() == nil
 	check(shimOK, "Playwright browser shimmed to musl chromium", "lerd pest:browser install")
 
 	// The checks above can pass while `lerd test` still fails: pest-plugin-browser
@@ -523,6 +549,9 @@ func watchPlaywrightBoot(ctx context.Context, cmd *exec.Cmd) (bool, string) {
 	cmd.Stderr = w
 
 	if err := cmd.Start(); err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return false, bootTimeoutMessage("")
+		}
 		return false, err.Error()
 	}
 
@@ -537,17 +566,21 @@ func watchPlaywrightBoot(ctx context.Context, cmd *exec.Cmd) (bool, string) {
 	case <-exited:
 		out := w.output()
 		if ctx.Err() == context.DeadlineExceeded {
-			msg := fmt.Sprintf("timed out after %s waiting for the server to start", pestServerBootTimeout)
-			if out != "" {
-				msg += "\n" + out
-			}
-			return false, msg
+			return false, bootTimeoutMessage(out)
 		}
 		if out == "" {
 			out = "the server exited without output"
 		}
 		return false, out
 	}
+}
+
+func bootTimeoutMessage(out string) string {
+	msg := fmt.Sprintf("timed out after %s waiting for the server to start", pestServerBootTimeout)
+	if out != "" {
+		msg += "\n" + out
+	}
+	return msg
 }
 
 // readyWatcher accumulates a process's combined output and closes found the

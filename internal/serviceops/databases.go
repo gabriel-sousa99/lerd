@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
-	"github.com/gabriel-sousa99/lerd/internal/podman"
 )
 
 // introspectTimeout caps a single list-databases exec so a wedged engine can't
@@ -473,13 +472,15 @@ func ImportDatabase(service, database string, r io.Reader, opt ImportOptions) (I
 			return ImportReport{}, err
 		}
 	}
+	if err := wakeForData(service); err != nil {
+		return ImportReport{}, err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), dumpRestoreTimeout)
 	defer cancel()
 	// Same runtime resolution the export side uses: an engine whose own image
 	// ships no client tooling declares the image its commands run in, and an
 	// import that ignored it would exec a binary that is not there.
 	image, env := actionRuntime(spec, act)
-	args := entityCommandArgs(service, image, env, shellCmd, true)
 	src, err := DumpReader(r)
 	if err != nil {
 		return ImportReport{}, err
@@ -491,7 +492,7 @@ func ImportDatabase(service, database string, r io.Reader, opt ImportOptions) (I
 			Service: service, Family: config.FamilyOfName(service), Database: database, Extensions: DeclaredExtensions(service),
 		}, src)
 	}
-	cmd := podman.CmdContext(ctx, args...)
+	cmd := entityCmd(ctx, service, image, env, shellCmd, true)
 	cmd.Stdin = src
 	out, err := cmd.CombinedOutput()
 	if err != nil {

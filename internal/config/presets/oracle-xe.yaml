@@ -1,4 +1,5 @@
 name: oracle-xe
+label: Oracle XE
 default: true
 # Oracle XE 21c bumps via gvenzl/oracle-xe — we follow the patch line so existing
 # installs upgrade in-place, but pin the major (21) since 23ai/free is a

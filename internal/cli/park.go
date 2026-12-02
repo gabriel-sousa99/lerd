@@ -151,6 +151,7 @@ func runPark(_ *cobra.Command, args []string) error {
 
 	feedback.Begin()
 	feedback.Line("parking " + feedback.Val(absDir))
+	warnWindowsDrive(absDir)
 
 	// Add to parked directories in global config
 	found := false
@@ -341,7 +342,7 @@ func RegisterProjectDeferred(projectDir string, cfg *config.GlobalConfig, defer_
 
 	warnMissingExtensions(projectDir, plan.Site.Name, plan.Site.PHPVersion, cfg)
 
-	res, err := linker.Apply(plan, policy, linker.Deps{}, linker.NopReporter{})
+	res, err := linker.Apply(plan, policy, parkDeps(), linker.NopReporter{})
 	if err != nil {
 		return out, err
 	}
@@ -354,12 +355,27 @@ func RegisterProjectDeferred(projectDir string, cfg *config.GlobalConfig, defer_
 	return out, nil
 }
 
+// warnReporter is quiet except for problems, which print above a progress bar.
+type warnReporter struct{ linker.NopReporter }
+
+func (warnReporter) Warn(format string, a ...any) { feedback.Warn(format, a...) }
+
+// parkDeps keeps builds and installs quiet, since `lerd park` draws a progress bar
+// their output would break.
+func parkDeps() linker.Deps {
+	return linker.Deps{
+		EnsureFPMQuadlet: func(v string) error { return ensureLinkPHP(v, io.Discard) },
+		EnsureNode:       func(s config.Site, _ linker.Reporter) error { return ensureSiteNode(s, warnReporter{}) },
+	}
+}
+
 // parkAdmits reports whether a directory looks enough like a PHP project to
 // register unattended: a framework lerd knows, a real document root, or a
 // composer.json / top-level PHP file.
 func parkAdmits(projectDir string) bool {
-	if _, ok := config.DetectFrameworkForDir(projectDir); ok {
-		return true
+	if name, ok := config.DetectFrameworkForDir(projectDir); ok {
+		// A dev server is a host command, which nothing unattended may start.
+		return frameworkDevServer(name, projectDir) == nil
 	}
 	if config.DetectPublicDir(projectDir) != "." {
 		return true
@@ -382,11 +398,12 @@ func ensureFPMQuadlet(phpVersion string) error {
 // podman or writes real state, so a test of the start/restart decision alone
 // would otherwise build a container storage tree to reach it.
 var (
-	writeFPMQuadlet = podman.WriteFPMQuadlet
+	writeFPMQuadlet = podman.WriteFPMQuadletDiff
 	buildFPMImageTo = podman.BuildFPMImageTo
 	ensureXdebugIni = podman.EnsureXdebugIni
 	startUnitFn     = podman.StartUnit
 	restartUnitFn   = podman.RestartUnit
+	ensureEnvDirFn  = ensureProvidedEnvDir
 )
 
 // ensureFPMQuadletTo is like ensureFPMQuadlet but writes build output to w.
@@ -403,7 +420,8 @@ func ensureFPMQuadletTo(phpVersion string, w io.Writer) error {
 
 	// Write the unit file first so the version is registered in lerd status even
 	// if the image build fails — lerd start will rebuild the image on the next run.
-	if err := writeFPMQuadlet(phpVersion); err != nil {
+	unitChanged, err := writeFPMQuadlet(phpVersion)
+	if err != nil {
 		return err
 	}
 
@@ -413,19 +431,23 @@ func ensureFPMQuadletTo(phpVersion string, w io.Writer) error {
 	}
 
 	_ = ensureXdebugIni(phpVersion)
+	// FPM mounts the provided-env dir, which a freshly booted Podman Machine
+	// does not have yet, and podman refuses a missing bind source.
+	ensureEnvDirFn()
 
 	// A start is a no-op on an already-active unit, so a version whose image was
 	// just rebuilt here (the deferred half of a php:ext / php:pkg change) would
 	// keep serving the old image while every status surface reported the new set.
-	if rebuilt {
+	// A rewritten unit (a new mount after an upgrade) needs the same bounce.
+	if rebuilt || unitChanged {
 		return restartUnitFn(unitName)
 	}
-	return startUnitFn(unitName)
+	return startUnit(unitName)
 }
 
-// fpmImageCurrentFn is a seam for the check that decides whether a version has
-// anything to build, and so whether it needs the loader.
-var fpmImageCurrentFn = podman.FPMImageCurrent
+// fpmWouldBuildFn is a seam for the check that decides whether a version has
+// anything to build, and so whether it needs the loader and a disclosure.
+var fpmWouldBuildFn = podman.FPMImageWouldBuild
 
 // fpmVersionsToEnsure lists the PHP versions install has to bring up: the
 // global default first, then the version of every site that is actually
@@ -455,10 +477,9 @@ func fpmVersionsToEnsure(defaultVersion string, sites []config.Site) []string {
 	return out
 }
 
-// ensuredFPMVersions is the set install builds images for: the default version
-// plus what registered sites run. Read from config rather than passed around so
-// the freshness check and the build cannot drift apart, which is what made
-// every install rebuild the versions it had just built.
+// ensuredFPMVersions is what install builds images for: the default version plus
+// what linked sites run, never an unlinked parked project. Read from config so
+// the freshness check and the build cannot drift apart.
 func ensuredFPMVersions() []string {
 	cfg, _ := config.LoadGlobal()
 	defaultPHP := ""
@@ -469,78 +490,14 @@ func ensuredFPMVersions() []string {
 	if reg, err := config.LoadSites(); err == nil && reg != nil {
 		sites = reg.Sites
 	}
-	return mergeVersions(fpmVersionsToEnsure(defaultPHP, sites), parkedFPMVersions(cfg))
-}
-
-// mergeVersions appends what is missing, keeping the first list's order so the
-// default version stays at the front of what the install announces.
-func mergeVersions(base, extra []string) []string {
-	seen := make(map[string]bool, len(base))
-	for _, v := range base {
-		seen[v] = true
-	}
-	for _, v := range extra {
-		if v != "" && !seen[v] {
-			seen[v] = true
-			base = append(base, v)
-		}
-	}
-	return base
-}
-
-// parkedFPMVersions is the PHP an install is about to need but cannot see in the
-// registry yet. The default parked directory ships in the config, so installing
-// on a machine that already holds projects there adopts them moments later
-// through the watcher, with no image built for whatever version they pin: the
-// first `lerd status` after "installation complete" then reported a missing
-// image for a version nothing had been asked to build, until self-heal caught up
-// minutes later.
-//
-// Resolve is the same read-only pass the watcher registers through, and the
-// admission checks are the ones RegisterProjectDeferred applies, so the version
-// built here is the version that will be registered rather than a second guess
-// at it. A project already in the registry resolves as not-registered under the
-// watcher policy and is skipped, which is correct: the registry branch above
-// already covers it.
-func parkedFPMVersions(cfg *config.GlobalConfig) []string {
-	if cfg == nil {
-		return nil
-	}
-	var out []string
-	seen := map[string]bool{}
-	policy := linker.WatcherPolicy()
-	for _, parked := range cfg.ParkedDirectories {
-		dir := expandHomePath(parked)
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			if !e.IsDir() {
-				continue
-			}
-			projectDir := filepath.Join(dir, e.Name())
-			if !parkAdmits(projectDir) {
-				continue
-			}
-			plan, err := linker.Resolve(projectDir, cfg, policy)
-			if err != nil || !plan.Registered() || plan.Mode != linker.ModeFPM {
-				continue
-			}
-			if v := plan.Site.PHPVersion; v != "" && !seen[v] {
-				seen[v] = true
-				out = append(out, v)
-			}
-		}
-	}
-	return out
+	return fpmVersionsToEnsure(defaultPHP, sites)
 }
 
 // fpmEnsurePlan splits versions into the ones with an image to build and the
 // ones already current, which have nothing to show.
 func fpmEnsurePlan(versions []string) (build, quiet []string) {
 	for _, v := range versions {
-		if fpmImageCurrentFn(v) {
+		if !fpmWouldBuildFn(v) {
 			quiet = append(quiet, v)
 			continue
 		}

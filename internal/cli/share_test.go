@@ -715,7 +715,7 @@ func TestStartHostProxy_rewritesHostHeader(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false)
+	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false, nil)
 	if err != nil {
 		t.Fatalf("startHostProxy: %v", err)
 	}
@@ -738,7 +738,7 @@ func TestStartHostProxy_setsForwardedHeaders(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false)
+	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false, nil)
 	if err != nil {
 		t.Fatalf("startHostProxy: %v", err)
 	}
@@ -755,6 +755,72 @@ func TestStartHostProxy_setsForwardedHeaders(t *testing.T) {
 	}
 }
 
+// Expose forwards to the proxy with Host set to the proxy's own address and
+// the public host in X-Forwarded-Host; the app and the body rewrite must see
+// the public host, not 127.0.0.1.
+func TestStartHostProxy_keepsTunnelForwardedHost(t *testing.T) {
+	var gotXFH string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotXFH = r.Header.Get("X-Forwarded-Host")
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<link href="https://mysite.test/app.css">`)
+	}))
+	defer backend.Close()
+
+	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false, nil)
+	if err != nil {
+		t.Fatalf("startHostProxy: %v", err)
+	}
+	defer stop()
+
+	req, _ := http.NewRequest("GET", fmt.Sprintf("http://127.0.0.1:%d/", port), nil)
+	req.Host = fmt.Sprintf("127.0.0.1:%d", port)
+	req.Header.Set("X-Forwarded-Host", "mysite.share.example.com")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if gotXFH != "mysite.share.example.com" {
+		t.Errorf("X-Forwarded-Host = %q, want %q", gotXFH, "mysite.share.example.com")
+	}
+	if want := `<link href="https://mysite.share.example.com/app.css">`; string(body) != want {
+		t.Errorf("body = %q, want %q", body, want)
+	}
+}
+
+// ngrok, cloudflared and the SSH tunnels pass a visitor's own X-Forwarded-Host
+// through, so a public Host must win over it or the app builds links for it.
+func TestStartHostProxy_ignoresSpoofedForwardedHost(t *testing.T) {
+	var gotXFH string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotXFH = r.Header.Get("X-Forwarded-Host")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false, nil)
+	if err != nil {
+		t.Fatalf("startHostProxy: %v", err)
+	}
+	defer stop()
+
+	req, _ := http.NewRequest("GET", fmt.Sprintf("http://127.0.0.1:%d/", port), nil)
+	req.Host = "abc.trycloudflare.com"
+	req.Header.Set("X-Forwarded-Host", "evil.example.com")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	if gotXFH != "abc.trycloudflare.com" {
+		t.Errorf("X-Forwarded-Host = %q, want %q", gotXFH, "abc.trycloudflare.com")
+	}
+}
+
 func TestStartHostProxy_rewritesLocationHeader(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Location", "http://mysite.test/dashboard")
@@ -762,7 +828,7 @@ func TestStartHostProxy_rewritesLocationHeader(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false)
+	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false, nil)
 	if err != nil {
 		t.Fatalf("startHostProxy: %v", err)
 	}
@@ -795,7 +861,7 @@ func TestStartHostProxy_rewritesLocationHeader_httpToHttps(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false)
+	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false, nil)
 	if err != nil {
 		t.Fatalf("startHostProxy: %v", err)
 	}
@@ -818,6 +884,38 @@ func TestStartHostProxy_rewritesLocationHeader_httpToHttps(t *testing.T) {
 	}
 }
 
+func TestStartHostProxy_rewritesEveryLinkHeader(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Link", `<https://mysite.test/@lerd-vite/a.woff2>; rel="preload"; as="font", <http://mysite.test/b.css>; rel="preload"; as="style"`)
+		w.Header().Add("Link", `<https://mysite.test/c.js>; rel="modulepreload"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false, nil)
+	if err != nil {
+		t.Fatalf("startHostProxy: %v", err)
+	}
+	defer stop()
+
+	req, _ := http.NewRequest("GET", fmt.Sprintf("http://127.0.0.1:%d/", port), nil)
+	req.Host = "share.example.com"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	want := []string{
+		`<https://share.example.com/@lerd-vite/a.woff2>; rel="preload"; as="font", <https://share.example.com/b.css>; rel="preload"; as="style"`,
+		`<https://share.example.com/c.js>; rel="modulepreload"`,
+	}
+	got := resp.Header.Values("Link")
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("Link = %q, want %q", got, want)
+	}
+}
+
 func TestStartHostProxy_rewritesHTMLBody(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -825,7 +923,7 @@ func TestStartHostProxy_rewritesHTMLBody(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false)
+	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false, nil)
 	if err != nil {
 		t.Fatalf("startHostProxy: %v", err)
 	}
@@ -851,7 +949,7 @@ func TestStartHostProxy_doesNotRewriteBinaryBody(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false)
+	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false, nil)
 	if err != nil {
 		t.Fatalf("startHostProxy: %v", err)
 	}
@@ -872,7 +970,7 @@ func TestStartHostProxy_listensOnLoopback(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false)
+	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false, nil)
 	if err != nil {
 		t.Fatalf("startHostProxy: %v", err)
 	}
@@ -894,7 +992,7 @@ func TestStartHostProxy_requestsIdentityEncoding(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false)
+	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false, nil)
 	if err != nil {
 		t.Fatalf("startHostProxy: %v", err)
 	}
@@ -925,7 +1023,7 @@ func TestStartHostProxy_rewritesGzippedHTMLBody(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false)
+	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false, nil)
 	if err != nil {
 		t.Fatalf("startHostProxy: %v", err)
 	}
@@ -956,7 +1054,7 @@ func TestStartHostProxy_rewritesEscapedURLsInJSONBody(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false)
+	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false, nil)
 	if err != nil {
 		t.Fatalf("startHostProxy: %v", err)
 	}
@@ -983,7 +1081,7 @@ func TestStartHostProxy_upgradesRewrittenBodyURLsToHTTPS(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false)
+	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false, nil)
 	if err != nil {
 		t.Fatalf("startHostProxy: %v", err)
 	}
@@ -1009,7 +1107,7 @@ func TestStartHostProxy_rewritesRedirectHeadersBesidesLocation(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false)
+	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false, nil)
 	if err != nil {
 		t.Fatalf("startHostProxy: %v", err)
 	}
@@ -1031,7 +1129,7 @@ func TestStartHostProxy_stopClosesListener(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false)
+	port, stop, err := startHostProxy("mysite.test", proxyPort(t, backend.URL), 0, false, nil)
 	if err != nil {
 		t.Fatalf("startHostProxy: %v", err)
 	}

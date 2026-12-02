@@ -21,6 +21,8 @@ import (
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/envfile"
+	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
+	"github.com/gabriel-sousa99/lerd/internal/node"
 	phpkg "github.com/gabriel-sousa99/lerd/internal/php"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 
@@ -77,6 +79,9 @@ const (
 	// workers the site no longer declares, a host action for the same reason the
 	// vhost fix is one: the units live outside the container.
 	FixStaleWorkers = "stale_workers_remove"
+	// FixWorkerEnv sets the .env value a listed worker is gated on and starts
+	// it, offered only when that value points at a service the site declares.
+	FixWorkerEnv = "worker_env_set"
 )
 
 // DoctorFixCommands maps each universal fix key to the shell command run in the
@@ -132,11 +137,9 @@ func RunForPath(ctx context.Context, path, fwName string) Response {
 	return runForPath(ctx, path, fwName, Options{})
 }
 
-// RunQuickForPath is RunForPath without the checks that shell into the site
-// container or read the timing snapshot, so `lerd doctor` can sweep every linked
-// site without turning into a minute-long command.
-func RunQuickForPath(ctx context.Context, path, fwName string) Response {
-	return runForPath(ctx, path, fwName, Options{Quick: true})
+// RunForPathWith is RunForPath honouring opts.
+func RunForPathWith(ctx context.Context, path, fwName string, opts Options) Response {
+	return runForPath(ctx, path, fwName, opts)
 }
 
 func runForPath(ctx context.Context, path, fwName string, opts Options) Response {
@@ -198,6 +201,24 @@ type Options struct {
 	// command checks, composer validate, the composer and npm audits) and the
 	// request-timing lookup, leaving the file-and-config ones.
 	Quick bool
+	// OnCheck, when set, receives each check as soon as it finishes, labelled,
+	// so a caller can show findings before the slowest container exec returns.
+	OnCheck func(Check)
+}
+
+// notifier wraps OnCheck so it sees each check labelled and is never called
+// from two check goroutines at once, and is a no-op when nobody asked.
+func (o Options) notifier() func(Check) {
+	if o.OnCheck == nil {
+		return func(Check) {}
+	}
+	var mu sync.Mutex
+	return func(c Check) {
+		labelCheck(&c)
+		mu.Lock()
+		defer mu.Unlock()
+		o.OnCheck(c)
+	}
 }
 
 // Run builds the doctor report for the project at path using fw to drive both
@@ -210,14 +231,19 @@ func Run(ctx context.Context, path string, fw *config.Framework) Response {
 // RunWith is Run honouring opts, so a caller can ask for the cheap checks only.
 func RunWith(ctx context.Context, path string, fw *config.Framework, opts Options) Response {
 	resp := Response{Checks: []Check{}}
-	if c, ok := checkProjectConfig(path, fw); ok {
+	notify := opts.notifier()
+	add := func(c Check) {
 		resp.add(c)
+		notify(c)
+	}
+	if c, ok := checkProjectConfig(path, fw); ok {
+		add(c)
 	}
 	envFile, envFormat, exampleFile := envSetup(fw, path)
 	envPath := filepath.Join(path, envFile)
 
 	if c, ok := checkRequiredServices(path, fw); ok {
-		resp.add(c)
+		add(c)
 	}
 	if hasEnvConfig(fw) {
 		// The file that has to exist is the one lerd writes, not whichever one it
@@ -226,10 +252,10 @@ func RunWith(ctx context.Context, path string, fw *config.Framework, opts Option
 		// present would hide the missing one lerd and drush both need.
 		writeFile, _ := fw.Env.ResolveWrite(path)
 		if c, ok := checkEnvPresent(path, writeFile, fwExampleFile(fw), writeFile == fw.Env.AppFile); ok {
-			resp.add(c)
+			add(c)
 		}
 		if c, ok := checkServiceWiring(path, envFile, fw); ok {
-			resp.add(c)
+			add(c)
 		}
 	}
 	// The env drift and app-key checks parse the file as dotenv, so skip them for
@@ -239,33 +265,44 @@ func RunWith(ctx context.Context, path string, fw *config.Framework, opts Option
 	// format it declares them, so a project configured through a PHP settings
 	// file is checked like any other.
 	if c, ok := checkSQLiteDatabase(path, envPath, envFormat, fw); ok {
-		resp.add(c)
+		add(c)
 		dbBroken = c.Status == StatusFail
 	}
 	// The app-key and drift checks parse the file as dotenv (one diffs it against
 	// a committed example), so they stay for the frameworks that keep one.
 	if c, ok := checkEnvDuplicates(path, envFile, envFormat); ok {
-		resp.add(c)
+		add(c)
 	}
 	// Whether the site's database exists is answered through the framework
 	// declaration, so it is asked of every format, not only dotenv.
 	if c, ok := checkServerDatabase(path); ok {
-		resp.add(c)
+		add(c)
 		dbBroken = dbBroken || c.Status == StatusFail
 	}
 	// Same shape one layer over: the service preset names the env key holding
 	// the entity a site owns, so this is asked of every format too.
 	if c, ok := checkServerBucket(path); ok {
-		resp.add(c)
+		add(c)
 	}
 	if envFormat == "dotenv" {
 		if c, ok := checkAppKey(envPath, fw); ok {
-			resp.add(c)
+			add(c)
 		}
 		if c, ok := checkEnvDrift(path, envPath, filepath.Join(path, exampleFile)); ok {
-			resp.add(c)
+			add(c)
 		}
 	}
+
+	// The root request can take seconds on a cold app, so it starts now and
+	// overlaps the container-exec checks below rather than queueing behind them.
+	var webTasks []func() (Check, bool)
+	if !opts.Quick {
+		webTasks = []func() (Check, bool){
+			func() (Check, bool) { return checkHTTPResponse(path) },
+			func() (Check, bool) { return checkSlowRoutes(path) },
+		}
+	}
+	webChecks := startChecks(webTasks, notify)
 
 	// The framework command checks and the composer/node dependency + audit checks
 	// each block on an independent container-exec timeout. Run them concurrently
@@ -288,30 +325,34 @@ func RunWith(ctx context.Context, path string, fw *config.Framework, opts Option
 		tasks = append(tasks, func() (Check, bool) { return runDeclaredCheck(ctx, path, envPath, envFormat, spec) })
 	}
 	tasks = append(tasks, dependencyCheckTasks(ctx, path, fw, opts)...)
-	for _, c := range runChecksConcurrently(tasks) {
+	for _, c := range startChecks(tasks, notify)() {
 		resp.add(c)
 	}
 	if c, ok := checkPHPVersion(path, fw); ok {
-		resp.add(c)
+		add(c)
 	}
 	if cs, ok := checkNativeRuntime(path); ok {
 		for _, c := range cs {
-			resp.add(c)
+			add(c)
 		}
+	}
+	if c, ok := checkDevServerPort(path, fw); ok {
+		add(c)
 	}
 	if c, ok := checkVhost(path); ok {
-		resp.add(c)
+		add(c)
 	}
 	if c, ok := checkStaleWorkers(path, fw); ok {
-		resp.add(c)
+		add(c)
 	}
-	if !opts.Quick {
-		if c, ok := checkHTTPResponse(path); ok {
-			resp.add(c)
-		}
-		if c, ok := checkSlowRoutes(path); ok {
-			resp.add(c)
-		}
+	if c, ok := checkWorkerEnv(path, fw); ok {
+		add(c)
+	}
+	if c, ok := checkProtectedPath(path); ok {
+		add(c)
+	}
+	for _, c := range webChecks() {
+		resp.add(c)
 	}
 	applyLabels(&resp)
 	return resp
@@ -417,11 +458,25 @@ func StoppedDeclaredServices(path string, fw *config.Framework) []string {
 		if !serviceInstalledFn(name) {
 			continue
 		}
-		if status, _ := unitStatusFn("lerd-" + name); status != "active" {
+		if serviceDown(name) {
 			stopped = append(stopped, name)
 		}
 	}
 	return stopped
+}
+
+// idleAsleepFn is the seam serviceDown asks whether idle-suspend holds a
+// service asleep.
+var idleAsleepFn = config.ServiceIsIdleSuspended
+
+// serviceDown reports a declared service that is not running and will not come
+// back on its own. One idle-suspend put to sleep is healthy: the site's next
+// request wakes it.
+func serviceDown(name string) bool {
+	if status, _ := unitStatusFn("lerd-" + name); status == "active" {
+		return false
+	}
+	return !idleAsleepFn(name)
 }
 
 // checkRequiredServices reports the services a site declares that are absent or
@@ -439,7 +494,7 @@ func checkRequiredServices(path string, fw *config.Framework) (Check, bool) {
 			missing = append(missing, name)
 			continue
 		}
-		if status, _ := unitStatusFn("lerd-" + name); status != "active" {
+		if serviceDown(name) {
 			stopped = append(stopped, name)
 		}
 	}
@@ -548,8 +603,10 @@ var universalLabels = map[string]string{
 	"node_audit":        "Node Audit",
 	"php_version":       "PHP Version",
 	"vhost":             "Nginx Vhost",
+	"dev_server_port":   "Dev Server Port",
 	"slow_routes":       "Response Time",
 	"stale_workers":     "Worker Units",
+	"worker_env":        "Worker Env",
 }
 
 // humanize turns a snake_case check name into a Title Case fallback label.
@@ -567,14 +624,18 @@ func humanize(name string) string {
 // universal label table and falling back to a humanized name.
 func applyLabels(resp *Response) {
 	for i := range resp.Checks {
-		if resp.Checks[i].Label != "" {
-			continue
-		}
-		if l, ok := universalLabels[resp.Checks[i].Name]; ok {
-			resp.Checks[i].Label = l
-		} else {
-			resp.Checks[i].Label = humanize(resp.Checks[i].Name)
-		}
+		labelCheck(&resp.Checks[i])
+	}
+}
+
+func labelCheck(c *Check) {
+	if c.Label != "" {
+		return
+	}
+	if l, ok := universalLabels[c.Name]; ok {
+		c.Label = l
+	} else {
+		c.Label = humanize(c.Name)
 	}
 }
 
@@ -1045,10 +1106,10 @@ func checkCommand(ctx context.Context, path string, spec config.DoctorCheck) Che
 // an unbounded number of concurrent podman execs.
 const maxDoctorConcurrency = 6
 
-// runChecksConcurrently runs each task in its own goroutine, bounded by
-// maxDoctorConcurrency, and returns the checks that fired in the original task
-// order, so independent container-exec checks no longer add up their timeouts.
-func runChecksConcurrently(tasks []func() (Check, bool)) []Check {
+// startChecks runs the tasks concurrently, bounded by maxDoctorConcurrency, and
+// hands each fired check to notify as it lands. The returned func waits for the
+// rest and returns them in task order.
+func startChecks(tasks []func() (Check, bool), notify func(Check)) func() []Check {
 	results := make([]struct {
 		c  Check
 		ok bool
@@ -1062,16 +1123,21 @@ func runChecksConcurrently(tasks []func() (Check, bool)) []Check {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			results[i].c, results[i].ok = t()
+			if results[i].ok {
+				notify(results[i].c)
+			}
 		}(i, t)
 	}
-	wg.Wait()
-	var out []Check
-	for _, r := range results {
-		if r.ok {
-			out = append(out, r.c)
+	return func() []Check {
+		wg.Wait()
+		var out []Check
+		for _, r := range results {
+			if r.ok {
+				out = append(out, r.c)
+			}
 		}
+		return out
 	}
-	return out
 }
 
 // dependencyCheckTasks builds the universal package-manager checks (composer and
@@ -1214,9 +1280,13 @@ func checkNodeDeps(path string) Check {
 	return Check{Name: "node_deps", Status: StatusWarn, Detail: "No lockfile is committed, installs won't be reproducible."}
 }
 
-// checkNodeAudit warns when `npm audit` reports vulnerabilities. Network- and
-// lock-dependent, so it degrades to "unknown" when it can't run.
+// checkNodeAudit warns when `npm audit`, or bun's on a bun project, reports
+// vulnerabilities. Network- and lock-dependent, so it degrades to "unknown"
+// when it can't run.
 func checkNodeAudit(ctx context.Context, path string) Check {
+	if a := nodeAuditorFor(path); a.tool != "" {
+		return checkManagerAudit(ctx, path, a)
+	}
 	cctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 	out, exit, err := runCapture(cctx, path, "npm audit --json")
@@ -1231,6 +1301,175 @@ func checkNodeAudit(ctx context.Context, path string) Check {
 		return Check{Name: "node_audit", Status: StatusWarn, Detail: fmt.Sprintf("%d known vulnerabilit%s in node packages, run npm audit fix.", n, Plural(n, "y", "ies")), Fix: FixNpmAuditFix}
 	}
 	return Check{Name: "node_audit", Status: StatusOK}
+}
+
+// nodeAuditor is how a package manager other than npm audits a project: npm
+// audit needs a package-lock.json the others never write. None of them has an
+// audit fix lerd can run, so a finding names the update command instead.
+type nodeAuditor struct {
+	tool, args, update string
+	parse              func(output string, exit int) int
+}
+
+// nodeAuditorFor picks the manager lerd installs the project with, or a zero
+// auditor for npm. bun also honours js_runtime and a packageManager field.
+func nodeAuditorFor(path string) nodeAuditor {
+	if node.UsesBun(path) {
+		return nodeAuditor{"bun", "audit --json", "bun update", func(o string, _ int) int { return parseBunAudit(o) }}
+	}
+	switch node.PackageManager(path) {
+	case "pnpm":
+		return nodeAuditor{"pnpm", "audit --json", "pnpm update", parsePnpmAudit}
+	case "yarn":
+		if yarnBerry(path) {
+			return nodeAuditor{"yarn", "npm audit --all --recursive --json", "yarn up", parseYarnBerryAudit}
+		}
+		return nodeAuditor{"yarn", "audit --json", "yarn upgrade", parseYarnClassicAudit}
+	}
+	return nodeAuditor{}
+}
+
+// yarnBerry reports whether yarn.lock was written by yarn 2 or later, which
+// audits through `yarn npm audit` instead of yarn 1's `yarn audit`.
+func yarnBerry(path string) bool {
+	data, err := os.ReadFile(filepath.Join(path, "yarn.lock"))
+	return err == nil && strings.Contains(string(data), "__metadata:")
+}
+
+// lookJSBin and activeNode are indirected so tests can take the corepack route.
+var (
+	lookJSBin  = gitpkg.LookJSBin
+	activeNode = node.Active
+)
+
+// managerAuditCommand runs the manager's own binary when there is one, else
+// pnpm or yarn through corepack under the project's Node, the way lerd installs
+// those projects. bun is never served by corepack.
+func managerAuditCommand(a nodeAuditor, path string) (string, bool) {
+	if bin, ok := lookJSBin(a.tool); ok {
+		return "'" + strings.ReplaceAll(bin, "'", `'\''`) + "' " + a.args, true
+	}
+	mgr := activeNode()
+	if a.tool == "bun" || !mgr.Available() {
+		return "", false
+	}
+	version, _ := node.DetectVersion(path)
+	if version == "" {
+		version = "default"
+	}
+	return "COREPACK_ENABLE_DOWNLOAD_PROMPT=0 " + mgr.ExecPrefix(version) + " corepack " + a.tool + " " + a.args, true
+}
+
+func checkManagerAudit(ctx context.Context, path string, a nodeAuditor) Check {
+	command, ok := managerAuditCommand(a, path)
+	if !ok {
+		return Check{Name: "node_audit", Status: StatusUnknown, Detail: fmt.Sprintf("This project uses %s, which isn't installed, so its packages couldn't be audited.", a.tool)}
+	}
+	cctx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+	out, exit, err := runCapture(cctx, path, command)
+	if err != nil || exit < 0 {
+		return Check{Name: "node_audit", Status: StatusUnknown, Detail: fmt.Sprintf("Couldn't run %s audit, dependencies may not be installed or the network is unreachable.", a.tool)}
+	}
+	n := a.parse(out, exit)
+	if n < 0 {
+		return Check{Name: "node_audit", Status: StatusUnknown, Detail: fmt.Sprintf("Couldn't read %s audit output.", a.tool)}
+	}
+	if n > 0 {
+		return Check{Name: "node_audit", Status: StatusWarn, Detail: fmt.Sprintf("%d node package%s with known vulnerabilities, run %s.", n, Plural(n, "", "s"), a.update)}
+	}
+	return Check{Name: "node_audit", Status: StatusOK}
+}
+
+// parseBunAudit returns how many packages `bun audit --json` lists advisories
+// for, or -1 when there is no JSON, as when bun finds no lockfile.
+func parseBunAudit(output string) int {
+	start := strings.IndexByte(output, '{')
+	if start < 0 {
+		return -1
+	}
+	var parsed map[string][]json.RawMessage
+	if err := json.NewDecoder(strings.NewReader(output[start:])).Decode(&parsed); err != nil {
+		return -1
+	}
+	n := 0
+	for _, advisories := range parsed {
+		if len(advisories) > 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// parsePnpmAudit counts the packages pnpm's advisories name, or -1 when its
+// answer has no metadata block, which is how it reports an audit that never ran.
+func parsePnpmAudit(output string, _ int) int {
+	start := strings.IndexByte(output, '{')
+	if start < 0 {
+		return -1
+	}
+	var parsed struct {
+		Advisories map[string]struct {
+			Module string `json:"module_name"`
+		} `json:"advisories"`
+		Metadata json.RawMessage `json:"metadata"`
+	}
+	if err := json.NewDecoder(strings.NewReader(output[start:])).Decode(&parsed); err != nil || len(parsed.Metadata) == 0 {
+		return -1
+	}
+	pkgs := map[string]bool{}
+	for _, a := range parsed.Advisories {
+		pkgs[a.Module] = true
+	}
+	return len(pkgs)
+}
+
+// parseYarnClassicAudit counts the packages yarn 1's advisory lines name, or -1
+// when its closing summary line is missing and the audit did not finish.
+func parseYarnClassicAudit(output string, _ int) int {
+	pkgs := map[string]bool{}
+	summary := false
+	for _, line := range strings.Split(output, "\n") {
+		var ev struct {
+			Type string `json:"type"`
+			Data struct {
+				Advisory struct {
+					Module string `json:"module_name"`
+				} `json:"advisory"`
+			} `json:"data"`
+		}
+		if json.Unmarshal([]byte(strings.TrimSpace(line)), &ev) != nil {
+			continue
+		}
+		switch ev.Type {
+		case "auditAdvisory":
+			pkgs[ev.Data.Advisory.Module] = true
+		case "auditSummary":
+			summary = true
+		}
+	}
+	if !summary {
+		return -1
+	}
+	return len(pkgs)
+}
+
+// parseYarnBerryAudit counts the packages yarn 2+'s advisory lines name. It
+// prints nothing when clean, so an empty answer only counts after a clean exit.
+func parseYarnBerryAudit(output string, exit int) int {
+	pkgs := map[string]bool{}
+	for _, line := range strings.Split(output, "\n") {
+		var ev struct {
+			Value string `json:"value"`
+		}
+		if json.Unmarshal([]byte(strings.TrimSpace(line)), &ev) == nil && ev.Value != "" {
+			pkgs[ev.Value] = true
+		}
+	}
+	if len(pkgs) == 0 && exit != 0 {
+		return -1
+	}
+	return len(pkgs)
 }
 
 // parseNpmAudit returns the total vulnerability count in `npm audit --json`

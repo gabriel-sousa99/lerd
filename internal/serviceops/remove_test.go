@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -76,6 +77,18 @@ func mkTestDataDir(t *testing.T, name string, contents string) string {
 	return dir
 }
 
+// mkTestQuadlet installs a service the way lerd sees one: its quadlet on disk.
+func mkTestQuadlet(t *testing.T, name string) {
+	t.Helper()
+	if err := os.MkdirAll(config.QuadletDir(), 0o755); err != nil {
+		t.Fatalf("mkdir quadlet dir: %v", err)
+	}
+	path := filepath.Join(config.QuadletDir(), "lerd-"+name+".container")
+	if err := os.WriteFile(path, []byte("[Container]\n"), 0o644); err != nil {
+		t.Fatalf("write quadlet: %v", err)
+	}
+}
+
 // mkTestServiceFiles seeds a service's rendered preset files the way
 // MaterializeServiceFilesChanged would, hash sidecar included.
 func mkTestServiceFiles(t *testing.T, name string) string {
@@ -131,6 +144,7 @@ func TestRemoveService_WithData_RenamesAside(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", tmp)
 	t.Setenv("XDG_CONFIG_HOME", tmp)
 	stubPodmanRemove(t)
+	mkTestQuadlet(t, "mariadb")
 
 	dir := mkTestDataDir(t, "mariadb", "user-data")
 
@@ -168,6 +182,7 @@ func TestRemoveService_WithData_DeletesTuningOverride(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", tmp)
 	t.Setenv("XDG_CONFIG_HOME", tmp)
 	stubPodmanRemove(t)
+	mkTestQuadlet(t, "mariadb")
 
 	mkTestDataDir(t, "mariadb", "user-data")
 	// Seed a tuning override the way MaterializeServiceTuning would.
@@ -193,6 +208,7 @@ func TestRemoveService_WithoutData_KeepsTuningOverride(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", tmp)
 	t.Setenv("XDG_CONFIG_HOME", tmp)
 	stubPodmanRemove(t)
+	mkTestQuadlet(t, "mariadb")
 
 	mkTestDataDir(t, "mariadb", "user-data")
 	tuningPath := config.ServiceTuningFile("mariadb")
@@ -224,6 +240,7 @@ func TestRemoveService_ClearsRenderedPresetFiles(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", tmp)
 	t.Setenv("XDG_CONFIG_HOME", tmp)
 	stubPodmanRemove(t)
+	mkTestQuadlet(t, "pgadmin")
 
 	filesDir := mkTestServiceFiles(t, "pgadmin")
 
@@ -344,11 +361,44 @@ func TestRemoveService_InactiveUnit_SkipsStop(t *testing.T) {
 	}
 }
 
+// Nothing is stopped for a unit that isn't running, so nothing may say so.
+func TestRemoveService_NoStoppingEventWhenNothingRuns(t *testing.T) {
+	for _, tc := range []struct{ name, status string }{
+		{"inactive", "inactive"},
+		{"external", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			t.Setenv("XDG_DATA_HOME", tmp)
+			t.Setenv("XDG_CONFIG_HOME", tmp)
+			rec := stubPodmanRemove(t)
+			rec.currentStatus = tc.status
+			name := "redis"
+			if tc.name == "external" {
+				name = "dbngin80"
+				svc := &config.CustomService{Name: name, Family: "mysql", External: &config.ExternalDB{Host: "host.containers.internal", Port: 3306, User: "root"}}
+				if err := config.SaveCustomService(svc); err != nil {
+					t.Fatalf("save external service: %v", err)
+				}
+			}
+
+			var phases []string
+			if err := RemoveService(name, RemoveOptions{}, func(e PhaseEvent) { phases = append(phases, e.Phase) }); err != nil {
+				t.Fatalf("RemoveService: %v", err)
+			}
+			if slices.Contains(phases, "stopping_unit") {
+				t.Errorf("stopping_unit emitted with nothing running: %v", phases)
+			}
+		})
+	}
+}
+
 func TestRemoveService_PhaseOrder(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", tmp)
 	t.Setenv("XDG_CONFIG_HOME", tmp)
 	stubPodmanRemove(t)
+	mkTestQuadlet(t, "mariadb")
 	mkTestDataDir(t, "mariadb", "x")
 
 	var events []PhaseEvent
@@ -506,5 +556,31 @@ func TestRemoveService_KeepsSharedStorePreset(t *testing.T) {
 	}
 	if _, err := os.Stat(cachePath); err != nil {
 		t.Error("a store preset still used by another service must not be pruned")
+	}
+}
+
+// A reinstall removes the service and puts it straight back, so the cached
+// store preset it is about to reinstall from must survive the remove. Pruned,
+// the install step finds nothing local and goes to the network, and a preset the
+// store does not serve, one still in review or published only to a newer schema,
+// leaves the user with no service at all.
+func TestRemoveService_KeepStorePresetSurvivesForReinstall(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	stubPodmanRemove(t)
+
+	if err := config.SaveCustomService(&config.CustomService{Name: "solr", Image: "docker.io/library/solr:9", Preset: "solr"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveStorePreset("solr", []byte("name: solr\nimage: docker.io/library/solr:9\n")); err != nil {
+		t.Fatal(err)
+	}
+	cachePath := filepath.Join(config.StorePresetsDir(), "solr.yaml")
+
+	if err := RemoveService("solr", RemoveOptions{KeepStorePreset: true}, func(PhaseEvent) {}); err != nil {
+		t.Fatalf("RemoveService: %v", err)
+	}
+	if _, err := os.Stat(cachePath); err != nil {
+		t.Error("a reinstall's remove must leave the cached preset it reinstalls from in place")
 	}
 }

@@ -29,6 +29,17 @@ describe('dashboard store', () => {
     open.mockRestore();
   });
 
+  it('keeps a sleeping service in the sidebar, since opening it wakes it', async () => {
+    const { services } = await import('./services');
+    const { dashboardServices } = await import('./dashboard');
+    const pma = { name: 'phpmyadmin', site_count: 0, dashboard: '/_svc/phpmyadmin/' };
+    services.set([
+      { ...pma, status: 'inactive', idle_suspended: true },
+      { ...pma, name: 'pgadmin', status: 'inactive' }
+    ]);
+    expect(get(dashboardServices).map((s) => s.name)).toEqual(['phpmyadmin']);
+  });
+
   it('user external dashboard still opens in a new tab and is not embedded', async () => {
     const { services } = await import('./services');
     const { openDashboard, dashboardOpen, dashboardServices } = await import('./dashboard');
@@ -102,5 +113,151 @@ describe('dashboard store', () => {
     openMailpitMessage('id/with spaces');
     const cur = get(dashboardOpen);
     expect(cur?.extraPath).toBe('/view/id%2Fwith%20spaces');
+  });
+
+  it('opens an admin on the engine it was opened from, not the first one it finds', async () => {
+    const { services } = await import('./services');
+    const { openAdminForEngine } = await import('./dashboard');
+
+    services.set([
+      { name: 'postgres', status: 'active', site_count: 0, is_database: true },
+      {
+        name: 'adminer',
+        status: 'active',
+        site_count: 0,
+        dashboard: 'http://localhost:8081',
+        preset: 'adminer',
+        admin_for: ['mysql', 'postgres']
+      }
+    ]);
+
+    await openAdminForEngine('postgres');
+    expect(location.hash).toBe('#service/adminer/on/postgres');
+  });
+
+  it('rehydrates an engine-scoped admin deep-link from the hash', async () => {
+    const { services } = await import('./services');
+    const { initDashboardRoute, dashboardOpen } = await import('./dashboard');
+
+    services.set([
+      { name: 'postgres', status: 'active', site_count: 0, is_database: true },
+      {
+        name: 'adminer',
+        status: 'active',
+        site_count: 0,
+        dashboard: 'http://localhost:8081',
+        preset: 'adminer',
+        admin_for: ['mysql', 'postgres']
+      }
+    ]);
+    location.hash = 'service/adminer/on/postgres';
+    initDashboardRoute();
+
+    expect(get(dashboardOpen)?.extraPath).toBe('?lerd_server=lerd-postgres');
+  });
+
+  it('carries the engine alongside the database when both are known', async () => {
+    const { services } = await import('./services');
+    const { openDatabaseAdmin, dashboardOpen, initDashboardRoute } = await import('./dashboard');
+
+    services.set([
+      { name: 'postgres', status: 'active', site_count: 0, is_database: true },
+      {
+        name: 'adminer',
+        status: 'active',
+        site_count: 0,
+        dashboard: 'http://localhost:8081',
+        preset: 'adminer',
+        admin_for: ['mysql', 'postgres']
+      }
+    ]);
+
+    await openDatabaseAdmin('postgres', 'dating');
+    expect(location.hash).toBe('#service/adminer/on/postgres/dating');
+    initDashboardRoute();
+    expect(get(dashboardOpen)?.extraPath).toBe('?lerd_server=lerd-postgres&db=dating');
+  });
+
+  it('opens one entity at the address its preset declares', async () => {
+    const { services } = await import('./services');
+    const { entities } = await import('./entities');
+    const { openEntityInDashboard, dashboardOpen } = await import('./dashboard');
+
+    const rustfs = {
+      name: 'rustfs',
+      status: 'active' as const,
+      site_count: 0,
+      dashboard: '/rustfs/console/'
+    };
+    services.set([rustfs]);
+    entities.set({
+      rustfs: [
+        {
+          kind: 'buckets',
+          columns: [],
+          actions: [],
+          rows: [],
+          dashboard_link: 'browser/?bucket={{name}}'
+        }
+      ]
+    });
+
+    await openEntityInDashboard(rustfs, 'buckets', 'my bucket');
+    expect(get(dashboardOpen)?.extraPath).toBe('browser/?bucket=my%20bucket');
+    expect(location.hash).toBe('#service/rustfs/entity/buckets/my%20bucket');
+  });
+
+  it('rehydrates an entity deep-link from the hash', async () => {
+    const { services } = await import('./services');
+    const { entities } = await import('./entities');
+    const { initDashboardRoute, dashboardOpen } = await import('./dashboard');
+
+    services.set([{ name: 'rustfs', status: 'active', site_count: 0, dashboard: '/rustfs/console/' }]);
+    entities.set({
+      rustfs: [
+        { kind: 'buckets', columns: [], actions: [], rows: [], dashboard_link: 'browser/?bucket={{name}}' }
+      ]
+    });
+    location.hash = 'service/rustfs/entity/buckets/astrolov';
+    initDashboardRoute();
+
+    expect(get(dashboardOpen)?.extraPath).toBe('browser/?bucket=astrolov');
+  });
+
+  // A service whose dashboard has no address per entity offers no such link, and
+  // the card shows no button.
+  it('opens nothing when the entity has no declared address', async () => {
+    const { services } = await import('./services');
+    const { entities } = await import('./entities');
+    const { openEntityInDashboard, dashboardOpen } = await import('./dashboard');
+
+    const svc = { name: 'redis', status: 'active' as const, site_count: 0, dashboard: '/_svc/redis/' };
+    services.set([svc]);
+    entities.set({ redis: [{ kind: 'keys', columns: [], actions: [], rows: [] }] });
+    dashboardOpen.set(null);
+
+    await openEntityInDashboard(svc, 'keys', 'session');
+    expect(get(dashboardOpen)).toBeNull();
+  });
+});
+
+describe('keepServiceAwake', () => {
+  it('pings at once and every interval until stopped', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL) => new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const { keepServiceAwake, KEEP_AWAKE_MS } = await import('./dashboard');
+
+    const stop = keepServiceAwake('mailpit');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toContain('/api/dashboard/keepalive?name=mailpit');
+    vi.advanceTimersByTime(KEEP_AWAKE_MS * 2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    stop();
+    vi.advanceTimersByTime(KEEP_AWAKE_MS * 3);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
   });
 });
