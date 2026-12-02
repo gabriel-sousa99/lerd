@@ -89,7 +89,7 @@ def main():
                         'library/php', f'{upstream_tag}-fpm-alpine', arch)
 
     def our_ids(version, arch):
-        repo = 'lerd-env/lerd-php' + version.replace('.', '') + '-fpm-base'
+        repo = 'gabriel-sousa99/lerd-php' + version.replace('.', '') + '-fpm-base'
         return diff_ids('ghcr.io', f'https://ghcr.io/token?scope=repository:{repo}:pull',
                         repo, f'{tag}-{arch}', arch)
 

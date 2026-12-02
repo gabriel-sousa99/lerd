@@ -276,6 +276,11 @@ func TestForwarderPortFree_FreePortReturnsTrue(t *testing.T) {
 }
 
 func TestForwarderPortFree_IPv6HostBracketedCorrectly(t *testing.T) {
+	l, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback is unavailable: %v", err)
+	}
+	_ = l.Close()
 	// net.JoinHostPort must bracket the IPv6 host; without it the
 	// ListenPacket call would fail to parse the address and we'd
 	// report "taken" for an actually-free port.

@@ -157,6 +157,7 @@ func TestStageHunk_keepsTheMode(t *testing.T) {
 // The editor shows a CRLF file's lines without their \r.
 func TestStageHunk_crlf(t *testing.T) {
 	dir := commitFixture(t)
+	gitRun(t, dir, "config", "core.autocrlf", "false")
 	write(t, filepath.Join(dir, "a"), "1\r\n2\r\n")
 	gitRun(t, dir, "commit", "-q", "-am", "crlf")
 	write(t, filepath.Join(dir, "a"), "one\r\n2\r\n")

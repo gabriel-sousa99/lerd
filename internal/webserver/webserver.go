@@ -11,6 +11,8 @@ import (
 
 // Backend is a web server lerd can serve sites through.
 type Backend interface {
+	ApplyProxy(opts ProxyVhostOptions) error
+	ApplyFullstackProxy(spec ProxyVhostSpec) error
 	// ApplySite writes what serves the site's own domain in its current kind
 	// and scheme.
 	ApplySite(site config.Site) error
@@ -75,7 +77,24 @@ const WakeHoldPath = nginx.WakeHoldPath
 // reload; whoever starts it next reads the config already written.
 var ErrNotRunning = nginx.ErrNotRunning
 
+type (
+	ProxyVhostOptions = nginx.ProxyVhostOptions
+	ProxyVhostSpec    = nginx.ProxyVhostSpec
+	ProxyRouteSpec    = nginx.ProxyRouteSpec
+	ProxyTarget       = nginx.ProxyTarget
+)
+
+func ApplyProxy(opts ProxyVhostOptions) error       { return current.ApplyProxy(opts) }
+func ApplyFullstackProxy(spec ProxyVhostSpec) error { return current.ApplyFullstackProxy(spec) }
+
 type nginxBackend struct{}
+
+func (nginxBackend) ApplyProxy(opts ProxyVhostOptions) error {
+	return nginx.GenerateProxyVhostWithOptions(opts)
+}
+func (nginxBackend) ApplyFullstackProxy(spec ProxyVhostSpec) error {
+	return nginx.GenerateFullstackProxyVhost(spec)
+}
 
 func (nginxBackend) ApplySite(site config.Site) error { return nginx.ApplySite(site) }
 func (nginxBackend) RemoveSite(domain string) error   { return nginx.RemoveVhost(domain) }

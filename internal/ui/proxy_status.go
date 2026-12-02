@@ -36,7 +36,7 @@ type proxyConfigResponse struct {
 }
 
 var proxyNginxRunning = func() bool {
-	running, err := podman.ContainerRunning("lerd-nginx")
+	running, err := podman.ContainerRunning(podman.WebServerUnit)
 	return err == nil && running
 }
 

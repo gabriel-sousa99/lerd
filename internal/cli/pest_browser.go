@@ -547,6 +547,8 @@ func watchPlaywrightBoot(ctx context.Context, cmd *exec.Cmd) (bool, string) {
 	w := &readyWatcher{found: make(chan struct{})}
 	cmd.Stdout = w
 	cmd.Stderr = w
+	// A killed launcher can leave its output pipe open in a child process.
+	cmd.WaitDelay = 2 * time.Second
 
 	if err := cmd.Start(); err != nil {
 		if ctx.Err() == context.DeadlineExceeded {

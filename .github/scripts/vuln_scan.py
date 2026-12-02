@@ -72,7 +72,7 @@ def main(scan_fn=scan, upgrades_fn=upgrades, released_fn=released):
         tag = recipe_tag(f.read())
     stale, table, failed = [], [], []
     for version in VERSIONS:
-        image = f'ghcr.io/lerd-env/lerd-php{version.replace(".", "")}-fpm-base:{tag}-amd64'
+        image = f'ghcr.io/gabriel-sousa99/lerd-php{version.replace(".", "")}-fpm-base:{tag}-amd64'
         # One image missing, as while a new recipe still publishes, must not
         # drop the rebuilds the others need.
         try:

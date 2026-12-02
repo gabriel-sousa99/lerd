@@ -17,7 +17,7 @@ func TestPHPImageShipsNewestPostgresClient(t *testing.T) {
 	if !strings.Contains(runtime, "for v in 18 17 16 15 14; do apk search -qe postgresql${v}-client") {
 		t.Error("PHP-FPM runtime stage must pick the newest postgresqlNN-client the index lists, 18 first")
 	}
-	if !strings.Contains(runtime, "apk add --no-cache postgresql${pg}-client") {
+	if !strings.Contains(runtime, `apk add --no-cache "postgresql${pg}-client"`) {
 		t.Error("PHP-FPM runtime stage must install the picked postgres client")
 	}
 }

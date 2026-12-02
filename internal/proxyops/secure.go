@@ -5,12 +5,12 @@ import (
 
 	"github.com/gabriel-sousa99/lerd/internal/certs"
 	"github.com/gabriel-sousa99/lerd/internal/config"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 // SetSecured flips the proxy's TLS state: issues/removes the certificate,
-// regenerates the vhost, persists the registry, and reloads nginx. Single
+// regenerates the vhost, persists the registry, and reloads webserver. Single
 // source of truth shared by CLI and UI.
 func SetSecured(p *config.Proxy, secured bool) error {
 	if secured {
@@ -40,7 +40,7 @@ func ApplyPause(p *config.Proxy) error {
 		return err
 	}
 	if p.Paused {
-		_ = nginx.RemoveVhost(p.PrimaryDomain())
+		_ = webserver.RemoveSite(p.PrimaryDomain())
 	} else {
 		if err := RegenerateProxyVhost(*p); err != nil {
 			return err
@@ -63,6 +63,6 @@ func StubForTests() {
 func UnstubForTests() {
 	secureCertFn = certs.SecureProxy
 	unsecureCertFn = certs.UnsecureProxy
-	nginxReloadFn = nginx.Reload
+	nginxReloadFn = webserver.Reload
 	restartUnitFn = podman.RestartUnit
 }

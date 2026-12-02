@@ -257,13 +257,13 @@ func TestBuildCustomExtRuntimeDeps_DedupsAcrossExts(t *testing.T) {
 	}
 }
 
-// amqp links librabbitmq, which the base image lacks, so `lerd php:ext add amqp`
+// amqp links librabbitmq, which the PHP 8.6 base image lacks, so a custom amqp build
 // must build and run without the user knowing to pass --apk-deps.
 func TestCustomExtBlocks_AmqpNeedsRabbitmqC(t *testing.T) {
-	if block := buildCustomExtBlock("8.4", []string{"amqp"}, nil); !strings.Contains(block, "rabbitmq-c-dev") {
+	if block := buildCustomExtBlock("8.6", []string{"amqp"}, nil); !strings.Contains(block, "rabbitmq-c-dev") {
 		t.Errorf("builder block must install rabbitmq-c-dev for amqp:\n%s", block)
 	}
-	if runtime := buildCustomExtRuntimeDeps("8.4", []string{"amqp"}, nil); !strings.Contains(runtime, "rabbitmq-c-dev") {
+	if runtime := buildCustomExtRuntimeDeps("8.6", []string{"amqp"}, nil); !strings.Contains(runtime, "rabbitmq-c-dev") {
 		t.Errorf("runtime block must install rabbitmq-c-dev for amqp, got: %q", runtime)
 	}
 }

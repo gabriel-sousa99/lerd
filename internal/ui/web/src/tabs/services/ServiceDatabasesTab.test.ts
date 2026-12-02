@@ -105,7 +105,7 @@ describe('ServiceDatabasesTab engine loading', () => {
   // databases endpoint: the request 404s and the console fills up for a tab the
   // viewer never asked for.
   it('asks for nothing when the service is not a database engine', async () => {
-    const fetchSpy = vi.fn(() => new Promise<Response>(() => {}));
+    const fetchSpy = vi.fn((_input: RequestInfo | URL) => new Promise<Response>(() => {}));
     vi.stubGlobal('fetch', fetchSpy);
     render(ServiceDatabasesTab, {
       props: { svc: { name: 'redis', status: 'active', site_count: 0, is_database: false } as Service }
@@ -116,7 +116,7 @@ describe('ServiceDatabasesTab engine loading', () => {
   });
 
   it('still loads the engine for a database service', async () => {
-    const fetchSpy = vi.fn(() => new Promise<Response>(() => {}));
+    const fetchSpy = vi.fn((_input: RequestInfo | URL) => new Promise<Response>(() => {}));
     vi.stubGlobal('fetch', fetchSpy);
     render(ServiceDatabasesTab, { props: { svc: svc() } });
     await Promise.resolve();
@@ -127,7 +127,7 @@ describe('ServiceDatabasesTab engine loading', () => {
   // A sleeping engine is woken by looking at it, not left behind a start hint,
   // and nothing asks it for databases before it is up.
   it('wakes a sleeping engine and waits for it instead of asking to start it', async () => {
-    const fetchSpy = vi.fn(() => new Promise<Response>(() => {}));
+    const fetchSpy = vi.fn((_input: RequestInfo | URL) => new Promise<Response>(() => {}));
     vi.stubGlobal('fetch', fetchSpy);
     const sleeping = { ...svc('inactive'), idle_suspended: true } as Service;
     const { getByText, queryByText } = render(ServiceDatabasesTab, { props: { svc: sleeping } });
@@ -140,7 +140,7 @@ describe('ServiceDatabasesTab engine loading', () => {
   });
 
   it('waits for a woken engine to be ready, not just its unit to be up', async () => {
-    const fetchSpy = vi.fn(() => new Promise<Response>(() => {}));
+    const fetchSpy = vi.fn((_input: RequestInfo | URL) => new Promise<Response>(() => {}));
     vi.stubGlobal('fetch', fetchSpy);
     const waking = { ...svc('active'), idle_suspended: true } as Service;
     render(ServiceDatabasesTab, { props: { svc: waking } });

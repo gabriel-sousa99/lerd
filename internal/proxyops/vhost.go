@@ -2,7 +2,7 @@ package proxyops
 
 import (
 	"github.com/gabriel-sousa99/lerd/internal/config"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 const defaultUpstreamHost = "host.containers.internal"
@@ -27,13 +27,13 @@ func RegenerateProxyVhost(p config.Proxy) error {
 		if err != nil {
 			return err
 		}
-		return nginx.GenerateFullstackProxyVhost(spec)
+		return webserver.ApplyFullstackProxy(spec)
 	}
 	legacyTimeout := 86400
 	if !p.Secured {
 		legacyTimeout = 0
 	}
-	return nginx.GenerateProxyVhostWithOptions(nginx.ProxyVhostOptions{
+	return webserver.ApplyProxy(webserver.ProxyVhostOptions{
 		Domains:        p.Domains,
 		UpstreamHost:   upstreamHost(p),
 		UpstreamPort:   p.UpstreamPort,

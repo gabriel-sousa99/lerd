@@ -19,9 +19,9 @@ func TestProfilerVhostFollowsTheRuntime(t *testing.T) {
 	if strings.Contains(native, "lerd-php84-fpm") {
 		t.Errorf("native vhost must not name the FPM container:\n%s", native)
 	}
-	// The bridge is the script SPX intercepts in front of, and its container
+	// The dedicated entry is the script SPX intercepts in front of, and its container
 	// path does not exist on a host running PHP natively.
-	if strings.Contains(native, "/usr/local/etc/lerd/dump-bridge.php") {
+	if strings.Contains(native, "/usr/local/etc/lerd/spx-entry.php") {
 		t.Errorf("native vhost must not use the image's asset path:\n%s", native)
 	}
 
@@ -35,7 +35,7 @@ func TestProfilerVhostFollowsTheRuntime(t *testing.T) {
 	if !strings.Contains(container, "lerd-php84-fpm") || !strings.Contains(container, "$fpm:9000") {
 		t.Errorf("container vhost should reach the FPM container:\n%s", container)
 	}
-	if !strings.Contains(container, "/usr/local/etc/lerd/dump-bridge.php") {
+	if !strings.Contains(container, "/usr/local/etc/lerd/spx-entry.php") {
 		t.Errorf("container vhost keeps the image's asset path:\n%s", container)
 	}
 }

@@ -3,8 +3,8 @@ package proxyops
 import (
 	"github.com/gabriel-sousa99/lerd/internal/certs"
 	"github.com/gabriel-sousa99/lerd/internal/config"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
 	"github.com/gabriel-sousa99/lerd/internal/reqstats"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 // Test hook.
@@ -20,7 +20,7 @@ func Remove(name string) error {
 	if p.Managed {
 		_ = RemoveManagedQuadlet(name)
 	}
-	_ = nginx.RemoveVhost(p.PrimaryDomain())
+	_ = webserver.RemoveSite(p.PrimaryDomain())
 	if p.Secured {
 		_ = unsecureCertFn(*p)
 	}

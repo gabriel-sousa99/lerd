@@ -7,7 +7,7 @@ import (
 
 	"github.com/gabriel-sousa99/lerd/internal/certs"
 	"github.com/gabriel-sousa99/lerd/internal/config"
-	"github.com/gabriel-sousa99/lerd/internal/nginx"
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 // AddOptions carries every parameter Add needs. Zero values are valid:
@@ -38,7 +38,7 @@ type AddOptions struct {
 // Test hooks — production wires to the real packages.
 var (
 	secureCertFn  = certs.SecureProxy
-	nginxReloadFn = nginx.Reload
+	nginxReloadFn = webserver.Reload
 )
 
 // Add creates a new proxy entry, writes the vhost (HTTPS by default), and

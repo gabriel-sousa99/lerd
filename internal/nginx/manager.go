@@ -1353,7 +1353,17 @@ func GenerateProxyVhostWithOptions(opts ProxyVhostOptions) error {
 		return err
 	}
 
-	return writeConfD(domain, rendered)
+	active, stale := domain, domain+"-ssl"
+	if opts.Secured {
+		active, stale = stale, active
+	}
+	if err := writeConfD(active, rendered); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(config.NginxConfD(), stale+".conf")); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("removing stale proxy vhost: %w", err)
+	}
+	return nil
 }
 
 // GenerateServiceProxyVhost writes the vhost that serves a service on its own
@@ -2483,7 +2493,7 @@ func RewriteNginxQuadlet() (changed bool, err error) {
 func profilerVhost(mode, defaultVersion, statePath, state string) string {
 	upstream := fmt.Sprintf(`set $fpm "lerd-php%s-fpm";
         fastcgi_pass $fpm:9000;`, phpShort(defaultVersion))
-	script := "/usr/local/etc/lerd/dump-bridge.php"
+	script := "/usr/local/etc/lerd/spx-entry.php"
 	if mode == config.PHPRuntimeNative {
 		// An unparseable version falls back to the container, the same way a
 		// site vhost does, so a bad value can never render port 0 and fail the
@@ -2491,7 +2501,7 @@ func profilerVhost(mode, defaultVersion, statePath, state string) string {
 		if port, err := nativephp.PortFor(defaultVersion); err == nil {
 			upstream = fmt.Sprintf(`set $fpm "%s";
         fastcgi_pass $fpm:%d;`, hostGateway, port)
-			script = config.DumpsBridgeFile()
+			script = config.SpxEntryFile()
 		}
 	}
 	return fmt.Sprintf(`server {

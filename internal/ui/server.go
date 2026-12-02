@@ -789,7 +789,7 @@ func openEditorAt(dir string) error {
 		editorCmd{"nova", []string{dir}},
 	)
 
-	if runtime.GOOS == "darwin" {
+	if platform.Current.Opener == "open" {
 		candidates = append(candidates,
 			editorCmd{"open", []string{"-a", "Visual Studio Code", dir}},
 			editorCmd{"open", []string{"-a", "Cursor", dir}},
@@ -804,7 +804,7 @@ func openEditorAt(dir string) error {
 		}
 		cmd := exec.Command(bin, e.args...)
 		cmd.Dir = dir
-		if runtime.GOOS != "darwin" {
+		if platform.Current.Opener != "open" {
 			cmd.Env = graphicalEnv()
 		}
 		if err := cmd.Start(); err != nil {

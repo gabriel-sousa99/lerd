@@ -79,11 +79,11 @@ func TestEnsureProfilerVhost_WritesVhost(t *testing.T) {
 			t.Errorf("profiler vhost missing %q in:\n%s", want, content)
 		}
 	}
-	// The bridge is both the script and the auto_prepend_file; unless the
-	// prepend is cleared for this vhost PHP compiles it twice and fatals on
-	// redeclaring its functions before SPX serves its UI.
-	if !strings.Contains(content, `fastcgi_param PHP_VALUE "auto_prepend_file=";`) {
-		t.Errorf("profiler vhost must clear auto_prepend_file (double-compile fatal) in:\n%s", content)
+	if !strings.Contains(content, "SCRIPT_FILENAME /usr/local/etc/lerd/spx-entry.php") {
+		t.Errorf("profiler vhost must use the dedicated SPX entry script:\n%s", content)
+	}
+	if strings.Contains(content, "PHP_VALUE") {
+		t.Errorf("profiler vhost must leave the FPM worker's prepend settings alone:\n%s", content)
 	}
 }
 

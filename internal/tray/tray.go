@@ -220,11 +220,9 @@ func handleDebugGuide(item *systray.MenuItem) {
 		// DEBUG.md is fork-only, and the fork's `main` still tracks upstream,
 		// so the branch has to be named explicitly or this 404s.
 		url := "https://github.com/gabriel-sousa99/lerd/blob/oracle-oci8-support/docs/DEBUG.md"
-		opener := "xdg-open"
-		if runtime.GOOS == "darwin" {
-			opener = "open"
+		if cmd := platform.OpenCommand(url); cmd != nil {
+			_ = cmd.Start()
 		}
-		_ = exec.Command(opener, url).Start()
 	}
 }
 

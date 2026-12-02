@@ -1,4 +1,4 @@
-import { render, fireEvent, waitFor } from '@testing-library/svelte';
+import { render, fireEvent, screen, waitFor } from '@testing-library/svelte';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import NodePage from './NodePage.svelte';
 import { status } from '$stores/status';
@@ -222,14 +222,13 @@ describe('NodePage update check', () => {
     nodeVersionStatuses.set([]);
   });
 
-  const check = (container: { getByRole(role: string, opts: { name: string }): HTMLElement }) => container.getByRole('button', { name: 'Check for updates' });
-
   it('says when a newer patch turned up', async () => {
     vi.mocked(checkNodeUpdates).mockResolvedValue({
       ok: true,
       versions: [{ major: '24', installed: '24.1.0', latest: '24.2.0', update_available: true }]
     });
-    await fireEvent.click(check(render(NodePage)));
+    render(NodePage);
+    await fireEvent.click(screen.getByRole('button', { name: 'Check for updates' }));
     await waitFor(() =>
       expect(notifyLocalInfo).toHaveBeenCalledWith('update_check', 'Node.js', 'An update is available')
     );
@@ -237,7 +236,8 @@ describe('NodePage update check', () => {
 
   it('says when every version is current', async () => {
     vi.mocked(checkNodeUpdates).mockResolvedValue({ ok: true, versions: [] });
-    await fireEvent.click(check(render(NodePage)));
+    render(NodePage);
+    await fireEvent.click(screen.getByRole('button', { name: 'Check for updates' }));
     await waitFor(() =>
       expect(notifyLocalInfo).toHaveBeenCalledWith('update_check', 'Node.js', 'Every Node version is on its newest patch')
     );
@@ -245,7 +245,8 @@ describe('NodePage update check', () => {
 
   it('does not call a failed check up to date', async () => {
     vi.mocked(checkNodeUpdates).mockResolvedValue({ ok: false });
-    await fireEvent.click(check(render(NodePage)));
+    render(NodePage);
+    await fireEvent.click(screen.getByRole('button', { name: 'Check for updates' }));
     await waitFor(() => expect(notifyLocalInfo).toHaveBeenCalledWith('update_check', 'Node.js', 'Check failed'));
   });
 
