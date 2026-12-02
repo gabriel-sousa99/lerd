@@ -174,16 +174,13 @@ func TestRefreshTriggersImmediatePoll(t *testing.T) {
 		return "lerd-nginx\trunning", nil
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	c.mu.Lock()
 	c.started = true
 	c.mu.Unlock()
 
 	// Use a very long interval so the timer doesn't fire during the test.
 	c.interval = 10 * time.Minute
-	go c.loop(ctx)
+	startLoop(t, c)
 	// Drain the initial poll that loop() does not perform (we call poll directly).
 
 	// Signal a refresh.
@@ -282,14 +279,11 @@ func TestConcurrentPollAndRead(t *testing.T) {
 		return "lerd-mysql\trunning", nil
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	c.mu.Lock()
 	c.started = true
 	c.mu.Unlock()
 	c.interval = 10 * time.Millisecond
-	go c.loop(ctx)
+	startLoop(t, c)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 50; i++ {
