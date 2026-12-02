@@ -7,6 +7,15 @@ Lerd uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [1.40.0-oracle.0] - 2026-12-02
+
+Esta versão da Oracle Edition integra a versão estável 1.39.3 e a branch principal do upstream até o commit `412dfed4`, posterior à prévia 1.40.0-beta.3.
+
+- Novos recursos incluem plugins, comandos de teste declarados pelo framework, projetos que usam servidores de desenvolvimento no host e workers próprios por worktree.
+- O fork mantém Oracle XE local e externo, Instant Client 21.18 com OCI8 em AMD64, proxy fullstack e domínios `*.localhost` por padrão.
+- A receita PHP seleciona o cliente PostgreSQL mais recente disponível na distribuição Alpine da imagem. A base legada do PHP 5.6 usa o pacote sem versão da Alpine 3.8.
+- A validação local cobriu FPM e OCI8 em PHP 5.6.40, 8.4.28 e 8.6.0. Uma consulta ao Oracle XE passou em PHP 8.4.28. AMQP, Memcached, Xdebug e SPX ficaram indisponíveis na imagem PHP 8.6 testada.
+
 ## [1.40.0-beta.3] - 2026-11-30
 
 A framework definition can now describe a project that is not PHP. A NestJS, Django, Rails or Rust app keeps its framework when linked, runs its own dev server on the host with its env wiring, workers, commands and doctor checks, moves to a free port when its own is taken, and sleeps and wakes with idle-suspend. `lerd new` can start a project from a starter, such as a Laravel app with Filament or one of the official React, Vue or Livewire kits, and `lerd test` runs whatever test runner the store declares for the project, with an MCP tool that does the same.

@@ -592,7 +592,9 @@ version_is_dev() {
 
 # True for a tag carrying a semver prerelease, so a beta rather than a stable.
 version_is_prerelease() {
-  [[ "$(version_tag "$1")" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z] ]]
+  local tag; tag="$(version_tag "$1")"
+  [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+-oracle\.[0-9]+$ ]] && return 1
+  [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z] ]]
 }
 
 # Guards an overwrite of a local development build. Prints a warning and asks

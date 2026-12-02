@@ -97,7 +97,7 @@ archives:
   - id: lerd-amd64
     ids: [lerd-amd64, lerd-tray-amd64]
     name_template: "lerd_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-    format: tar.gz
+    formats: [tar.gz]
     files:
       # lerd.exe is the Windows side of a WSL install (PATH shim + login agent),
       # built and signed by the release workflow before GoReleaser runs.
@@ -112,7 +112,7 @@ archives:
   - id: lerd-arm64
     ids: [lerd-arm64]
     name_template: "lerd_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-    format: tar.gz
+    formats: [tar.gz]
     files:
       - src: dist-windows/arm64/lerd.exe
         strip_parent: true
@@ -125,7 +125,7 @@ archives:
   - id: lerd-darwin-amd64
     ids: [lerd-darwin-amd64]
     name_template: "lerd_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-    format: tar.gz
+    formats: [tar.gz]
     files:
       - README.md
       - install.sh
@@ -136,7 +136,7 @@ archives:
   - id: lerd-darwin-arm64
     ids: [lerd-darwin-arm64]
     name_template: "lerd_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-    format: tar.gz
+    formats: [tar.gz]
     files:
       - README.md
       - install.sh
@@ -162,7 +162,7 @@ brews:
     homepage: "https://github.com/gabriel-sousa99/lerd"
     description: "Local Laravel development environment for Linux and macOS"
     license: "MIT"
-    skip_upload: auto
+    skip_upload: '{{ eq (envOrDefault "HOMEBREW_TAP_TOKEN" "") "" }}'
     # On macOS podman comes from brew; on Linux the distro's podman is the
     # one lerd integrates with, so no brew dependency there.
     dependencies:
@@ -265,7 +265,7 @@ release:
     ## Lerd {{ .Version }}
 
     Lerd gives every PHP project on your machine what it would have on a server:
-    its own `.test` domain over HTTPS, its own PHP version, its own databases,
+    its own `.localhost` domain by default, its own PHP version, its own databases,
     cache and mail catcher. Nginx, PHP-FPM and every service run as rootless
     Podman containers, so nothing is installed system-wide and nothing keeps
     running once you stop it. There is a dashboard, a terminal UI, a CLI and an
@@ -283,35 +283,9 @@ release:
     `lerd install` to set the environment up. Setup asks for sudo once, at the
     start, and nothing after that.
 
-    On Windows, download and run `Install-Lerd.exe` from the [Lerd desktop
-    app's latest release](https://github.com/lerd-env/lerd-desktop/releases/latest).
-    It installs WSL, an Ubuntu distro and lerd inside it, then wires lerd into
-    Windows.
+    On Windows, the [Oracle Edition PowerShell installer](https://github.com/gabriel-sousa99/lerd/blob/oracle-oci8-support/install.ps1)
+    installs the fork inside WSL.
 
-    Already installed:
-
-    ```bash
-    lerd update
-    ```
-
-    Also available through apt (PPA), dnf (COPR), a NixOS flake, and Homebrew
-    (`brew install lerd-env/lerd/lerd && lerd install`, then `brew upgrade lerd`
-    to update), see the
-    [installation docs](https://lerd.sh/getting-started/installation).
-
-    ### Install on macOS
-
-    ```bash
-    brew tap gabriel-sousa99/lerd
-    brew install lerd
-    lerd install
-    ```
-
-    Or if already installed:
-
-    ```bash
-    brew upgrade lerd
-    lerd install
-    ```
+    To update an existing install, run `lerd update`.
   footer: |
     **Full Changelog**: https://github.com/gabriel-sousa99/lerd/compare/{{ .PreviousTag }}...{{ .Tag }}

@@ -483,6 +483,8 @@ _force_linux_os() {
   [ "$status" -eq 0 ]
   run version_is_prerelease "1.33.1"
   [ "$status" -ne 0 ]
+  run version_is_prerelease "1.40.0-oracle.0"
+  [ "$status" -eq 1 ]
   run version_is_prerelease "1.25.0-6-g7d030096-dirty"
   [ "$status" -ne 0 ]
 }

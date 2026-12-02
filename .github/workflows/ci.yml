@@ -9,6 +9,7 @@ on:
   push:
     branches: ["oracle-oci8-support", "main", "release/**"]
   pull_request:
+  workflow_dispatch:
   # The merge queue tests each PR on top of the latest main before merging it.
   merge_group:
   # Daily on main so govulncheck sees advisories published between pushes.
