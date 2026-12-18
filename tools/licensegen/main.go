@@ -247,7 +247,7 @@ func licenseText(dir string) (string, error) {
 		if b.Len() > 0 {
 			b.WriteString("\n")
 		}
-		b.WriteString(strings.TrimSpace(string(raw)))
+		b.WriteString(strings.TrimSpace(strings.ReplaceAll(string(raw), "\r\n", "\n")))
 		b.WriteString("\n")
 	}
 	return b.String(), nil

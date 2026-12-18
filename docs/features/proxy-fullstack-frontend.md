@@ -1,3 +1,8 @@
+---
+title: Configuração do frontend no proxy fullstack
+description: Vincule uma SPA ao proxy fullstack do Lerd e sincronize a URL da API no arquivo de ambiente do frontend.
+---
+
 # Proxy Fullstack — Frontend como cidadão de 1ª classe
 
 Ao registrar um proxy fullstack com `--path <pasta-da-spa>`, o lerd sincroniza a

@@ -1,3 +1,8 @@
+---
+title: Recursos do dashboard da Oracle Edition
+description: Conheça os recursos do dashboard da Oracle Edition para editar ambientes de sites e serviços e gerenciar versões e extensões PHP.
+---
+
 # Recursos exclusivos do dashboard
 
 Adições desta fork que vivem no painel web (`http://lerd.localhost`).

@@ -1,3 +1,8 @@
+---
+title: Diagnóstico do Lerd Oracle Edition
+description: Encontre comandos para diagnosticar problemas com sites, DNS, PHP, Podman e Oracle no Lerd Oracle Edition.
+---
+
 # Debug & Troubleshooting — Lerd Oracle Edition
 
 Guia rápido pra desbugar problemas comuns. Em pt-BR, comando exato primeiro, teoria depois.

@@ -1,3 +1,8 @@
+---
+title: Histórico de versões da Oracle Edition
+description: Consulte o histórico de versões do Lerd Oracle Edition e as mudanças no suporte a Oracle, PHP e no dashboard.
+---
+
 # Histórico de Releases — Lerd Oracle Edition
 
 Atalho: <https://github.com/gabriel-sousa99/lerd/releases>

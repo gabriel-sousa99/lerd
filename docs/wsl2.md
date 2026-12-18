@@ -1,3 +1,8 @@
+---
+title: Instalação do Lerd no WSL2
+description: Configure o Lerd no WSL2 com Ubuntu ou Debian e prepare systemd, DNS e o acesso aos sites pelo navegador do Windows.
+---
+
 # Instalando no WSL2 (Ubuntu/Debian)
 
 O lerd roda no WSL2, mas algumas premissas que ele assume em Linux nativo
