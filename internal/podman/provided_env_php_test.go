@@ -18,9 +18,9 @@ func TestDumpBridge_LoadsProvidedEnv(t *testing.T) {
 	if err != nil {
 		t.Skip("php not installed")
 	}
-	bridge, err := DumpBridgeImplPHP()
+	bridge, err := DumpBridgePHP()
 	if err != nil {
-		t.Fatalf("DumpBridgeImplPHP: %v", err)
+		t.Fatalf("DumpBridgePHP: %v", err)
 	}
 	dir := t.TempDir()
 	bridgePath := filepath.Join(dir, "dump-bridge.php")
