@@ -7,6 +7,16 @@ Lerd uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [2.1.0-oracle.0] - 2026-12-18
+
+Esta versão integra a branch principal do upstream até o commit `cb8867f55`, posterior à prévia `2.1.0-beta.1`.
+
+- Instâncias de um mesmo site podem usar domínios, bancos de dados e workers próprios.
+- O MCP instala runtimes de linguagem, consulta atualizações e configura serviços externos.
+- O dashboard registra o histórico de recursos e mostra a saída de compilação dos servidores de desenvolvimento compatíveis.
+- O instalador aceita portas HTTP e HTTPS alternativas. Worktrees com nomes que geram o mesmo slug agora recebem domínios e bancos distintos.
+- A Oracle Edition mantém o Oracle XE local e externo, OCI8 nas imagens AMD64, suporte ao PHP 5.6, proxy fullstack e domínios `*.localhost` por padrão.
+
 ## [1.40.0-oracle.1] - 2026-12-02
 
 - Integra o commit `45017594` do upstream. O título da aba do navegador acompanha painéis de serviços, documentação, profiler e plugins e volta ao título anterior ao fechar o painel. A seção Proxies preserva seu título.
@@ -20,7 +30,6 @@ Esta versão da Oracle Edition integra a versão estável 1.39.3 e a branch prin
 - A receita PHP seleciona o cliente PostgreSQL mais recente disponível na distribuição Alpine da imagem. A base legada do PHP 5.6 usa o pacote sem versão da Alpine 3.8.
 - A validação local cobriu FPM e OCI8 em PHP 5.6.40, 8.4.28 e 8.6.0. Uma consulta ao Oracle XE passou em PHP 8.4.28. AMQP, Memcached, Xdebug e SPX ficaram indisponíveis na imagem PHP 8.6 testada.
 
-## [1.40.0-beta.3] - 2026-11-30
 ## [2.1.0-beta.1] - 2026-12-14
 
 The MCP server catches up with the CLI. An assistant can now install and pick the language runtimes a framework declares, report and apply PHP, Node, nginx and host tool updates, turn on trust for the host's root CAs, point a project at an external server, read a compiled dev server's build output and see why a plugin failed.

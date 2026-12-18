@@ -18,7 +18,7 @@
 [![Reddit](https://img.shields.io/badge/Reddit-r%2Flerd-ff2d20?logo=reddit)](https://reddit.com/r/lerd)
 [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/5JK54s7xCC)
 
-[![Fork base](https://img.shields.io/badge/forked%20from-lerd--env%2Flerd%20412dfed4-blue)](https://github.com/lerd-env/lerd/commit/412dfed4)
+[![Fork base](https://img.shields.io/badge/forked%20from-lerd--env%2Flerd%20cb8867f55-blue)](https://github.com/lerd-env/lerd/commit/cb8867f55)
 [![Oracle Instant Client](https://img.shields.io/badge/Oracle%20Instant%20Client-21.18-red)]()
 [![PHP](https://img.shields.io/badge/PHP-5.6%20%E2%80%93%208.6-777BB4)]()
 
@@ -191,7 +191,7 @@ Esta fork adiciona, por cima de tudo isso:
 | Instalar versão PHP                | só CLI                       | **botão no dashboard + SSE logs ao vivo**                           |
 | Service presets adicionais         | mysql/postgres/redis/…       | **+ `oracle-xe` + `typesense` + `typesense-dashboard`**             |
 | Xdebug por padrão                  | `start_with_request=yes`     | **`=trigger`** (sem spam em CLI sem IDE)                            |
-| Base da integração | `412dfed4` (após `v1.40.0-beta.3`) | Oracle Edition |
+| Base da integração | `cb8867f55` (após `v1.40.0-beta.3`) | Oracle Edition |
 
 ### Extensões PHP nas imagens
 
