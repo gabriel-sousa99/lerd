@@ -1,3 +1,8 @@
+---
+title: "Node.js version per project with mise, nvm or fnm"
+description: "Use a different Node.js version for each project. Lerd works with mise, nvm or fnm and reads .node-version, and it can run a project on Bun instead."
+---
+
 # Node
 
 ## Commands
@@ -67,6 +72,8 @@ Nothing needs configuring. If you want to change the manager, change the project
 5. `package.json`: `engines.node` field
 6. Global default in `~/.config/lerd/config.yaml`
 
+Inside `node_modules`, the folder above the outermost `node_modules` is resolved instead. A dependency's install script runs `node` from its own package folder, and its loose `engines.node` (such as `>= 10`) would otherwise pick an ancient Node over the project's.
+
 `.nvmrc`, `.node-version`, `mise.toml` and `.tool-versions` are reduced to their major version, so `20.11.0` in any of them means Node 20. An alias such as `lts` or `latest` in mise or asdf has no fixed major, so resolution moves on to the next source. `.lerd.yaml` is not, so a full pin like `20.11.0` is used as written and reaches the version manager verbatim.
 
 Every source has to be version shaped: letters, digits, dots, dashes, underscores and slashes, so `22`, `20.11.0`, `v18.20.4` and `lts/iron` all work. A value carrying anything else is ignored and resolution falls through to the next source. These values are put on the command line of the worker units lerd generates, and `.lerd.yaml` is committed to the repository, so a checkout can never decide what those units run.
@@ -114,6 +121,8 @@ lerd node:update        # every major with a newer patch
 lerd node:update 24     # just this one
 ```
 
+An AI assistant connected to lerd's [MCP server](../features/mcp.md) reads the same answer with the `runtime` tool's `updates` action, which also covers PHP, the host tools and nginx, and applies it with `update`.
+
 Older patches stay installed, since a site can pin one exactly. Sites pick up the new patch on their next `node` or `npm` call. A dev server that is already running keeps the Node it started with until you restart it.
 
 ## Version manager: mise, nvm or fnm
@@ -121,7 +130,7 @@ Older patches stay installed, since a site can pin one exactly. Sites pick up th
 Node version management runs through a version manager, and lerd supports three: [mise](https://mise.jdx.dev), the default, and [nvm](https://github.com/nvm-sh/nvm) or [fnm](#fnm) if you already have one installed.
 
 - **mise** is the default. If you already have mise, that is the one lerd drives, so a version you manage yourself is never shadowed by a second copy. With no mise on the host, lerd installs it to `~/.local/bin/mise`, mise's own location rather than a private one, so your shell and lerd see the same binary. lerd writes `node` / `npm` / `npx` shims into `~/.local/share/lerd/bin/` so those commands reach it from any shell.
-- **nvm** is never installed by lerd. If `lerd install` finds an existing nvm (via `$NVM_DIR` or `~/.nvm`, or under a Homebrew prefix on macOS, where `brew install nvm` keeps `nvm.sh` in `$(brew --prefix)/opt/nvm` and leaves `~/.nvm` holding only the versions), it picks nvm automatically when you decline lerd-managed Node, so Node stays yours and lerd follows your nvm instead of a manager it would never install a version into. Answering yes uses mise; switch to nvm afterwards with `lerd node:manager nvm` or the dashboard. With nvm, lerd does **not** put node/npm/npx shims on PATH, your shell's nvm keeps owning those binaries (so `which node` and `nvm ls` behave normally). `lerd node` / `lerd npm`, host workers, and the dashboard still drive nvm for install, use, and defaults. lerd never touches the Node versions you installed yourself with nvm.
+- **nvm** is never installed by lerd. If `lerd install` finds an existing nvm (via `$NVM_DIR` or `~/.nvm`, or under a Homebrew prefix on macOS, where `brew install nvm` keeps `nvm.sh` in `$(brew --prefix)/opt/nvm` and leaves `~/.nvm` holding only the versions), it picks nvm automatically when you decline lerd-managed Node, so Node stays yours and lerd follows your nvm instead of a manager it would never install a version into. Answering yes uses mise; switch to nvm afterwards with `lerd node:manager nvm` or the dashboard. With nvm, lerd does **not** put node/npm/npx shims on PATH, your shell's nvm keeps owning those binaries (so `which node` and `nvm ls` behave normally). `lerd node` / `lerd npm`, host workers, a worktree's npm install and asset build, and the dashboard still drive nvm for install, use, and defaults. lerd never touches the Node versions you installed yourself with nvm.
 
 Installing lerd from a package rather than interactively answers the same question by detection, since a maintainer script has nobody to ask. An existing nvm takes it, exactly as declining does above. With no nvm, lerd manages Node through mise and installs the default version during setup, so the package leaves you a working Node rather than one that appears the first time something reaches for it.
 
@@ -220,7 +229,7 @@ So if you install bun after a site is already running, the UI reflects it immedi
 
 ### Node inside the PHP-FPM container
 
-The PHP image carries Alpine's own Node, whatever version the Alpine release ships, and the host's Node cannot run in the container for the same musl reason as bun. So `lerd shell` fetches a musl build of the exact version the site runs on the host, once, from Node's unofficial builds, checks it against that release's checksums, and keeps it in `~/.local/share/lerd/node-musl/`. From then on `node`, `npm` and `npx` in `lerd shell`, in starship's prompt, and in anything `lerd php`, `lerd composer`, a console command or tinker shells out to are that version rather than Alpine's. Those commands never download it themselves, so until a site's first `lerd shell` they keep the image's Node.
+The PHP image carries Alpine's own Node, whatever version the Alpine release ships, and the host's Node cannot run in the container for the same musl reason as bun. So linking a site (`lerd link`, `lerd park` or the watcher), resuming a paused one, `lerd isolate:node` and `lerd shell` fetch a musl build of the exact version the site runs on the host, once, from Node's unofficial builds, checks it against that release's checksums, and keeps it in `~/.local/share/lerd/node-musl/`. From then on `node`, `npm` and `npx` in `lerd shell`, in starship's prompt, and in anything `lerd php`, `lerd composer`, a console command, tinker or the MCP `exec` tool shells out to are that version rather than Alpine's. Those commands never download it themselves: until the build is there they keep the image's Node and say so, on stderr, at the top of the MCP tool's output and in the dashboard's tinker, naming `lerd shell` as the way to fetch it.
 
 Packages installed from the host carry native builds for the host's platform, Rollup, esbuild, Lightning CSS and Tailwind's engine among them, which Node in the container cannot load. npm records the linux-musl builds in `package-lock.json` even when it skips them, so before `lerd php`, `lerd composer`, a console command, a vendor binary or `lerd shell` runs in the container, lerd fetches any of them `node_modules` lacks, checks each against the lockfile's integrity, and puts it at the path the lockfile names. The host's Node ignores them, and a Composer script such as `"ci:check": ["npm run check", "@test"]` runs its JS step in the container as it would on the host. This reads npm's lockfile only; with pnpm, Yarn or bun, run JS steps on the host (`lerd npm run build`).
 

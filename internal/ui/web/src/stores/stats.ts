@@ -10,6 +10,15 @@ export interface ContainerStat {
   mem_percent: number;
   // A service container no installed service owns.
   orphaned?: boolean;
+  // What the row is, and the site it belongs to when it belongs to one.
+  kind?: 'service' | 'site_runtime' | 'worker' | 'native_php' | 'lerd' | 'orphaned' | 'vm';
+  site?: string;
+  // A worker row's worker, the worktree it runs for if not the site's own, and the instance it runs as.
+  worker?: string;
+  worktree?: string;
+  instance?: string;
+  // Runs in the Podman VM, so it fills the VM's memory rather than the host's.
+  in_vm?: boolean;
 }
 
 export interface StatsResponse {
@@ -17,6 +26,13 @@ export interface StatsResponse {
   total_cpu_percent: number;
   total_mem_bytes: number;
   host_mem_bytes: number;
+  // Where containers run in a VM (macOS), what they hold of its memory.
+  vm_used_bytes?: number;
+  vm_mem_bytes?: number;
+  // With the VM's own footprint known: lerd's processes plus the VM, on the host.
+  host_used_bytes?: number;
+  // What the Podman machine was given, on macOS.
+  vm?: { name: string; cpus: number; memory_bytes: number; disk_bytes: number };
   updated_at: string;
   available: boolean;
 }

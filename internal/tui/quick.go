@@ -30,6 +30,9 @@ func (m *Model) quickActions() []quickAction {
 	// Fixes first: they are why someone opens the palette in a hurry.
 	for _, a := range m.dashAlerts() {
 		a := a
+		if a.advice != "" {
+			continue
+		}
 		if a.site == "" {
 			add("Start lerd", a.title, func(m *Model) tea.Cmd { return m.dashFix(a) })
 			continue
@@ -146,7 +149,7 @@ func onSite(name, branch string, f func(m *Model) tea.Cmd) func(m *Model) tea.Cm
 
 func (m *Model) siteActions(s *siteinfo.EnrichedSite) []quickAction {
 	var out []quickAction
-	d, name := siteDomain(s), s.Name
+	d, name, path := siteDomain(s), s.Name, s.Path
 	add := func(label string, f func(m *Model) tea.Cmd) {
 		out = append(out, quickAction{label, d, onSite(name, "", f)})
 	}
@@ -161,6 +164,14 @@ func (m *Model) siteActions(s *siteinfo.EnrichedSite) []quickAction {
 	add("Open in editor", pressKey('E'))
 	add("Open folder", pressKey('F'))
 	add("New worktree", pressKey('W'))
+	add("Add an instance", func(m *Model) tea.Cmd { m.openPaletteIn(path, "instance add "); return nil })
+	for _, inst := range s.Instances {
+		inst := inst.Name
+		add("Pick instance "+inst, func(m *Model) tea.Cmd { return m.pickSiteInstance(inst) })
+	}
+	if len(s.Instances) > 0 {
+		add("Pick the main instance", func(m *Model) tea.Cmd { return m.pickSiteInstance("") })
+	}
 	for i, t := range availableSiteTabs(s) {
 		n := i + 1
 		add("Show "+siteTabLabel(t), func(m *Model) tea.Cmd { return m.selectSiteTab(n) })

@@ -159,6 +159,10 @@ func main() {
 	root.AddCommand(cli.NewWorktreeCmd())
 	root.AddCommand(cli.NewRuntimeCmd())
 	root.AddCommand(cli.NewNodeInstallCmd())
+	root.AddCommand(cli.NewRuntimeInstallCmd())
+	root.AddCommand(cli.NewRuntimeRemoveCmd())
+	root.AddCommand(cli.NewRuntimeUseCmd())
+	root.AddCommand(cli.NewRuntimeListCmd())
 	root.AddCommand(cli.NewNodeUpdateCmd())
 	root.AddCommand(cli.NewNodeUninstallCmd())
 	root.AddCommand(cli.NewNodeUseCmd())
@@ -176,6 +180,7 @@ func main() {
 	root.AddCommand(cli.NewTestCmd())
 	root.AddCommand(cli.NewVendorBinCmd())
 	root.AddCommand(cli.NewNginxCmd())
+	root.AddCommand(cli.NewNginxPortsCmd())
 	root.AddCommand(cli.NewEnvCmd())
 	root.AddCommand(cli.NewEnvRestoreCmd())
 	root.AddCommand(cli.NewEnvOverrideCmd())
@@ -248,6 +253,7 @@ func main() {
 	root.AddCommand(cli.NewPhpBunCmd())
 	root.AddCommand(cli.NewPhpPkgCmd())
 	root.AddCommand(cli.NewPhpOdbcCmd())
+	root.AddCommand(cli.NewPhpOnDemandCmd())
 	root.AddCommand(cli.NewPhpTrustHostCACmd())
 	root.AddCommand(cli.NewPhpPortsCmd())
 	root.AddCommand(cli.NewPestBrowserCmd())
@@ -262,6 +268,7 @@ func main() {
 	root.AddCommand(cli.NewShareTokenCmd())
 	root.AddCommand(cli.NewShareNgrokArgsCmd())
 	root.AddCommand(cli.NewDomainCmd())
+	root.AddCommand(cli.NewInstanceCmd())
 	root.AddCommand(cli.NewGroupCmd())
 	root.AddCommand(cli.NewWorkspaceCmd())
 	root.AddCommand(cli.NewFrameworkCmd())
@@ -283,6 +290,7 @@ func main() {
 	root.AddCommand(cli.NewPortForwardCmd())
 	root.AddCommand(cli.NewDNSServeCmd())
 	root.AddCommand(cli.NewDevServerFilesCmd())
+	root.AddCommand(cli.NewDevServerRunCmd())
 	root.AddCommand(cli.NewLANCmd())
 	root.AddCommand(cli.NewLANExposeCmd())
 	root.AddCommand(cli.NewLANUnexposeCmd())
@@ -620,6 +628,22 @@ func newWatchCmd() *cobra.Command {
 				}
 			}()
 
+			// Login starts every installed FPM, used or not, and only lerd start,
+			// pause and unlink stop the unused ones. Wait a minute so the login's
+			// units are up before looking, then stop those no active site needs.
+			time.AfterFunc(time.Minute, cli.StopUnusedFPMs)
+
+			// A paused site must do no background work, but a worker can come back
+			// behind the pause (an older lerd's idle wake, a hand-run start), so
+			// sweep for those on the same cadence.
+			go func() {
+				for range time.Tick(60 * time.Second) {
+					if n := cli.SweepPausedSites(); n > 0 {
+						fmt.Printf("[INFO] stopped %d worker(s) left running on a paused site\n", n)
+					}
+				}
+			}()
+
 			// Watch for git worktree additions/removals.
 			go func() {
 				err := watcher.WatchWorktrees(
@@ -783,6 +807,7 @@ func newWatchCmd() *cobra.Command {
 
 			// Watch key site config files and signal queue:restart on change.
 			go func() {
+				var instances cli.InstanceWatch
 				err := watcher.WatchSiteFiles(
 					func() []string {
 						reg, err := config.LoadSites()
@@ -793,6 +818,7 @@ func newWatchCmd() *cobra.Command {
 						for _, s := range reg.Sites {
 							if !s.Ignored {
 								paths = append(paths, s.Path)
+								instances.Seed(s)
 							}
 						}
 						return paths
@@ -847,6 +873,12 @@ func newWatchCmd() *cobra.Command {
 						// A pull can add a service to .lerd.yaml; start it and point the env at it.
 						if applied := cli.WirePulledServices(site); len(applied) > 0 {
 							fmt.Printf("Wired new services for %s: %s\n", site.Name, strings.Join(applied, ", "))
+							eventbus.Default.Publish(eventbus.KindSites)
+						}
+						// A pull can add, remove or rename an instance; apply it as lerd instance add and remove do.
+						if changed, err := instances.Apply(site); err != nil {
+							fmt.Printf("[WARN] applying the instances of %s: %v\n", site.Name, err)
+						} else if changed {
 							eventbus.Default.Publish(eventbus.KindSites)
 						}
 						if err := cli.QueueRestartForSite(site.Name, sitePath, site.PHPVersion); err != nil {
@@ -1071,9 +1103,7 @@ func scanWorktrees() ([]func(), bool) {
 		site := s
 		cli.DropOrphanedWorktreeDBs(&site)
 		refreshFrankenPHPWorktreeMounts(&site)
-		// ServableWorktrees excludes any worktree whose subdomain is owned by a
-		// group secondary: the secondary serves that exact host already.
-		worktrees, err := gitpkg.ServableWorktrees(s.Path, s.PrimaryDomain())
+		worktrees, err := gitpkg.DetectWorktrees(s.Path, s.PrimaryDomain())
 		if err != nil {
 			continue
 		}
@@ -1231,7 +1261,7 @@ func syncWorktree(sitePath, worktreeName, action string, pruneStale bool) bool {
 		fmt.Printf("[WARN] worktree %s not served: %v\n", worktreeName, err)
 		return false
 	}
-	worktrees, err := gitpkg.ServableWorktrees(sitePath, site.PrimaryDomain())
+	worktrees, err := gitpkg.DetectWorktrees(sitePath, site.PrimaryDomain())
 	if err != nil {
 		return false
 	}
@@ -1251,7 +1281,13 @@ func syncWorktree(sitePath, worktreeName, action string, pruneStale bool) bool {
 		// it is running composer/npm install with streamed output and
 		// would race the watcher's vendor seed otherwise.
 		if release, ok, _ := gitpkg.TryLockInstall(wt.Path); ok {
-			gitpkg.EnsureWorktreeDeps(sitePath, wt.Path, wt.Domain, site.Secured, nil)
+			// A new worktree gets its own attempt; a checkout in one keeps
+			// the memo, so a failing install is not rerun on every HEAD write.
+			if action == "added" {
+				gitpkg.EnsureNewWorktreeDeps(sitePath, wt.Path, wt.Domain, site.Secured, nil)
+			} else {
+				gitpkg.EnsureWorktreeDeps(sitePath, wt.Path, wt.Domain, site.Secured, nil)
+			}
 			release()
 		}
 		// Provision the isolated DB for a worktree that committed
@@ -1300,6 +1336,9 @@ func syncWorktree(sitePath, worktreeName, action string, pruneStale bool) bool {
 			_ = siteops.InheritCustomNginxConfig(site.PrimaryDomain(), wt.Domain)
 		}
 		fmt.Printf("Worktree %s: %s -> %s\n", action, wt.Branch, wt.Domain)
+		if shouldProvisionWorktreeDBOnSync(action) {
+			cli.RefreshInstanceValues(site)
+		}
 
 		if shouldAutoStartWorkersOnSync(action) {
 			cli.AutoStartOptedInWorktreeWorkers(site, wt.Path, effectivePHP)
@@ -1372,13 +1411,17 @@ func cleanupWorktreeVhosts(site *config.Site) bool {
 }
 
 // removeStaleWorktreeVhosts removes the site's worktree vhosts that match none
-// of worktrees and returns their domains.
+// of worktrees, and the instances' values for them, and returns their domains.
 func removeStaleWorktreeVhosts(site *config.Site, worktrees []gitpkg.Worktree) []string {
 	keep := make([]string, len(worktrees))
 	for i, wt := range worktrees {
 		keep[i] = wt.Domain
 	}
-	return siteops.RemoveWorktreeVhosts(site.PrimaryDomain(), keep...)
+	removed := siteops.RemoveWorktreeVhosts(site.PrimaryDomain(), keep...)
+	if len(removed) > 0 {
+		cli.RefreshInstanceValues(site)
+	}
+	return removed
 }
 
 // removeStale removes registered sites whose paths no longer exist on disk.

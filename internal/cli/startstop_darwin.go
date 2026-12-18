@@ -59,18 +59,6 @@ func hostMemoryGiB() int {
 	return int(bytes / (1024 * 1024 * 1024))
 }
 
-// getMachineJSONPath locates the underlying Podman Machine JSON configuration file
-// (e.g. ~/.config/containers/podman/machine/applehv/podman-machine-default.json)
-// for the given machine name. Returns an empty string if not found.
-func getMachineJSONPath(name string) string {
-	home, _ := os.UserHomeDir()
-	matches, _ := filepath.Glob(filepath.Join(home, ".config", "containers", "podman", "machine", "*", name+".json"))
-	if len(matches) > 0 {
-		return matches[0]
-	}
-	return ""
-}
-
 // requiredMachineMounts lists the macOS host paths mounted into the Podman
 // Machine VM at init. /Users carries the host home (and therefore
 // ~/.local/share/lerd, the source of every container bind mount); /private and
@@ -129,7 +117,7 @@ func machineInitArgs(name string, targetMemoryMiB int64, provider string) []stri
 // mount list at all, which every caller treats as "cannot tell" rather than
 // "shares nothing", so a machine we cannot diagnose is never touched.
 func machineMountSources(name string) ([]string, bool) {
-	path := getMachineJSONPath(name)
+	path := podman.MachineConfigPath(name)
 	if path == "" {
 		return nil, false
 	}
@@ -343,8 +331,7 @@ func startPodmanMachineIfNeeded() error {
 		// podman's stock default. The existing-machine branch below only
 		// resizes machines that already exist.
 		cfg, _ := config.LoadGlobal()
-		execMode := cfg != nil && cfg.WorkerExecMode() != config.WorkerExecModeContainer
-		targetMemoryMiB := recommendedVMMemoryMiB(hostMemoryGiB(), execMode)
+		targetMemoryMiB := machineMemoryTargetMiB(cfg, hostMemoryGiB())
 		cmd := podman.Cmd(machineInitArgs("", targetMemoryMiB, machineProvider())...)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
@@ -359,8 +346,7 @@ func startPodmanMachineIfNeeded() error {
 		// {{.Resources.Memory}} returns MiB directly (not bytes).
 		hostGiB := hostMemoryGiB()
 		cfg, _ := config.LoadGlobal()
-		execMode := cfg != nil && cfg.WorkerExecMode() != config.WorkerExecModeContainer
-		targetMemoryMiB := recommendedVMMemoryMiB(hostGiB, execMode)
+		targetMemoryMiB := machineMemoryTargetMiB(cfg, hostGiB)
 
 		// A machine missing the host home mount was created by the lerd <= 1.24.0
 		// init bug and can't be repaired in place (Ignition writes the guest

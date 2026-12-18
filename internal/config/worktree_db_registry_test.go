@@ -1,8 +1,22 @@
 package config
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 )
+
+// A 63 character name is PostgreSQL's limit and stays as it is; one character
+// more is cut, since PostgreSQL would otherwise cut it differently.
+func TestWorktreeDBName_capsAt63(t *testing.T) {
+	fits := "acme_eu_" + strings.Repeat("x", 63-len("acme_eu_"))
+	if got := WorktreeDBName("acme_eu", fits[len("acme_eu_"):]); got != fits {
+		t.Errorf("63 character name = %q, want it unchanged", got)
+	}
+	if got := WorktreeDBName("acme_eu", strings.Repeat("x", 64-len("acme_eu_"))); len(got) > 63 {
+		t.Errorf("64 character name became %q, %d characters, want at most 63", got, len(got))
+	}
+}
 
 func TestWorktreeDBRegistry_emptyByDefault(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
@@ -26,7 +40,7 @@ func TestWorktreeDBRegistry_addAndFind(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("FindWorktreeDB found=%v err=%v", found, err)
 	}
-	if got != e {
+	if !reflect.DeepEqual(got, e) {
 		t.Errorf("FindWorktreeDB = %+v, want %+v", got, e)
 	}
 }
@@ -60,7 +74,7 @@ func TestWorktreeDBRegistry_removeReturnsEntry(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("RemoveWorktreeDB found=%v err=%v", found, err)
 	}
-	if got != e {
+	if !reflect.DeepEqual(got, e) {
 		t.Errorf("RemoveWorktreeDB returned %+v, want %+v", got, e)
 	}
 	_, stillFound, _ := FindWorktreeDB("acme", "feat-a")
@@ -81,5 +95,25 @@ func TestWorktreeDBsForSite(t *testing.T) {
 	}
 	if len(got) != 2 {
 		t.Errorf("expected 2 entries for acme, got %d", len(got))
+	}
+}
+
+// Instance eu-x's copy on feat and instance eu's copy on x-feat share one name,
+// so forgetting the copy on one branch must leave the other branch's record.
+func TestForgetWorktreeInstanceDB_onlyTheBranchsEntry(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	for _, b := range []string{"feat", "x-feat"} {
+		if err := AddWorktreeDB(WorktreeDBEntry{Site: "acme", Branch: b, Service: "mysql", DBName: "acme_" + b, InstanceDBs: []string{"acme_eu_x_feat"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ForgetWorktreeInstanceDB("acme", "feat", "acme_eu_x_feat"); err != nil {
+		t.Fatal(err)
+	}
+	for b, want := range map[string][]string{"feat": nil, "x-feat": {"acme_eu_x_feat"}} {
+		e, _, _ := FindWorktreeDB("acme", b)
+		if !reflect.DeepEqual(e.InstanceDBs, want) {
+			t.Errorf("%s copies = %v, want %v", b, e.InstanceDBs, want)
+		}
 	}
 }

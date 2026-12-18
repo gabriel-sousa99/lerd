@@ -23,12 +23,10 @@
   const idleLabel = $derived(`${m.sites_idleHint()} ${names(idleDots)}`);
 
   // A share on a branch counts for the row: the list shows one row per site,
-  // and a shared worktree is still that site reachable from outside.
-  const worktrees = $derived(site.worktrees ?? []);
-  const tunnelUrl = $derived(site.tunnel_url || worktrees.find((w) => w.tunnel_url)?.tunnel_url || '');
-  const lanUrl = $derived(
-    site.lan_share_url || worktrees.find((w) => w.lan_share_url)?.lan_share_url || ''
-  );
+  // and a shared worktree or instance is still that site reachable from outside.
+  const shares = $derived([site, ...(site.worktrees ?? []), ...Object.values(site.instance_shares ?? {})]);
+  const tunnelUrl = $derived(shares.find((s) => s.tunnel_url)?.tunnel_url ?? '');
+  const lanUrl = $derived(shares.find((s) => s.lan_share_url)?.lan_share_url ?? '');
 </script>
 
 {#if tunnelUrl}
@@ -42,6 +40,11 @@
   </span>
 {/if}
 
+{#if site.instances?.length}
+  <span title={m.sites_instances()} role="img" aria-label={m.sites_instances()} class="inline-flex shrink-0 text-sky-500 dark:text-sky-400">
+    <Icon name="layers" class="w-3 h-3" />
+  </span>
+{/if}
 {#if site.worktrees && site.worktrees.length > 0}
   <span title={m.sites_gitWorktrees()} role="img" aria-label={m.sites_gitWorktrees()} class="inline-flex shrink-0">
     <svg class="w-3 h-3 text-violet-400" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">

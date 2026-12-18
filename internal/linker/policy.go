@@ -127,6 +127,8 @@ type Plan struct {
 	// moved the site off it, so the link can say so instead of reporting the
 	// version it landed on as though it had been the request.
 	PHPPinned string
+	// PHPPinnedIn names the file that pin came from: .lerd.yaml or .php-version.
+	PHPPinnedIn string
 	// PHPMin and PHPMax are the framework's supported range, for the message
 	// that accompanies a clamped version. Both empty when unconstrained.
 	PHPMin, PHPMax string
@@ -139,6 +141,9 @@ type Plan struct {
 	// ProxyCommand is the host dev-server command awaiting consent, empty when
 	// the site runs none.
 	ProxyCommand string
+	// Proxy is the dev server a host-proxy link starts: the project's proxy
+	// block over its framework's dev_server.
+	Proxy *config.ProxyConfig
 }
 
 // Registered reports whether the plan will actually register a site.

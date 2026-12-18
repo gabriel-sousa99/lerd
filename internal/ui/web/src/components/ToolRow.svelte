@@ -1,0 +1,60 @@
+<script lang="ts">
+  import StatusPill from '$components/StatusPill.svelte';
+  import VersionRow from '$components/VersionRow.svelte';
+  import DetailButton from '$components/DetailButton.svelte';
+  import { updateTool, type ToolStatus } from '$stores/status';
+  import { accessMode } from '$stores/accessMode';
+  import { tooltip } from '$lib/tooltip';
+  import { m } from '../paraglide/messages.js';
+
+  let { tool }: { tool: ToolStatus } = $props();
+
+  // The version is what's on disk; a missing tool shows the pin dimmed as
+  // the version an install would bring, an unknown one an explicit question.
+  const display = $derived(!tool.present ? tool.pinned : tool.installed || '?');
+
+  let busy = $state(false);
+  let error = $state('');
+
+  // The result stays on this card: a refused checksum names the tool it refused.
+  async function apply() {
+    if (busy) return;
+    busy = true;
+    error = '';
+    const res = await updateTool(tool.name);
+    busy = false;
+    if (!res.ok) error = res.error || m.common_failed();
+  }
+</script>
+
+<VersionRow name={tool.name} version={display} dimmed={!tool.present || !tool.installed}>
+  {#snippet badges()}
+    <!-- A tool lerd uses but never updates shows its version and nothing else. -->
+    {#if tool.external}
+      <!-- no pill -->
+    {:else if !tool.present}
+      <StatusPill tone="muted" label={m.system_tools_notInstalled()} />
+    {:else if tool.update_available}
+      <StatusPill tone="warn" label={m.system_lerd_updateTag()} />
+      <span class="text-xs font-medium text-yellow-700 dark:text-yellow-400 truncate">{m.system_tools_updateAvailable({ version: tool.pinned })}</span>
+    {:else if !tool.installed}
+      <StatusPill tone="muted" label={m.system_tools_versionUnknown()} />
+    {:else}
+      <StatusPill tone="ok" label={m.system_tools_current()} />
+    {/if}
+  {/snippet}
+  {#snippet actions()}
+    {#if tool.update_available && $accessMode.localControl}
+      <DetailButton
+        tone="success"
+        onclick={apply}
+        loading={busy}
+        disabled={busy}
+        title={m.system_tools_updateTooltip({ name: tool.name, version: tool.pinned })}
+      >{m.services_update()}</DetailButton>
+    {/if}
+  {/snippet}
+  {#if error}
+    <p class="mt-1 text-xs text-red-500 break-words" use:tooltip={error}>{error}</p>
+  {/if}
+</VersionRow>

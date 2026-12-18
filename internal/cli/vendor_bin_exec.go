@@ -12,6 +12,7 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/envpass"
 	"github.com/gabriel-sousa99/lerd/internal/execguard"
 	"github.com/gabriel-sousa99/lerd/internal/nativephp"
+	phpDet "github.com/gabriel-sousa99/lerd/internal/php"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 )
 
@@ -50,7 +51,7 @@ func containerExecEnvArgs(cwd string) []string {
 	args := []string{
 		"--env", "HOME=" + home,
 		"--env", "COMPOSER_HOME=" + composerHome,
-		"--env", "PATH=" + withContainerNode(cwd, projectVendorBin+":"+podman.ContainerPath+":"+composerBin),
+		"--env", "PATH=" + phpDet.WithContainerNode(cwd, projectVendorBin+":"+podman.ContainerPath+":"+composerBin),
 	}
 	// Early, so a GIT_SSH_COMMAND the user forwards below still wins.
 	args = append(args, podman.GitSSHCommandEnv(home)...)
@@ -70,6 +71,11 @@ func containerExecEnvArgs(cwd string) []string {
 	// manager, direnv) injected into lerd's own process. Names only: podman
 	// reads each value out of lerd's environment, so no secret is in argv.
 	args = append(args, envpass.Args(cwd, os.Environ())...)
+	// A host worker's unit tags the shims it runs, so what they start in the
+	// container is found by that tag when the worker stops.
+	if _, ok := os.LookupEnv(workerTagEnv); ok {
+		args = append(args, "--env", workerTagEnv)
+	}
 	// Point composer/git at the shared ssh-agent when it's running, so private
 	// packages with passphrase-protected keys authenticate over SSH. No-op when
 	// the agent isn't up (falls back to the bind-mounted on-disk keys).
@@ -123,6 +129,7 @@ func runVendorBinDirect(cwd, rel string, args []string) error {
 	}
 	podman.EnsurePathMounted(cwd, version)
 	ensureContainerBindings(cwd)
+	warnImageNode(cwd)
 
 	cmd := podman.Cmd(vendorBinExecArgs(cwd, container, rel, args, containerTTY())...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr

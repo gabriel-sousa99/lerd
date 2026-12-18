@@ -1,5 +1,5 @@
 ---
-title: "Custom services"
+title: "Add a custom service from any container image"
 description: "Add any OCI container image, such as MongoDB, RabbitMQ or Soketi, as a Lerd service with one YAML file, wired into lerd service, lerd env and the dashboard."
 ---
 
@@ -8,6 +8,8 @@ description: "Add any OCI container image, such as MongoDB, RabbitMQ or Soketi, 
 Custom services let you define any OCI-based service (MongoDB, RabbitMQ, Soketi, Stripe Mock, etc.) that integrates with `lerd service`, `lerd start`/`stop`, `lerd env` and the dashboard, without recompiling. Related: [Service presets](service-presets.md) for ready-made installers, [Services](services.md) for the built-in list.
 
 Custom service configs live at `~/.config/lerd/services/<name>.yaml`.
+
+A preset install, including another version of a default service such as MySQL 5.7, is saved in the same folder with a `preset:` key naming where it came from. Only a service without that key is yours, and only those carry the `custom` tag in `lerd tui`.
 
 ## Adding a custom service
 
@@ -141,6 +143,11 @@ stop_timeout: 0                        # seconds podman waits after SIGTERM befo
                                        # promptly. Raise it for engines that flush on shutdown
                                        # (a database killed mid-checkpoint replays its WAL on
                                        # the next start). The unit gets this plus 15s.
+
+ready_path: ""                         # HTTP path asked on the first published port. The
+                                       # service counts as ready once it answers 200, e.g.
+                                       # /health. Empty means ready as soon as the
+                                       # container runs.
 
 dashboard: http://localhost:8081       # URL shown as an "Open" button in the web UI
                                        # when the service is active
@@ -341,7 +348,7 @@ Raise this only for services that flush on shutdown. A longer window on an image
 
 ## Pinning services
 
-By default, lerd can auto-stop services that no active site references, whether in its `.lerd.yaml`, in the env file its framework declares (`.env`, `wp-config.php`, `app/etc/env.php`, whichever the definition names), or in what `lerd env` last wired into it. Use `pin` to keep a service running regardless of which sites are active:
+By default, lerd can auto-stop services that no active site references, whether in its `.lerd.yaml`, in the env file its framework declares (`.env`, `wp-config.php`, `app/etc/env.php`, whichever the definition names), or, for a site that reaches it on 127.0.0.1, in what `lerd env` last wired into it. Use `pin` to keep a service running regardless of which sites are active:
 
 ```bash
 lerd service pin mysql    # always keep MySQL running
@@ -376,7 +383,7 @@ phpmyadmin           active  [custom]
   depends on: mysql
 ```
 
-- **no sites using this service**: the service was auto-stopped because no active site references it, in its `.lerd.yaml`, in the env file its framework declares, or in what `lerd env` last wired into it
+- **no sites using this service**: the service was auto-stopped because no active site references it, in its `.lerd.yaml`, in the env file its framework declares, or, for a site that reaches it on 127.0.0.1, in what `lerd env` last wired into it
 - **depends on: ...**: the service has declared dependencies (see "Service dependencies" below)
 
 ## Service dependencies

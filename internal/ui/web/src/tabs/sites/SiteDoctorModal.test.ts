@@ -5,6 +5,7 @@ const loadDoctor = vi.fn();
 const loadCommands = vi.fn();
 const launchCommand = vi.fn();
 const executeDoctorFix = vi.fn();
+const executeRuntimeInstall = vi.fn();
 const runSettled = vi.fn().mockResolvedValue(undefined);
 
 vi.mock('$stores/doctor', () => ({
@@ -14,6 +15,7 @@ vi.mock('$stores/commands', () => ({
   loadCommands: (...a: unknown[]) => loadCommands(...a),
   launchCommand: (...a: unknown[]) => launchCommand(...a),
   executeDoctorFix: (...a: unknown[]) => executeDoctorFix(...a),
+  executeRuntimeInstall: (...a: unknown[]) => executeRuntimeInstall(...a),
   runSettled: (...a: unknown[]) => runSettled(...a)
 }));
 
@@ -158,6 +160,24 @@ describe('SiteDoctorModal', () => {
     expect(fix.disabled).toBe(true);
   });
 
+  // On a picked instance the checks and their fix act on it, so a migrate fix
+  // never reaches the main's database.
+  it('checks and fixes the picked instance', async () => {
+    loadDoctor.mockResolvedValue({
+      checks: [{ name: 'migrations', status: 'fail', detail: 'pending migrations', fix: 'migrate' }],
+      failures: 1,
+      warnings: 0
+    });
+    const cmd = { name: 'migrate', label: 'Migrate', command: 'php artisan migrate' };
+    loadCommands.mockResolvedValue([cmd]);
+
+    render(SiteDoctorModal, { props: { open: true, site: site(), branch: '', instance: 'eu', onclose: () => {} } });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Fix' }));
+
+    expect(loadDoctor).toHaveBeenCalledWith('acme.test', '', expect.any(Function), 'eu');
+    expect(launchCommand).toHaveBeenCalledWith('acme.test', cmd, { branch: '', instance: 'eu' });
+  });
+
   // A fix naming a destructive command (migrate:fresh drops every table) must
   // still go through the confirm gate, so Fix launches rather than executing.
   it('launches the fix command so a confirm: true fix still prompts', async () => {
@@ -173,7 +193,7 @@ describe('SiteDoctorModal', () => {
 
     await fireEvent.click(await screen.findByRole('button', { name: 'Fix' }));
 
-    expect(launchCommand).toHaveBeenCalledWith('acme.test', cmd, { branch: 'feat-x' });
+    expect(launchCommand).toHaveBeenCalledWith('acme.test', cmd, { branch: 'feat-x', instance: '' });
     expect(runSettled).toHaveBeenCalled();
   });
 
@@ -193,7 +213,7 @@ describe('SiteDoctorModal', () => {
 
     await fireEvent.click(await screen.findByRole('button', { name: 'Fix' }));
 
-    expect(executeDoctorFix).toHaveBeenCalledWith('acme.test', 'database_create', 'Create the missing database', '');
+    expect(executeDoctorFix).toHaveBeenCalledWith('acme.test', 'database_create', 'Create the missing database', '', '');
     expect(launchCommand).not.toHaveBeenCalled();
   });
 
@@ -214,8 +234,57 @@ describe('SiteDoctorModal', () => {
 
     await fireEvent.click(await screen.findByRole('button', { name: 'Fix' }));
 
-    expect(executeDoctorFix).toHaveBeenCalledWith('acme.test', 'stale_workers_remove', 'Remove the stale worker units', '');
+    expect(executeDoctorFix).toHaveBeenCalledWith('acme.test', 'stale_workers_remove', 'Remove the stale worker units', '', '');
     expect(launchCommand).not.toHaveBeenCalled();
+  });
+
+  it('installs a missing build tool through the fix endpoint', async () => {
+    loadDoctor.mockResolvedValue({
+      checks: [
+        { name: 'build_tool_cargo_watch', label: 'cargo-watch', status: 'warn', detail: 'cargo-watch is not installed.', fix: 'build_tool_install_cargo_watch' }
+      ],
+      failures: 0,
+      warnings: 1
+    });
+    loadCommands.mockResolvedValue([]);
+
+    render(SiteDoctorModal, { props: { open: true, site: site(), branch: '', onclose: () => {} } });
+
+    await fireEvent.click(await screen.findByRole('button', { name: 'Fix' }));
+
+    expect(executeDoctorFix).toHaveBeenCalledWith('acme.test', 'build_tool_install_cargo_watch', 'Install cargo-watch', '', '');
+    expect(launchCommand).not.toHaveBeenCalled();
+  });
+
+  it('adds an unused tool to the user-wide cargo config through the fix endpoint', async () => {
+    loadDoctor.mockResolvedValue({
+      checks: [{ name: 'build_tool_sccache', label: 'sccache', status: 'warn', detail: 'sccache is installed but the project does not use it.', fix: 'build_tool_snippet_sccache' }],
+      failures: 0,
+      warnings: 1
+    });
+    loadCommands.mockResolvedValue([]);
+
+    render(SiteDoctorModal, { props: { open: true, site: site(), branch: '', onclose: () => {} } });
+
+    await fireEvent.click(await screen.findByRole('button', { name: 'Fix' }));
+
+    expect(executeDoctorFix).toHaveBeenCalledWith('acme.test', 'build_tool_snippet_sccache', 'Turn on sccache for every project', '', '');
+  });
+
+  it('installs a missing runtime from its doctor row', async () => {
+    loadDoctor.mockResolvedValue({
+      checks: [{ name: 'runtime', label: 'Rust', status: 'fail', detail: 'Rust is not installed.', fix: 'runtime_install_rust' }],
+      failures: 1,
+      warnings: 0
+    });
+    loadCommands.mockResolvedValue([]);
+
+    render(SiteDoctorModal, { props: { open: true, site: site(), branch: '', onclose: () => {} } });
+
+    await fireEvent.click(await screen.findByRole('button', { name: 'Fix' }));
+
+    expect(executeRuntimeInstall).toHaveBeenCalledWith('rust', 'Install Rust');
+    expect(executeDoctorFix).not.toHaveBeenCalled();
   });
 
   it('sets a gated worker env value through the fix endpoint', async () => {
@@ -232,7 +301,7 @@ describe('SiteDoctorModal', () => {
 
     await fireEvent.click(await screen.findByRole('button', { name: 'Fix' }));
 
-    expect(executeDoctorFix).toHaveBeenCalledWith('acme.test', 'worker_env_set', 'Set the .env value and start the worker', '');
+    expect(executeDoctorFix).toHaveBeenCalledWith('acme.test', 'worker_env_set', 'Set the .env value and start the worker', '', '');
     expect(launchCommand).not.toHaveBeenCalled();
   });
 

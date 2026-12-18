@@ -9,6 +9,7 @@ import (
 	lerdcli "github.com/gabriel-sousa99/lerd/internal/cli"
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/imagepull"
+	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/serviceops"
 	"github.com/gabriel-sousa99/lerd/internal/sitedoctor"
 )
@@ -33,6 +34,12 @@ func doctorRoute(w http.ResponseWriter, r *http.Request, domain string, rest []s
 		writeJSON(w, map[string]any{"error": "site not found: " + domain})
 		return true
 	}
+	// A run or fix for the picked instance acts on it; refuse one the site lacks
+	// here, before anything answers with the main's checks or runs on its database.
+	if _, err := requestInstanceEnv(site, r); err != nil {
+		writeJSON(w, map[string]any{"error": err.Error()})
+		return true
+	}
 	switch {
 	case len(rest) == 1 && r.Method == http.MethodGet:
 		handleDoctorRun(w, r, site)
@@ -54,12 +61,13 @@ func handleDoctorRun(w http.ResponseWriter, r *http.Request, site *config.Site) 
 	// it first — otherwise every file check reads a missing .env and reports a
 	// healthy worktree as broken. No-op for the parent and idempotent.
 	ensureWorktreeEnvIfBranch(site, branch)
+	instance := r.URL.Query().Get("instance")
 	if r.URL.Query().Get("stream") != "1" {
-		writeJSON(w, sitedoctor.RunForPath(r.Context(), path, site.Framework))
+		writeJSON(w, sitedoctor.RunForPathWith(r.Context(), path, site.Framework, sitedoctor.Options{Instance: instance}))
 		return
 	}
 	streamDoctor(w, func(onCheck func(sitedoctor.Check)) sitedoctor.Response {
-		return sitedoctor.RunForPathWith(r.Context(), path, site.Framework, sitedoctor.Options{OnCheck: onCheck})
+		return sitedoctor.RunForPathWith(r.Context(), path, site.Framework, sitedoctor.Options{OnCheck: onCheck, Instance: instance})
 	})
 }
 
@@ -130,7 +138,21 @@ func handleDoctorFixRun(w http.ResponseWriter, r *http.Request, site *config.Sit
 		streamHostAction(w, done, err)
 		return
 	}
+	// Adding a snippet writes a file in the user's home, a host action too.
+	if strings.HasPrefix(key, sitedoctor.FixBuildToolSnippet) {
+		path, ok := resolveDoctorPath(w, site, r.URL.Query().Get("branch"))
+		if !ok {
+			return
+		}
+		fw, _ := config.GetFrameworkForDirLocal(site.Framework, path)
+		target, err := sitedoctor.ApplyBuildToolSnippet(path, fw, key)
+		streamHostAction(w, "added it to "+target+", for every project", err)
+		return
+	}
 	shell, ok := sitedoctor.DoctorFixCommands[key]
+	if strings.HasPrefix(key, sitedoctor.FixBuildToolInstall) {
+		shell, ok = buildToolInstallShell(site, r.URL.Query().Get("branch"), key)
+	}
 	if !ok {
 		writeJSON(w, map[string]any{"error": "unknown doctor fix: " + key})
 		return
@@ -147,7 +169,8 @@ func handleDoctorFixRun(w http.ResponseWriter, r *http.Request, site *config.Sit
 		return
 	}
 	defer release()
-	streamShellRun(w, r.Context(), path, shell, false)
+	env, _ := requestInstanceEnv(site, r)
+	streamShellRun(w, r.Context(), path, shell, false, env...)
 }
 
 // handleDoctorServiceFix installs the services a site declares and the machine
@@ -313,4 +336,25 @@ func resolveDoctorPath(w http.ResponseWriter, site *config.Site, branch string) 
 		return "", false
 	}
 	return wt, true
+}
+
+// buildToolInstallShell is the install command of the build tool the fix key
+// names, run with the dev server's toolchain dirs on PATH, where the doctor
+// found its installer.
+func buildToolInstallShell(site *config.Site, branch, key string) (string, bool) {
+	path := site.Path
+	if branch != "" {
+		if path = resolveSitePath(site, branch); path == "" {
+			return "", false
+		}
+	}
+	fw, _ := config.GetFrameworkForDirLocal(site.Framework, path)
+	install, ok := sitedoctor.BuildToolInstall(path, fw, key)
+	if !ok {
+		return "", false
+	}
+	if dirs := sitedoctor.ToolDirs(path); len(dirs) > 0 {
+		return "PATH=" + podman.ShellQuote(strings.Join(dirs, ":")) + `:"$PATH" ` + install, true
+	}
+	return install, true
 }

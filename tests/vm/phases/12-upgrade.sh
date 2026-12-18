@@ -5,6 +5,13 @@
 # follows the beta line. GITHUB_TOKEN avoids the API's 60-an-hour limit.
 source "$(dirname "$0")/../lib.sh"
 
+# Without an older release installed first, the build under test is already the
+# newest and there is nothing to upgrade or roll back; the release runs it with one.
+if [ -z "${FROM_VERSION:-}" ]; then
+	for i in 12.1 12.2 12.3 12.4 12.5 12.6 12.7 12.8 12.9 12.10 12.11 12.12 12.23; do skip "$i" "needs FROM_VERSION, an older release to upgrade from"; done
+	exit 0
+fi
+
 # Installing an older release rebuilds its own images; free the throwaway
 # projects and unused images of the phases before so a small disk has room.
 for d in vmworkers natvm natmob vmhz drupvm wpvm ci3 ci4 shop sailapp ccapp plainsite "space dir"; do
@@ -66,6 +73,7 @@ check_not "12.7 [partial] migrations run or are announced, nothing left failed" 
 check_out "12.8 [partial] the update reports what changed without being asked" "what'?s new|changes|changelog|$after" echo "$upgrade_out"
 check_not "12.9 no step drawn failed for a service that was not running" '✗' echo "$upgrade_out"
 check_not "12.10 lerd doctor is clean after the upgrade" '✗' lerd doctor
+check_not "12.23 the upgrade warns of no port conflict with lerd's own listeners" 'already in use' echo "$upgrade_out"
 check "lerd update --rollback" bash -c 'yes | lerd update --rollback'
 check_out "12.11 rollback reverts to N-1" "$before" lerd --version
 expect_200 "$site_url"

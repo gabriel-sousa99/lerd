@@ -13,13 +13,13 @@ import (
 	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	"github.com/gabriel-sousa99/lerd/internal/dashboard"
 	"github.com/gabriel-sousa99/lerd/internal/envfile"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
 	"github.com/gabriel-sousa99/lerd/internal/lifecycle"
 	phpDet "github.com/gabriel-sousa99/lerd/internal/php"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
-	"github.com/gabriel-sousa99/lerd/internal/services"
 	"github.com/gabriel-sousa99/lerd/internal/siteinfo"
 	"github.com/gabriel-sousa99/lerd/internal/siteops"
 	lerdSystemd "github.com/gabriel-sousa99/lerd/internal/systemd"
@@ -65,6 +65,8 @@ func NewUnpauseCmd() *cobra.Command {
 // PauseSite stops all running workers for the site, replaces its nginx vhost with a
 // landing page, and marks it paused in the registry.
 func PauseSite(name string) error {
+	unlock, _ := lockSitePause(name, true)
+	defer unlock()
 	site, err := config.FindSite(name)
 	if err != nil {
 		return fmt.Errorf("site %q not found", name)
@@ -74,9 +76,7 @@ func PauseSite(name string) error {
 		return nil
 	}
 
-	running := collectRunningWorkers(site)
-
-	stopWorkersByName(site, running)
+	running := stopSiteWorkersForPause(site)
 
 	// Stop the custom container when pausing a custom container site.
 	if site.IsCustomContainer() {
@@ -128,6 +128,25 @@ func PauseSite(name string) error {
 	return nil
 }
 
+// stopSiteWorkersForPause stops the site's running workers and plugin
+// processes and returns their names, for unpause to start again.
+func stopSiteWorkersForPause(site *config.Site) []string {
+	running := collectRunningWorkers(site)
+	stopWorkersByName(site, running)
+	// Every unit goes, so lerd start can't run a failed one while paused;
+	// only the running ones come back on unpause.
+	procs := runningSiteProcesses(site)
+	removeSiteProcesses(site.Name)
+	return append(running, procs...)
+}
+
+// resumeSiteWorkers starts again the workers and plugin processes a pause or
+// an idle suspend stopped.
+func resumeSiteWorkers(site *config.Site, workers []string, phpVersion string) {
+	resumeWorkersByName(site, workers, phpVersion)
+	resumeSiteProcesses(site, workers)
+}
+
 // siteContainerUnit returns the per-site container unit name for a
 // runtime-backed site (FrankenPHP, custom container, custom FPM), or "" for a
 // plain FPM site that runs in the shared container and has no dedicated unit.
@@ -157,6 +176,9 @@ func setSiteContainerAutostart(site *config.Site, on bool) bool {
 	}
 	return podman.SetQuadletAutostart(unit, on)
 }
+
+// unpauseWriteCustomFPM rewrites a custom-FPM site's quadlet, a seam for tests.
+var unpauseWriteCustomFPM = podman.WriteCustomFPMQuadlet
 
 // pauseNginxReload is the nginx reload pause and unpause use, a seam for tests.
 var pauseNginxReload = webserver.ReloadOrWarn
@@ -232,6 +254,8 @@ func ensureResumePHPs(site *config.Site, phpVersion string) error {
 // UnpauseSite restores the site's nginx vhost, restarts any workers that were
 // running when the site was paused, and clears the paused state.
 func UnpauseSite(name string) error {
+	unlock, _ := lockSitePause(name, true)
+	defer unlock()
 	site, err := config.FindSite(name)
 	if err != nil {
 		return fmt.Errorf("site %q not found", name)
@@ -250,6 +274,14 @@ func UnpauseSite(name string) error {
 
 	if err := ensureSiteNode(*site, cliReporter{}); err != nil {
 		return fmt.Errorf("%s stays paused: %w", site.Name, err)
+	}
+
+	// Pool and ini switches rewrite only running custom-FPM sites, so a paused
+	// one is brought up to date here, before the autostart below is re-armed.
+	if site.IsCustomFPM() {
+		if err := unpauseWriteCustomFPM(site.Name, site.PHPVersion); err != nil {
+			feedback.Warn("updating the quadlet for %s: %v", site.Name, err)
+		}
 	}
 
 	// Re-arm the container's quadlet [Install] that PauseSite stripped, before
@@ -314,6 +346,7 @@ func UnpauseSite(name string) error {
 	// runtimes; a no-op for host-proxy, whose worktree dev servers are restored by
 	// unpauseHostProxyWorktrees above.
 	restartWorktreeWorkers(site, phpVersion)
+	resumePausedWorktrees(site)
 
 	pauseNginxReload("")
 
@@ -328,8 +361,7 @@ func UnpauseSite(name string) error {
 	}
 	refreshHostProxyEnvOnResume(site, resumeMode)
 
-	resumed := site.PausedWorkers
-	resumeWorkersByName(site, resumed, phpVersion)
+	resumeSiteWorkers(site, site.PausedWorkers, phpVersion)
 
 	site.Paused = false
 	site.PausedWorkers = nil
@@ -347,6 +379,7 @@ func UnpauseSite(name string) error {
 			feedback.Warn("restoring public share: %v", err)
 		}
 	}
+	restoreCheckoutShares(site)
 
 	// The shared paused.html is left in place for other paused sites.
 
@@ -446,52 +479,14 @@ func CollectRunningWorkerNames(site *config.Site) []string {
 	return collectRunningWorkers(site)
 }
 
-// CollectDeclaredWorkerNames returns the workers a site has units installed
-// for. The list in .lerd.yaml is what `lerd start` brings back, so it follows
-// the units on disk rather than what happens to be running: a unit is written
-// when a worker starts and removed when it stops, while a worker that is merely
-// down keeps its own. Snapshotting the running set instead wrote a crash-looping
-// worker out of the file the next time any other worker was touched, and nothing
-// started it again (#1627).
-func CollectDeclaredWorkerNames(site *config.Site) []string {
-	declared := collectRunningWorkers(site)
-	seen := make(map[string]bool, len(declared))
-	for _, w := range declared {
-		seen[w] = true
-	}
-	installed := make(map[string]bool)
-	for _, u := range services.Mgr.ListServiceUnits("lerd-*") {
-		installed[u] = true
-	}
-	for _, u := range services.Mgr.ListTimerUnits("lerd-*") {
-		installed[strings.TrimSuffix(u, ".timer")] = true
-	}
-	if fw, ok := config.GetFrameworkForDir(site.Framework, site.Path); ok && fw.Workers != nil {
-		names := make([]string, 0, len(fw.Workers))
-		for wName := range fw.Workers {
-			names = append(names, wName)
-		}
-		sort.Strings(names)
-		for _, wName := range names {
-			if !seen[wName] && installed["lerd-"+wName+"-"+site.Name] {
-				declared = append(declared, wName)
-			}
-		}
-	}
-	return declared
-}
-
 // collectRunningWorkers returns the names of all active or restarting workers
 // for the site. Uses IsServiceActiveOrRestarting so crash-looping workers are
 // also detected and can be stopped on unlink/pause.
 func collectRunningWorkers(site *config.Site) []string {
 	var active []string
 
-	// Enumerate all workers from the framework definition. Use
-	// podman.UnitStatus rather than systemd.IsServiceActiveOrRestarting
-	// because the latter is a no-op stub on darwin, which would make
-	// every `lerd worker start … && SetProjectWorkers(CollectRunningWorkerNames)`
-	// chain wipe the workers list it just appended to.
+	// Enumerate the framework's workers through podman.UnitStatus, not
+	// systemd.IsServiceActiveOrRestarting: that is a no-op stub on darwin.
 	if fw, ok := config.GetFrameworkForDir(site.Framework, site.Path); ok && fw.Workers != nil {
 		names := make([]string, 0, len(fw.Workers))
 		for wName := range fw.Workers {
@@ -500,10 +495,11 @@ func collectRunningWorkers(site *config.Site) []string {
 		sort.Strings(names)
 		states := siteinfo.AllUnitStates()
 		for _, wName := range names {
-			unit := "lerd-" + wName + "-" + site.Name
+			units := append([]string{config.WorkerUnit(wName, site.Name, "")}, instanceWorkerUnits(site.Name, site.Path, wName)...)
 			// Scheduled workers' .service sits at inactive between timer firings.
-			if unitIsActiveOrActivating(unit) ||
-				timerIsActive(states, unit) {
+			if slices.ContainsFunc(units, func(unit string) bool {
+				return unitIsActiveOrActivating(unit) || timerIsActive(states, unit)
+			}) {
 				active = append(active, wName)
 			}
 		}
@@ -537,11 +533,23 @@ func collectRunningWorkers(site *config.Site) []string {
 // names them, so a worker only the branch declares counts too.
 func collectRunningWorktreeWorkers(site *config.Site, wtPath string) []string {
 	wtBase := config.WorktreeUnitSlug(filepath.Base(wtPath))
+	clash := site.WorktreeInstanceClash(wtPath)
+	if clash.OwnUnits {
+		return nil
+	}
 	var active []string
 	states := siteinfo.AllUnitStates()
-	for wName := range worktreeWorkerDefs(site, wtPath) {
-		unit := "lerd-" + wName + "-" + site.Name + "-" + wtBase
-		if unitIsActiveOrActivating(unit) || timerIsActive(states, unit) {
+	for wName, w := range worktreeWorkerDefs(site, wtPath) {
+		if clash.Taken() && w.IsPerInstance() {
+			continue
+		}
+		units := []string{config.WorkerUnit(wName, site.Name, wtBase)}
+		for _, inst := range config.DeclaredInstanceNames(site.Path) {
+			units = append(units, config.WorktreeInstanceWorkerUnit(wName, site.Name, inst, wtBase))
+		}
+		if slices.ContainsFunc(units, func(unit string) bool {
+			return unitIsActiveOrActivating(unit) || timerIsActive(states, unit)
+		}) {
 			active = append(active, wName)
 		}
 	}
@@ -571,7 +579,7 @@ func stopWorkersByName(site *config.Site, workers []string) {
 	removed := false
 	for _, w := range workers {
 		if w != "stripe" {
-			removed = tearDownWorker(site.Name, site.Path, w) || removed
+			removed = tearDownWorker(site.Name, site.Path, "", w) || removed
 			continue
 		}
 		if step, err := removeWorkerUnit("lerd-stripe-"+site.Name, "stripe listener"); err == nil {
@@ -584,11 +592,12 @@ func stopWorkersByName(site *config.Site, workers []string) {
 	}
 }
 
-// waitForDevServerFn blocks until a host-proxy site's dev server listens; a
-// seam so a test records the wait rather than dialling a port.
+// waitForDevServerFn blocks until a host-proxy site's dev server listens, or
+// starts building, when its build page takes over; a seam so a test records
+// the wait rather than dialling a port.
 var waitForDevServerFn = func(site *config.Site) {
 	if port := hostProxyResumeWaitPort(site); port > 0 {
-		waitForHostPort(port, 60*time.Second)
+		waitForServeOrBuild(site.Path, port, 60*time.Second)
 	}
 }
 
@@ -604,11 +613,7 @@ func resumeWorkersByName(site *config.Site, workers []string, phpVersion string)
 			continue
 		}
 		if name == "stripe" {
-			scheme := "http"
-			if site.Secured {
-				scheme = "https"
-			}
-			changed, start, err := prepareStripeStart(site.Name, site.Path, scheme+"://"+site.PrimaryDomain())
+			changed, start, err := prepareStripeStart(site.Name, site.Path, config.SiteURL(site.PrimaryDomain(), site.Secured))
 			if err != nil {
 				continue
 			}
@@ -616,28 +621,34 @@ func resumeWorkersByName(site *config.Site, workers []string, phpVersion string)
 			batch = append(batch, start)
 			continue
 		}
-		var l *workerLaunch
-		if name == hostProxyWorkerName {
-			if proj, _ := config.LoadProjectConfig(site.Path); proj != nil && proj.Proxy != nil {
-				var err error
-				if l, err = prepareHostProxyStart(site, proj.Proxy); err != nil {
-					feedback.Warn("dev server not started: %v", err)
-				}
-			}
-		} else {
+		if name != hostProxyWorkerName {
 			fw, _ := config.GetFrameworkForDir(site.Framework, site.Path)
-			l, _ = prepareWorkerStart(site.Name, site.Path, phpVersion, name, fw.Workers[name])
+			for _, inst := range workerInstances(site.Name, site.Path, name, fw.Workers[name]) {
+				l, _ := prepareWorkerStart(site.Name, site.Path, inst, phpVersion, name, fw.Workers[name])
+				if l == nil {
+					continue
+				}
+				reload = reload || l.reload
+				// Waking restores what was running, which is not a new choice to record.
+				batch = append(batch, func() error { return launchWorker(l, false) })
+			}
+			continue
+		}
+		// The dev server comes from the proxy block, not the project's worker list.
+		proj, _ := config.LoadProjectConfig(site.Path)
+		proxy := config.ProjectProxy(site.Path, proj)
+		if proxy == nil {
+			continue
+		}
+		l, err := prepareHostProxyStart(site, proxy)
+		if err != nil {
+			feedback.Warn("dev server not started: %v", err)
 		}
 		if l == nil {
 			continue
 		}
 		reload = reload || l.reload
-		// The dev server comes from the proxy block, not the project's worker list.
-		if name == hostProxyWorkerName {
-			devServer = func() error { return launchWorker(l, false) }
-			continue
-		}
-		batch = append(batch, func() error { return launchWorker(l, true) })
+		devServer = func() error { return launchWorker(l, false) }
 	}
 	if err := podman.DaemonReloadIfNeeded(reload); err != nil {
 		feedback.Warn("daemon-reload: %v", err)
@@ -653,7 +664,7 @@ func resumeWorkersByName(site *config.Site, workers []string, phpVersion string)
 // pausedPageHTML is the static HTML for the shared paused-site landing page.
 // A single file is served for all paused sites; JavaScript reads the hostname
 // and calls the correct unpause API endpoint.
-const pausedPageHTML = `<!DOCTYPE html>
+var pausedPageHTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -669,13 +680,13 @@ const pausedPageHTML = `<!DOCTYPE html>
 </head>
 <body>
   <div class="card">
-    <div class="logo">L</div>
+    ` + webserver.StatusPageLogo + `
     <h1>Site Paused</h1>
     <p class="host" id="host"></p>
     <p>This site has been paused. Resume it to restore the application and restart any workers.</p>
     <div class="actions">
       <button id="btn" class="btn-primary" onclick="resume()">Resume</button>
-      <a href="http://lerd.localhost" class="btn-secondary">Dashboard</a>
+      <a href="` + dashboard.DirectURL + `" class="btn-secondary">Dashboard</a>
     </div>
   </div>
   <script>
@@ -783,6 +794,11 @@ func pauseWorktrees(site *config.Site) {
 		return
 	}
 	for _, wt := range worktrees {
+		// Record what runs first, so unpause restarts it like the main checkout's.
+		running := collectRunningWorktreeWorkers(site, wt.Path)
+		if err := config.AddPausedWorkers(site.Name, config.WorktreeUnitSlug(filepath.Base(wt.Path)), running); err != nil {
+			feedback.Warn("recording worktree workers %s: %v", wt.Domain, err)
+		}
 		// Stop the worktree's own workers so a paused site does no background work,
 		// matching the main checkout. Covers per-worktree workers (Vite) and a
 		// host-proxy worktree's dev server (which also frees its host port). The
@@ -853,4 +869,25 @@ func restartWorktreeWorkers(site *config.Site, phpVersion string) {
 // writePausedWorktreeHTML ensures the shared paused landing page exists (same file).
 func writePausedWorktreeHTML(_ gitpkg.Worktree, parent *config.Site) error {
 	return writePausedHTML(parent)
+}
+
+// resumePausedWorktree restarts the workers a pause recorded for a worktree; a
+// seam so a test records it instead of writing units.
+var resumePausedWorktree = ResumeWorktreeWorkersForIdle
+
+// resumePausedWorktrees restarts each worktree's recorded workers, the ones
+// restartWorktreeWorkers does not start because they are not opted in.
+func resumePausedWorktrees(site *config.Site) {
+	if len(site.PausedWorktreeWorkers) == 0 {
+		return
+	}
+	worktrees, err := gitpkg.DetectWorktrees(site.Path, site.PrimaryDomain())
+	if err != nil {
+		return
+	}
+	for _, wt := range worktrees {
+		if workers := site.PausedWorktreeWorkers[config.WorktreeUnitSlug(filepath.Base(wt.Path))]; len(workers) > 0 {
+			resumePausedWorktree(site, wt.Path, workers)
+		}
+	}
 }

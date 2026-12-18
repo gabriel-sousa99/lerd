@@ -39,6 +39,7 @@ export interface WsMessage {
   // A requests frame names the site whose request list has something new.
   domain?: string;
   branch?: string;
+  instance?: string;
 }
 
 export const wsConnected = writable<boolean>(false);
@@ -97,11 +98,11 @@ let focusWatched = false;
 // The request lists on screen, newest last. Each names the site it shows, and
 // the socket follows the newest, so one list going away leaves the others
 // watched. Kept so a reconnect asks again.
-const requestWatchers: { domain: string; branch: string }[] = [];
+const requestWatchers: { domain: string; branch: string; instance: string }[] = [];
 
 function sendRequestsWatch() {
   if (!socket || socket.readyState !== WebSocket.OPEN) return;
-  const want = requestWatchers.at(-1) ?? { domain: '', branch: '' };
+  const want = requestWatchers.at(-1) ?? { domain: '', branch: '', instance: '' };
   try {
     socket.send(JSON.stringify({ type: 'requests', ...want }));
   } catch {
@@ -111,8 +112,8 @@ function sendRequestsWatch() {
 
 // watchRequests asks the server to say when a site gets a new request, until
 // the returned function is called. The server follows one site per socket.
-export function watchRequests(domain: string, branch: string): () => void {
-  const w = { domain, branch };
+export function watchRequests(domain: string, branch: string, instance = ''): () => void {
+  const w = { domain, branch, instance };
   requestWatchers.push(w);
   sendRequestsWatch();
   return () => {

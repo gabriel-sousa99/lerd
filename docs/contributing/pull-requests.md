@@ -1,3 +1,8 @@
+---
+title: "How to submit a pull request"
+description: "Sending a pull request to Lerd? These are the formatting, test and screenshot rules to follow, and the CI checks it has to pass before it's merged."
+---
+
 # Submitting a Pull Request
 
 ## Before opening a PR
@@ -33,7 +38,7 @@ make test
 
 **New functionality must include tests.** PRs that add or change behaviour without corresponding test coverage will not be merged.
 
-If your change alters something a release lane checks, update that check in `tests/vm/phases/` and its line in `tests/release-test-plan.md` in the same PR. You don't need test machines to run them; editing the check is enough, and the lanes run before each release.
+If your change alters something a release lane checks, update that check in `tests/vm/phases/` and its line in `tests/release-test-plan.md` in the same PR. You don't need test machines to run them; editing the check is enough, and the lanes run before each release. A check names its checkbox by position in its phase (`5.3` is phase 5's third box), so add a new checkbox at the end of its phase rather than in the middle; the Checkbox ids job fails a pull request that moves one already there.
 
 ### Vet
 

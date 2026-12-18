@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
@@ -72,8 +73,9 @@ func TestWorkerCmdsFor_FlagsComeFromTheTuneCommand(t *testing.T) {
 				t.Errorf("--queue default: got %q, want %q", got, "default")
 			}
 		case "schedule:start":
-			if c.Flags().HasFlags() {
-				t.Error("a worker without a tune_command should have no tuning flags")
+			usages := strings.Split(strings.TrimSpace(c.Flags().FlagUsages()), "\n")
+			if len(usages) != 2 || !strings.Contains(usages[0], "-i, --instance") || !strings.Contains(usages[1], "--main") {
+				t.Errorf("a worker without a tune_command should have only -i and --main, got:\n%s", c.Flags().FlagUsages())
 			}
 		}
 	}
@@ -111,27 +113,80 @@ func TestRequiredServiceFor(t *testing.T) {
 	}
 
 	site := t.TempDir()
-	if got := requiredServiceFor(site, worker); got != "" {
+	if got := requiredServiceFor(site, nil, worker); got != "" {
 		t.Errorf("no .env: got %q, want none", got)
 	}
 
 	writeSiteEnv(t, site, "QUEUE_CONNECTION=database\n")
-	if got := requiredServiceFor(site, worker); got != "" {
+	if got := requiredServiceFor(site, nil, worker); got != "" {
 		t.Errorf("database queue: got %q, want none", got)
 	}
 
 	writeSiteEnv(t, site, "QUEUE_CONNECTION=redis\n")
-	if got := requiredServiceFor(site, worker); got != "redis" {
+	if got := requiredServiceFor(site, nil, worker); got != "redis" {
 		t.Errorf("redis queue: got %q, want %q", got, "redis")
 	}
 
 	unconditional := config.FrameworkWorker{RequiresService: &config.WorkerService{Name: "redis"}}
-	if got := requiredServiceFor(t.TempDir(), unconditional); got != "redis" {
+	if got := requiredServiceFor(t.TempDir(), nil, unconditional); got != "redis" {
 		t.Errorf("unconditional requirement: got %q, want %q", got, "redis")
 	}
 
-	if got := requiredServiceFor(site, config.FrameworkWorker{}); got != "" {
+	if got := requiredServiceFor(site, nil, config.FrameworkWorker{}); got != "" {
 		t.Errorf("worker without a requirement: got %q, want none", got)
+	}
+}
+
+// After lerd service use on a redis server, the queue worker neither waits for
+// nor orders itself after lerd's own redis.
+func TestRequiredServiceFor_AnExternalServerFillsTheRole(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	worker := config.FrameworkWorker{
+		Command:         "php artisan queue:work",
+		RequiresService: &config.WorkerService{Name: "redis", WhenEnv: "QUEUE_CONNECTION=redis"},
+	}
+	site := t.TempDir()
+	writeSiteEnv(t, site, "QUEUE_CONNECTION=redis\n")
+	saveExternal(t, &config.CustomService{Name: "cache", Family: "redis",
+		External: &config.ExternalDB{Host: "cache.lan", Port: 6380}}, "pw")
+	if err := os.WriteFile(filepath.Join(site, ".lerd.yaml"), []byte("services:\n  - cache\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := requiredServiceFor(site, nil, worker); got != "" {
+		t.Errorf("external redis: got %q, want none", got)
+	}
+	if got := requiredServiceUnit(site, nil, worker); got != "" {
+		t.Errorf("external redis: unit ordered after %q, want nothing", got)
+	}
+	if msg := missingRequiredServiceMsg("queue", site, nil, worker); msg != "" {
+		t.Errorf("external redis: start refused: %s", msg)
+	}
+
+	if err := os.WriteFile(filepath.Join(site, ".lerd.yaml"), []byte("services:\n  - redis\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := requiredServiceFor(site, nil, worker); got != "redis" {
+		t.Errorf("lerd's redis: got %q, want %q", got, "redis")
+	}
+}
+
+// The when_env check reads .env as dotenv does, so an inline comment after
+// the value still names Redis as the queue's connection.
+func TestRequiredServiceFor_ignoresAnInlineComment(t *testing.T) {
+	worker := config.FrameworkWorker{
+		Command:         "php artisan queue:work",
+		RequiresService: &config.WorkerService{Name: "redis", WhenEnv: "QUEUE_CONNECTION=redis"},
+	}
+	site := t.TempDir()
+	writeSiteEnv(t, site, "QUEUE_CONNECTION=redis # was database\n")
+	if got := requiredServiceFor(site, nil, worker); got != "redis" {
+		t.Errorf("got %q, want redis", got)
+	}
+	writeSiteEnv(t, site, "QUEUE_CONNECTION=database # not redis\n")
+	if got := requiredServiceFor(site, nil, worker); got != "" {
+		t.Errorf("on database: got %q, want none", got)
 	}
 }
 

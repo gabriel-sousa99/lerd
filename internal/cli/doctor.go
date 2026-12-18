@@ -118,8 +118,13 @@ func runDoctorInto(w io.Writer, useColor bool) (DoctorReport, error) {
 		fail("podman binary", "not found in PATH", "install podman: https://podman.io/docs/installation")
 		rep.fixLast(manualFix)
 	} else if runErr := podman.RunSilent("info"); runErr != nil {
-		fail("podman", "podman info failed — daemon not running?", podmanDaemonHint())
-		rep.fixLast(manualFix)
+		switch status, msg, hint := podmanUnreachableFinding(machineStoppedByChoice()); status {
+		case "info":
+			info("podman", msg)
+		default:
+			fail("podman", msg, hint)
+			rep.fixLast(manualFix)
+		}
 	} else {
 		ok("podman")
 	}
@@ -420,6 +425,15 @@ func runDoctorInto(w io.Writer, useColor bool) (DoctorReport, error) {
 			rep.fixLast(manualFixWith(lanWideBindHint))
 		}
 
+		for _, origin := range cfg.UI.TrustedOrigins {
+			if bad, plain := trustedOriginFinding(origin); bad != "" {
+				fail("dashboard trusted origin", bad,
+					"set ui.trusted_origins in "+cfgFile+" to exact addresses, e.g. https://lerd.example.com")
+			} else if plain != "" {
+				warn("dashboard trusted origin", plain)
+			}
+		}
+
 		for _, dir := range cfg.ParkedDirectories {
 			if _, statErr := os.Stat(dir); os.IsNotExist(statErr) {
 				warn(fmt.Sprintf("parked dir: %s", truncate(dir, 26)), "directory does not exist — run: mkdir -p "+dir)
@@ -710,10 +724,11 @@ func runDoctorInto(w io.Writer, useColor bool) (DoctorReport, error) {
 	// check surfaces the failure so the user gets a real diagnosis.
 	section = "Container → Host connectivity"
 	fmt.Fprintln(w, "\n[Container → Host connectivity]")
-	if !services.Mgr.IsActive(podman.WebServerUnit) {
-		warn("host reachability probe", "skipped — lerd-nginx not running (start lerd first)")
-	} else if !services.Mgr.IsActive("lerd-ui") {
-		warn("host reachability probe", "skipped — lerd-ui not running (the probe targets its :7073 listener)")
+	skip, skipWarns := hostProbeSkipReason(services.Mgr.IsActive(podman.WebServerUnit), config.NginxOnHost(), services.Mgr.IsActive("lerd-ui"))
+	if skip != "" && skipWarns {
+		warn("host reachability probe", skip)
+	} else if skip != "" {
+		info("host reachability probe", skip)
 	} else if ip := podman.DetectHostGatewayIPProbeOnly(); ip != "" {
 		ok(fmt.Sprintf("host reachable from containers (%s)", ip))
 	} else {
@@ -849,4 +864,16 @@ func phpMountsFinding(stale []string) (string, bool) {
 		return "", false
 	}
 	return "mounts folders that no longer exist, so PHP-FPM cannot start: " + strings.Join(stale, ", "), true
+}
+
+// trustedOriginFinding returns what doctor says about one ui.trusted_origins entry.
+func trustedOriginFinding(entry string) (fail, warn string) {
+	origin, err := config.NormalizeOrigin(entry)
+	if err != nil {
+		return err.Error() + "; ignored", ""
+	}
+	if strings.HasPrefix(origin, "http://") {
+		return "", origin + " is plain http, so anyone on the network can serve a page as it and drive lerd; put the proxy on https"
+	}
+	return "", ""
 }

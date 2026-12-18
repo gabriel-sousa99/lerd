@@ -11,6 +11,7 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
 	"github.com/gabriel-sousa99/lerd/internal/lifecycle"
+	"github.com/gabriel-sousa99/lerd/internal/siteops"
 	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
@@ -185,7 +186,6 @@ func RunWorktreeAdd(site *config.Site, req WorktreeAddRequest, log io.Writer) (s
 	if branchInput == "" {
 		branchInput = req.ExistingBranch
 	}
-	branch := gitpkg.SanitizeBranch(branchInput)
 	checkoutPath, err := gitpkg.WorktreeCheckoutPath(site.Path, branchInput)
 	if err != nil {
 		return "", "", capturer.warnings, err
@@ -209,16 +209,25 @@ func RunWorktreeAdd(site *config.Site, req WorktreeAddRequest, log io.Writer) (s
 		logf(log, "[WARN] writing .git/info/exclude: %v", err)
 	}
 
+	// Asked of git once it is there: another worktree may hold the plain name.
+	branch := gitpkg.BranchKey(site.Path, branchInput)
+	if wt, ok := gitpkg.WorktreeAt(site.Path, site.PrimaryDomain(), checkoutPath); ok {
+		branch = wt.Branch
+	}
+
 	if seeded, err := SeedWorktreeSQLite(site, checkoutPath); err != nil {
 		logf(log, "[WARN] SQLite database: %v", err)
 	} else if seeded {
 		logf(log, "Copied the SQLite database from main.")
 	}
 
-	worktreeDomain := branch + "." + site.PrimaryDomain()
+	worktreeDomain := siteops.WorktreeDomainOr(site, branch)
+	if note := yieldedDomainNote(site, branch, worktreeDomain); note != "" {
+		logf(log, "%s", note)
+	}
 	logf(log, "Installing dependencies (composer + JS)...")
 	warnsBefore := len(capturer.warnings)
-	gitpkg.EnsureWorktreeDeps(site.Path, checkoutPath, worktreeDomain, site.Secured, log)
+	gitpkg.EnsureNewWorktreeDeps(site.Path, checkoutPath, worktreeDomain, site.Secured, log)
 	if len(capturer.warnings) == warnsBefore {
 		logf(log, "Dependencies installed.")
 	}
@@ -237,11 +246,7 @@ func RunWorktreeAdd(site *config.Site, req WorktreeAddRequest, log io.Writer) (s
 		}
 	}
 
-	scheme := "http"
-	if site.Secured {
-		scheme = "https"
-	}
-	logf(log, "Worktree ready: %s://%s.%s", scheme, branch, site.PrimaryDomain())
+	logf(log, "Worktree ready: %s", config.SiteURL(worktreeDomain, site.Secured))
 	return branch, checkoutPath, capturer.warnings, nil
 }
 
@@ -329,4 +334,20 @@ func RemoveWorktreeAndCleanup(site *config.Site, branch string, force, dropDB bo
 	}
 	logf(log, "Worktree %q removed.", branch)
 	return nil
+}
+
+// yieldedDomainNote says why a worktree is not on its branch's own address.
+func yieldedDomainNote(site *config.Site, branch, domain string) string {
+	slug := branch
+	wts, _ := gitpkg.DetectWorktrees(site.Path, site.PrimaryDomain())
+	for _, wt := range wts {
+		if wt.Branch == branch {
+			slug = gitpkg.SanitizeBranch(wt.GitBranch)
+		}
+	}
+	own := slug + "." + site.PrimaryDomain()
+	if domain == own {
+		return ""
+	}
+	return own + " is already taken, so this worktree answers on " + domain
 }

@@ -31,9 +31,12 @@ func TestWriteDumpBridgeAssets_WritesPHPAndIni(t *testing.T) {
 	if _, err := os.Stat(config.DumpsBridgeFile()); err != nil {
 		t.Fatalf("stat bridge stub: %v", err)
 	}
-	php, err := os.ReadFile(config.DumpsBridgeImplFile())
+	if _, err := os.Stat(config.DumpsBridgeImplFile()); err != nil {
+		t.Fatalf("stat bridge impl: %v", err)
+	}
+	php, err := os.ReadFile(config.DumpsBridgeFile())
 	if err != nil {
-		t.Fatalf("read bridge impl: %v", err)
+		t.Fatalf("read bridge stub: %v", err)
 	}
 	if !strings.Contains(string(php), "enabled.flag") {
 		t.Errorf("bridge content missing sentinel check: %s", string(php)[:min(80, len(string(php)))])
@@ -194,7 +197,7 @@ func TestDumpBridgeStubIsPHP5Parseable(t *testing.T) {
 	if !strings.Contains(stub, "dump-bridge-impl.php") {
 		t.Error("the stub must hand over to dump-bridge-impl.php")
 	}
-	for _, tok := range []string{"function", "): ", "?string", "??", "::class", "namespace", "[]", "__DIR__"} {
+	for _, tok := range []string{"function ", "): ", "?string", "??", "::class", "namespace", "[]", "__DIR__"} {
 		if strings.Contains(stub, tok) {
 			t.Errorf("stub contains %q, which PHP 5.3 cannot parse or which is unnecessary here", tok)
 		}

@@ -84,7 +84,7 @@ Check 'C.10 npm.exe -v' ($got -match '^\d+\.\d+') $got
 $got = In $unc { npx --version }
 Check 'C.10 npx.exe --version' ($got -match '^\d+\.\d+') $got
 $got = In $unc { laravel --version }
-Check 'C.11 laravel.exe --version' ($got -match 'Laravel Installer') $got
+Check 'C.11 laravel.exe --version' ($got -match 'Laravel CLI') $got
 $got = In $unc { '<?php echo 40+2;' | php }
 Check 'C.12 stdin piped into php' ($got.Trim() -eq '42') $got
 $got = In $unc { php -r "echo 'a b';" }
@@ -98,6 +98,9 @@ $got = In $unc { php "$win\t.php" }
 Check 'C.15 a C:\ path argument reaches php' ($got.Trim() -eq 'from windows') $got
 $got = In $win { composer validate --no-check-publish --no-check-all "--working-dir=$unc" }
 Check 'C.16 a \\wsl.localhost path in --flag=' ($LASTEXITCODE -eq 0 -and $got -match 'valid') $got
+$slashed = "//wsl.localhost/$Distro/home/$User/Projects/$Site"
+$got = In $win { composer validate --no-check-publish --no-check-all "--working-dir=$slashed" }
+Check 'C.22 the same path with forward slashes, as PhpStorm passes it' ($LASTEXITCODE -eq 0 -and $got -match 'valid') $got
 $dump = Join-Path $win 'cli.sql'
 Remove-Item -Force -ErrorAction SilentlyContinue $dump
 $got = In $unc { lerd db:export -o $dump } -All

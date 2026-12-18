@@ -60,6 +60,9 @@ type Manifest struct {
 	// Schedules run on their own, every so often, once the user has allowed
 	// the plugin to run on a schedule.
 	Schedules []Schedule `yaml:"schedules,omitempty" json:"schedules,omitempty"`
+	// Processes are long-lived executables lerd runs as supervised units,
+	// started and stopped by the plugin through lerd.
+	Processes []Process `yaml:"processes,omitempty" json:"processes,omitempty"`
 }
 
 // Schedule is an executable lerd runs every Every while the dashboard's
@@ -244,9 +247,15 @@ func (p *Plugin) validate() error {
 	if err := p.validateSchedules(); err != nil {
 		return err
 	}
+	if err := p.validateProcesses(); err != nil {
+		return err
+	}
 	for job, run := range p.Provides {
 		if !jobs[job] {
 			return fmt.Errorf("provides unknown job %q", job)
+		}
+		if job == JobMailNotification && !p.Notifications {
+			return fmt.Errorf("provides %s needs notifications: true", job)
 		}
 		if err := p.checkExecutable(run); err != nil {
 			return err
@@ -452,6 +461,7 @@ func (p *Plugin) Surfaces() []string {
 	add("frameworks", p.ships(config.PluginFrameworks))
 	add("notifications", p.Notifications)
 	add("schedules", len(p.Schedules) > 0)
+	add("processes", len(p.Processes) > 0)
 	return out
 }
 

@@ -32,12 +32,17 @@
     toggleMCP
   } from '$stores/autostart';
   import { idleEnabled, idleTimeoutMinutes, idleServices, loadIdle, saveIdle } from '$stores/idle';
+  import { fpmOnDemand, loadFpmOnDemand, saveFpmOnDemand } from '$stores/phpOnDemand';
+  import { phpRuntime, loadPHPRuntime } from '$stores/phpRuntime';
+  import { notifyLocalFailure } from '$lib/notify';
   import { setStreamingEnabled } from '$stores/workspaces';
   import Toggle from '$components/Toggle.svelte';
   import DetailButton from '$components/DetailButton.svelte';
   import Icon from '$components/Icon.svelte';
   import StatusPill from '$components/StatusPill.svelte';
   import SettingsCard from '$components/SettingsCard.svelte';
+  import SettingsPage from '$components/SettingsPage.svelte';
+  import SettingsList from '$components/SettingsList.svelte';
   import SettingRow from '$components/SettingRow.svelte';
   import SettingToggle from '$components/SettingToggle.svelte';
   import LANServicesSetting from './LANServicesSetting.svelte';
@@ -73,6 +78,8 @@
     loadRemoteControl();
     loadAutostart();
     loadIdle();
+    loadFpmOnDemand();
+    loadPHPRuntime();
   });
 
   const userPalettes = $derived($palettes.filter((p) => p.source === 'user'));
@@ -102,6 +109,18 @@
       await saveIdle({ services: !$idleServices });
     } finally {
       idleBusy = false;
+    }
+  }
+
+  // Restarts every PHP-FPM container, so it takes a few seconds and can fail.
+  let fpmBusy = $state(false);
+  async function onToggleFpmOnDemand() {
+    fpmBusy = true;
+    try {
+      const err = await saveFpmOnDemand(!$fpmOnDemand);
+      if (err) notifyLocalFailure('php_ondemand', m.system_idle_fpm(), err);
+    } finally {
+      fpmBusy = false;
     }
   }
 
@@ -245,8 +264,8 @@
     {#snippet trailing()}<VersionPill />{/snippet}
   </DetailHeader>
 
-  <div class="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 @container">
-    <div class="rounded-xl border border-gray-100 dark:border-lerd-border bg-white dark:bg-lerd-card divide-y divide-gray-100 dark:divide-lerd-border">
+  <SettingsPage>
+    <SettingsList>
     <div class="px-4 py-3">
       <div class="flex items-center justify-between gap-3">
         <div class="min-w-0 text-sm">
@@ -491,9 +510,9 @@
           titleOff={m.system_idle_toggleOff()}
         />
       {/snippet}
-      <div class="grid @3xl:grid-cols-2 gap-x-8 gap-y-3 mt-3">
-      <div class="flex items-center justify-between gap-4">
-        <p class="text-xs text-gray-500 dark:text-gray-400">{m.system_idle_timeoutLabel()}</p>
+    </SettingRow>
+    <SettingRow title={m.system_idle_timeoutLabel()}>
+      {#snippet control()}
         {#if $accessMode.localControl}
           <div class="flex items-center gap-2">
             <input
@@ -511,12 +530,10 @@
         {:else}
           <span class="text-xs text-gray-500 dark:text-gray-400">{idleMinutesInput} {m.system_idle_minutes()}</span>
         {/if}
-      </div>
-      <div class="flex items-center justify-between gap-4">
-        <div>
-          <p class="text-xs text-gray-700 dark:text-gray-300">{m.system_idle_services()}</p>
-          <p class="text-xs text-gray-500 dark:text-gray-400">{m.system_idle_servicesHint()}</p>
-        </div>
+      {/snippet}
+    </SettingRow>
+    <SettingRow title={m.system_idle_services()} description={m.system_idle_servicesHint()}>
+      {#snippet control()}
         {#if $accessMode.localControl}
           <Toggle
             on={$idleServices}
@@ -532,10 +549,25 @@
             label={$idleServices ? m.common_enabled() : m.common_disabled()}
           />
         {/if}
-      </div>
-      </div>
+      {/snippet}
     </SettingRow>
-    </div>
+    <!-- Native pools are always ondemand, so there is nothing to switch there. -->
+    {#if $phpRuntime !== 'native'}
+      <SettingRow title={m.system_idle_fpm()} description={m.system_idle_fpmHint()}>
+        {#snippet control()}
+          {#if $accessMode.localControl}
+            <Toggle on={$fpmOnDemand} loading={fpmBusy} onclick={onToggleFpmOnDemand} title={m.system_idle_fpm()} />
+          {:else}
+            <StatusPill
+              size="sm"
+              tone={$fpmOnDemand ? 'ok' : 'muted'}
+              label={$fpmOnDemand ? m.common_enabled() : m.common_disabled()}
+            />
+          {/if}
+        {/snippet}
+      </SettingRow>
+    {/if}
+    </SettingsList>
 
     {#if $status.dns?.enabled !== false}
     <SettingsCard>
@@ -764,7 +796,7 @@
       {#if $remoteControl.error}<p class="text-xs text-red-500 mt-2">{$remoteControl.error}</p>{/if}
     </SettingsCard>
     {/if}
-  </div>
+  </SettingsPage>
 </div>
 
 <ImportThemeModal open={importThemeOpen} onclose={() => (importThemeOpen = false)} />

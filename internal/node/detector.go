@@ -38,12 +38,24 @@ func SafeVersion(v string) string {
 //  5. package.json engines.node
 //  6. global config default
 func DetectVersion(dir string) (string, error) {
+	dir = projectDirAbove(dir)
 	// 1. .lerd.yaml — explicit lerd override takes top priority
 	if v := pinnedVersion(dir); v != "" {
 		return v, nil
 	}
 	v, _ := UnpinnedVersion(dir)
 	return v, nil
+}
+
+// projectDirAbove returns the directory holding the outermost node_modules dir
+// is under, or dir itself. A dependency's install script runs node from its own
+// folder, and must get the project's Node, not one from the package's engines.
+func projectDirAbove(dir string) string {
+	sep := string(filepath.Separator)
+	if i := strings.Index(dir+sep, sep+"node_modules"+sep); i > 0 {
+		return dir[:i]
+	}
+	return dir
 }
 
 // pinnedVersion returns the node_version override for dir (.lerd.yaml, or
@@ -201,4 +213,15 @@ func parseNodeConstraint(constraint string) string {
 		return m[1]
 	}
 	return ""
+}
+
+// IsProject reports whether dir is a Node project: a package.json, .nvmrc or
+// .node-version, none of which exist in a project in another language.
+func IsProject(dir string) bool {
+	for _, f := range []string{"package.json", ".nvmrc", ".node-version"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
+			return true
+		}
+	}
+	return false
 }

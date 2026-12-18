@@ -701,12 +701,18 @@ _answers() {
   }
 }
 
+# _offered runs an offer, then saves its choice as a finished lerd install allows.
+_offered() {
+  LERD_CONFIG_DIR="$d"; touch "$d/config.yaml"
+  "$1" && save_notify_target
+}
+
 @test "offer_desktop_app with flatpak installs the app and selects native without a second question" {
   local d; d="$(_fake_lerd_dir)"; rm -f "$d/asked"
   INSTALL_DIR="$d"; BINARY="lerd"
   _fake_flatpak "$d" 0
   _answers y
-  run offer_desktop_app
+  run _offered offer_desktop_app
   [ "$status" -eq 0 ]
   grep -q "flatpak install --user .*lerd.flatpakref" "$d/calls"
   grep -q "notify target native" "$d/calls"
@@ -718,7 +724,7 @@ _answers() {
   INSTALL_DIR="$d"; BINARY="lerd"
   _fake_flatpak "$d" 0 0
   _answers
-  run offer_desktop_app
+  run _offered offer_desktop_app
   [ "$status" -eq 0 ]
   ! grep -q "flatpak install" "$d/calls"
   grep -q "notify target native" "$d/calls"
@@ -730,7 +736,7 @@ _answers() {
   INSTALL_DIR="$d"; BINARY="lerd"
   _fake_flatpak "$d" 0
   _answers n y
-  run offer_desktop_app
+  run _offered offer_desktop_app
   [ "$status" -eq 0 ]
   ! grep -q "flatpak install" "$d/calls"
   grep -q "notify target native" "$d/calls"
@@ -743,7 +749,7 @@ _answers() {
   INSTALL_DIR="$d"; BINARY="lerd"
   _fake_flatpak "$d" 1
   _answers y n
-  run offer_desktop_app
+  run _offered offer_desktop_app
   [ "$status" -eq 0 ]
   [[ "$output" == *"Could not install"* ]]
   grep -q "notify target browser" "$d/calls"
@@ -755,7 +761,7 @@ _answers() {
   INSTALL_DIR="$d"; BINARY="lerd"
   command() { [ "$1 $2" = "-v flatpak" ] && return 1; builtin command "$@"; }
   _answers n
-  run offer_desktop_app
+  run _offered offer_desktop_app
   [ "$status" -eq 0 ]
   grep -q "notify target browser" "$d/calls"
   [ "$(wc -l < "$d/asked")" -eq 1 ]
@@ -947,7 +953,7 @@ EOF
   INSTALL_DIR="$d"; BINARY="lerd"
   desktop_app_macos_path() { echo /Applications/Lerd.app; }
   _answers
-  run offer_desktop_app_macos
+  run _offered offer_desktop_app_macos
   [ "$status" -eq 0 ]
   grep -q "notify target native" "$d/calls"
   [ ! -f "$d/asked" ]
@@ -959,7 +965,7 @@ EOF
   desktop_app_macos_path() { return 1; }
   install_desktop_app_macos() { echo installed >> "$d/calls"; }
   _answers y
-  run offer_desktop_app_macos
+  run _offered offer_desktop_app_macos
   [ "$status" -eq 0 ]
   grep -q "installed" "$d/calls"
   grep -q "notify target native" "$d/calls"
@@ -974,7 +980,7 @@ EOF
   desktop_app_macos_path() { return 1; }
   install_desktop_app_macos() { echo installed >> "$d/calls"; }
   _answers n
-  run offer_desktop_app_macos
+  run _offered offer_desktop_app_macos
   [ "$status" -eq 0 ]
   [ ! -f "$d/calls" ]
   [[ "$output" == *"lerd-desktop/releases/latest"* ]]
@@ -987,7 +993,7 @@ EOF
   desktop_app_macos_path() { return 1; }
   install_desktop_app_macos() { return 1; }
   _answers y
-  run offer_desktop_app_macos
+  run _offered offer_desktop_app_macos
   [ "$status" -eq 0 ]
   [[ "$output" == *"Could not install"* ]]
   [ ! -f "$d/calls" ]
@@ -1010,8 +1016,9 @@ EOF
 # ── install_desktop_app_macos ─────────────────────────────────────────────────
 
 # _fake_macos_tools writes stand-ins for the macOS tools and prints their dir:
-# the DMG mounts with a Lerd.app inside, and codesign reports team $1 and
-# exits $2 on verify. Callers put the dir on PATH themselves.
+# the DMG mounts with a Lerd.app inside, and codesign, signed by team $1,
+# passes only a verify that asks for Apple's certificate for Lerd's team, and
+# exits $2 when that verify fails anyway. Callers put the dir on PATH themselves.
 _fake_macos_tools() {
   local team="$1" verify_rc="$2"
   local d="$BATS_TMPDIR/macbin-$$"; rm -rf "$d"; mkdir -p "$d"
@@ -1025,8 +1032,12 @@ fi
 EOF
   cat > "$d/codesign" <<EOF
 #!/usr/bin/env bash
-[ "\$1" = --verify ] && exit $verify_rc
-echo "TeamIdentifier=$team" >&2
+[ "$verify_rc" = 0 ] || exit $verify_rc
+[ "$team" = "$DESKTOP_TEAM_ID" ] || exit 3
+for a in "\$@"; do
+  [ "\$a" = '-R=anchor apple generic and certificate leaf[subject.OU] = "$DESKTOP_TEAM_ID"' ] && exit 0
+done
+exit 3
 EOF
   printf '#!/usr/bin/env bash\ncp -R "$1" "$2"\n' > "$d/ditto"
   chmod +x "$d/hdiutil" "$d/codesign" "$d/ditto"
@@ -1067,6 +1078,18 @@ _macos_apps() {
   [ ! -e "$MACOS_APPS_DIR/Lerd.app" ]
 }
 
+@test "install_desktop_app_macos leaves the launcher in place when the copy fails" {
+  local d; d="$(_fake_macos_tools "$DESKTOP_TEAM_ID" 0)"; PATH="$d:$PATH"; _macos_apps
+  printf '#!/usr/bin/env bash\nmkdir -p "$2/Contents"; exit 1\n' > "$d/ditto"
+  mkdir -p "$MACOS_APPS_DIR/Lerd.app/launcher"
+  desktop_app_slot() { return 0; }
+  fetch() { echo dmg > "$2"; }
+  run install_desktop_app_macos
+  [ "$status" -ne 0 ]
+  [ -d "$MACOS_APPS_DIR/Lerd.app/launcher" ]
+  [ -z "$(ls -A "$MACOS_APPS_DIR" | grep partial)" ]
+}
+
 @test "install_desktop_app_macos stops when the download fails, mounting nothing" {
   local d; d="$(_fake_macos_tools "$DESKTOP_TEAM_ID" 0)"; PATH="$d:$PATH"; _macos_apps
   fetch() { return 22; }
@@ -1078,16 +1101,278 @@ _macos_apps() {
 
 # ── ask_php_runtime / apply_php_runtime ───────────────────────────────────────
 
-@test "ask_php_runtime picks native on yes" {
-  ask() { return 0; }
+@test "ask_php_runtime keeps containers when there is no terminal to ask" {
+  have_tty() { return 1; }
+  ask_yes() { return 0; }
+  host_memory_gib() { echo 16; }
+  ask_php_runtime >/dev/null
+  [ "$PHP_RUNTIME" = "container" ]
+}
+
+@test "ask_php_runtime picks native on the default answer" {
+  have_tty() { return 0; }
+  ask_yes() { return 0; }
   ask_php_runtime >/dev/null
   [ "$PHP_RUNTIME" = "native" ]
 }
 
-@test "ask_php_runtime keeps containers on the default answer" {
-  ask() { return 1; }
+@test "ask_php_runtime keeps containers on no" {
+  ask_yes() { return 1; }
+  host_memory_gib() { echo 16; }
   ask_php_runtime >/dev/null
   [ "$PHP_RUNTIME" = "container" ]
+}
+
+@test "ask_php_runtime warns an 8 GB Mac that picks containers" {
+  ask_yes() { return 1; }
+  host_memory_gib() { echo 8; }
+  run ask_php_runtime
+  [[ "$output" == *"2 GB"* ]]
+}
+
+@test "ask_php_runtime does not warn a 16 GB Mac that picks containers" {
+  ask_yes() { return 1; }
+  host_memory_gib() { echo 16; }
+  run ask_php_runtime
+  [[ "$output" != *"2 GB"* ]]
+}
+
+@test "ask_php_runtime does not warn when native is picked" {
+  have_tty() { return 0; }
+  ask_yes() { return 0; }
+  host_memory_gib() { echo 8; }
+  run ask_php_runtime
+  [[ "$output" != *"2 GB"* ]]
+}
+
+@test "host_memory_gib reads the Mac's RAM in GB" {
+  sysctl() { echo 17179869184; }
+  [ "$(host_memory_gib)" = "16" ]
+}
+
+@test "run_lerd_install hands the runtime choice to lerd install" {
+  local d; d="$(_fake_lerd_dir)"
+  printf '#!/usr/bin/env bash\necho "$LERD_PHP_RUNTIME $*" >> "%s/calls"\n' "$d" > "$d/lerd"
+  INSTALL_DIR="$d"; BINARY="lerd"; PHP_RUNTIME="native"
+  have_tty() { return 1; }
+  run run_lerd_install --dns managed
+  [ "$status" -eq 0 ]
+  grep -q "^native install --dns managed$" "$d/calls"
+}
+
+@test "run_lerd_install tells lerd install the script already offered the desktop app" {
+  local d; d="$(_fake_lerd_dir)"
+  printf '#!/usr/bin/env bash\necho "asked=$LERD_DESKTOP_APP_ASKED" >> "%s/calls"\n' "$d" > "$d/lerd"
+  INSTALL_DIR="$d"; BINARY="lerd"
+  have_tty() { return 1; }
+  desktop_app_macos_path() { echo /Applications/Lerd.app; }
+  offer_desktop_app_macos >/dev/null
+  run run_lerd_install
+  [ "$status" -eq 0 ]
+  grep -q "^asked=1$" "$d/calls"
+}
+
+@test "run_lerd_install passes a no to the desktop app on to lerd install" {
+  local d; d="$(_fake_lerd_dir)"
+  printf '#!/usr/bin/env bash\necho "asked=$LERD_DESKTOP_APP_ASKED" >> "%s/calls"\n' "$d" > "$d/lerd"
+  INSTALL_DIR="$d"; BINARY="lerd"
+  have_tty() { return 1; }
+  desktop_app_macos_path() { return 1; }
+  _answers n
+  offer_desktop_app_macos >/dev/null
+  run run_lerd_install
+  [ "$status" -eq 0 ]
+  grep -q "^asked=declined$" "$d/calls"
+}
+
+@test "run_lerd_install leaves the desktop app question to lerd install when the script did not ask" {
+  local d; d="$(_fake_lerd_dir)"
+  printf '#!/usr/bin/env bash\necho "asked=$LERD_DESKTOP_APP_ASKED" >> "%s/calls"\n' "$d" > "$d/lerd"
+  INSTALL_DIR="$d"; BINARY="lerd"
+  have_tty() { return 1; }
+  run run_lerd_install
+  [ "$status" -eq 0 ]
+  grep -q "^asked=$" "$d/calls"
+}
+
+# ── --http-port / --https-port ────────────────────────────────────────────────
+
+# _install_with runs main against a fake binary that records its arguments, with
+# every question and prerequisite out of the way.
+_install_with() {
+  local d="$BATS_TMPDIR/ports-$$"
+  mkdir -p "$d"
+  cat > "$d/new-lerd" <<EOF
+#!/usr/bin/env bash
+case "\$1" in install|notify) printf '%s ' "\$1" >> "$d/order" ;; esac
+[ "\$1" = install ] || exit 0
+echo "\$*" >> "$d/calls"
+[ -z "${INSTALL_FAILS:-}" ] || exit 1
+mkdir -p "$d/config/lerd" && touch "$d/config/lerd/config.yaml"
+EOF
+  local XDG_DATA_HOME="$d/data"
+  export XDG_DATA_HOME
+  if [ -n "${FINISHED_INSTALL:-}" ]; then
+    mkdir -p "$d/data/lerd" && echo "$FINISHED_INSTALL" > "$d/data/lerd/installed-version"
+  fi
+  chmod +x "$d/new-lerd"
+  INSTALL_DIR="$d/bin"
+  installed_version() { echo "${ALREADY_INSTALLED:-}"; }
+  have_tty() { [ -n "${ASK_DESKTOP:-}" ]; }
+  if [ -n "${ASK_DESKTOP:-}" ]; then
+    uname() { echo Linux; }
+    is_wsl() { return 1; }
+    flatpak() { return 1; }
+    ask_yes() { return 1; }
+    run_lerd_install() { "${INSTALL_DIR}/${BINARY}" install "$@"; }
+  fi
+  ask_dns_mode() { DNS_MODE="${DNS_ANSWER:-managed}"; }
+  ask_php_runtime() { :; }
+  check_prerequisites() { :; }
+  podman() { :; }
+  local XDG_CONFIG_HOME="$d/config"
+  export XDG_CONFIG_HOME
+  LERD_CONFIG_DIR="$d/config/lerd"
+  if [ -n "${SAVED_DNS:-}" ]; then
+    mkdir -p "$d/config/lerd" && printf 'dns:\n    enabled: %s\n' "$SAVED_DNS" > "$d/config/lerd/config.yaml"
+  fi
+  detect_arch() { echo amd64; }
+  resolve_version() { echo 2.0.0; }
+  download_binary() { cp "$d/new-lerd" "$3/lerd"; }
+  add_to_path() { :; }
+  star_note() { :; }
+  setup_omarchy() { :; }
+  apply_php_runtime() { :; }
+  if [ -n "${DOWNLOAD:-}" ]; then run main "$@"; else run main --local "$d/new-lerd" "$@"; fi
+  calls="$(cat "$d/calls" 2>/dev/null || true)"
+  order="$(cat "$d/order" 2>/dev/null; echo .)"; order="${order%.}"
+  rm -rf "$d"
+}
+
+@test "the port options reach lerd install" {
+  _install_with --http-port 18080 --https-port=18443
+  [ "$status" -eq 0 ]
+  [ "$calls" = "install --dns managed --http-port 18080 --https-port 18443" ]
+}
+
+@test "one port option is passed on alone" {
+  _install_with --https-port 18443
+  [ "$status" -eq 0 ]
+  [ "$calls" = "install --dns managed --https-port 18443" ]
+}
+
+@test "no port option leaves lerd install to its defaults" {
+  _install_with
+  [ "$status" -eq 0 ]
+  [ "$calls" = "install --dns managed" ]
+}
+
+@test "a bad port is refused before anything is installed" {
+  local bad
+  for bad in "--http-port abc" "--http-port 0" "--https-port 65536" "--http-port 18080 --https-port 18080" "--http-port 443" "--http-port="; do
+    # shellcheck disable=SC2086
+    _install_with $bad
+    [ "$status" -eq 1 ]
+    [ -z "$calls" ]
+    [[ "$output" == *"expected a number"* || "$output" == *"two different ports"* || "$output" == *"requires a port number"* ]]
+  done
+}
+
+@test "a port that belongs to the other protocol is refused before anything is installed" {
+  _install_with --http-port 443 --https-port 18443
+  [ "$status" -eq 1 ]
+  [ -z "$calls" ]
+  [[ "$output" == *"port 443 is for HTTPS"* ]]
+  _install_with --http-port 18080 --https-port 80
+  [ "$status" -eq 1 ]
+  [ -z "$calls" ]
+  [[ "$output" == *"port 80 is for HTTP"* ]]
+}
+
+@test "a port option without a value names the option" {
+  run bash "$INSTALLER" --http-port
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"--http-port requires a port number"* ]]
+}
+
+@test "the port options are refused on an update" {
+  run bash "$INSTALLER" --update --http-port 18080 --https-port 18443
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"lerd nginx:ports"* ]]
+}
+
+@test "the port options point an installed lerd at nginx:ports" {
+  ALREADY_INSTALLED=2.0.0 FINISHED_INSTALL=2.0.0
+  _install_with --http-port 18080 --https-port 18443
+  [ "$status" -eq 1 ]
+  [ -z "$calls" ]
+  [[ "$output" == *"lerd nginx:ports 18080 18443"* ]]
+}
+
+@test "an install that stopped early can be run again with other ports" {
+  ALREADY_INSTALLED=2.0.0
+  _install_with --http-port 18080 --https-port 18443
+  [ "$status" -eq 0 ]
+  [[ "$calls" == *"--http-port 18080 --https-port 18443"* ]]
+}
+
+@test "an install that stopped early is finished though its binary is current" {
+  ALREADY_INSTALLED=2.0.0 DOWNLOAD=1
+  _install_with --http-port 18080 --https-port 18443
+  [ "$status" -eq 0 ]
+  [[ "$calls" == *"--http-port 18080 --https-port 18443"* ]]
+}
+
+@test "an install that stopped before the DNS answer was saved asks again" {
+  ALREADY_INSTALLED=2.0.0 DNS_ANSWER=localhost
+  _install_with
+  [ "$status" -eq 0 ]
+  [ "$calls" = "install --dns localhost" ]
+}
+
+@test "an install that stopped after the DNS answer was saved keeps it" {
+  ALREADY_INSTALLED=2.0.0 SAVED_DNS=false
+  _install_with --http-port 18080
+  [ "$status" -eq 0 ]
+  [ "$calls" = "install --http-port 18080" ]
+}
+
+# Choosing a target writes config.yaml, with a DNS default nobody chose when
+# lerd install has not saved the answer yet.
+@test "the notification choice waits for lerd install" {
+  ASK_DESKTOP=1
+  _install_with
+  [ "$status" -eq 0 ]
+  [ "$order" = "install notify " ]
+}
+
+@test "a failed lerd install leaves no config with a notification choice alone" {
+  ASK_DESKTOP=1 INSTALL_FAILS=1
+  _install_with
+  [ "$status" -eq 1 ]
+  [ "$order" = "install " ]
+}
+
+@test "a lerd older than the install record keeps its DNS choice" {
+  ALREADY_INSTALLED=1.30.0 SAVED_DNS=false
+  _install_with
+  [ "$status" -eq 0 ]
+  [ "$calls" = "install" ]
+}
+
+@test "a reinstall after an uninstall that kept data keeps its DNS choice" {
+  FINISHED_INSTALL=2.0.0 SAVED_DNS=false
+  _install_with --http-port 18080
+  [ "$status" -eq 0 ]
+  [ "$calls" = "install --http-port 18080" ]
+}
+
+@test "a finished install on the latest version has nothing to do" {
+  ALREADY_INSTALLED=2.0.0 FINISHED_INSTALL=2.0.0 DOWNLOAD=1
+  _install_with
+  [ "$status" -eq 0 ]
+  [ -z "$calls" ]
+  [[ "$output" == *"up to date"* ]]
 }
 
 @test "apply_php_runtime leaves a container install alone" {

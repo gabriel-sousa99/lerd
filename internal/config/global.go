@@ -92,7 +92,13 @@ type GlobalConfig struct {
 	// releases the stack while another user's desktop is on screen and starts
 	// it again when ours is back. Off by default, Linux only.
 	MultiUser bool `yaml:"multi_user,omitempty" mapstructure:"multi_user"`
-	PHP       struct {
+	// MachineMemoryMiB is the Podman Machine size picked with `lerd machine
+	// memory`; lerd start raises a smaller VM to it instead of its recommendation.
+	MachineMemoryMiB int64 `yaml:"machine_memory_mib,omitempty" mapstructure:"machine_memory_mib"`
+	// MachineAutoStop lets the Podman Machine stay stopped while nothing lerd
+	// runs needs it, set with `lerd machine auto-stop`. macOS native PHP only.
+	MachineAutoStop bool `yaml:"machine_auto_stop,omitempty" mapstructure:"machine_auto_stop"`
+	PHP             struct {
 		DefaultVersion string            `yaml:"default_version" mapstructure:"default_version"`
 		XdebugEnabled  map[string]bool   `yaml:"xdebug_enabled"  mapstructure:"xdebug_enabled"`
 		XdebugMode     map[string]string `yaml:"xdebug_mode,omitempty" mapstructure:"xdebug_mode"`
@@ -142,6 +148,10 @@ type GlobalConfig struct {
 		// PHP version, so half a machine cannot be moved. Read it through
 		// PHPRuntimeMode().
 		Runtime string `yaml:"runtime,omitempty" mapstructure:"runtime"`
+		// FPMOnDemand runs every FPM container's pool as pm = ondemand, so its
+		// children exit after the idle-suspend timeout instead of holding the
+		// memory a served app left them. Toggled via `lerd php:ondemand`.
+		FPMOnDemand bool `yaml:"fpm_ondemand,omitempty" mapstructure:"fpm_ondemand"`
 	} `yaml:"php" mapstructure:"php"`
 	Node struct {
 		DefaultVersion string `yaml:"default_version" mapstructure:"default_version"`
@@ -169,6 +179,10 @@ type GlobalConfig struct {
 		// mcp:disable-global, so install and update stop asking.
 		GlobalDeclined bool `yaml:"global_declined,omitempty" mapstructure:"global_declined"`
 	} `yaml:"mcp" mapstructure:"mcp"`
+	DesktopApp struct {
+		// Declined records a "no" to install's desktop app question.
+		Declined bool `yaml:"declined,omitempty" mapstructure:"declined"`
+	} `yaml:"desktop_app" mapstructure:"desktop_app"`
 	Share struct {
 		// DefaultTool is the tunnel tool "lerd share" uses when no flag is
 		// given: ngrok | cloudflare | expose | serveo | localhost-run.
@@ -300,6 +314,11 @@ type GlobalConfig struct {
 		// Toggled via `lerd remote-control full-access on/off`, which only
 		// the local dashboard or a local shell can do.
 		RemoteFullAccess bool `yaml:"remote_full_access,omitempty" mapstructure:"remote_full_access"`
+
+		// TrustedOrigins are extra addresses the dashboard is opened on, such as
+		// a reverse proxy on a hostname of the user's own. A websocket handshake
+		// from one is accepted; it grants neither CORS nor a CSRF pass.
+		TrustedOrigins []string `yaml:"trusted_origins,omitempty" mapstructure:"trusted_origins"`
 
 		// Theme is the dashboard colour theme, by id: a built-in one or a file
 		// in ThemesDir. It lives here rather than in the browser so a phone on
@@ -478,6 +497,9 @@ type GlobalConfig struct {
 		// default) covers nothing until a site is included, "opt_out" covers
 		// every site until one is excluded. Read it via AutoSnapshotSelection.
 		Selection string `yaml:"selection,omitempty" mapstructure:"selection"`
+		// Databases are opted in on their own, for a database no linked site's
+		// config names. Covered whenever the schedule is on, whatever Selection says.
+		Databases []AutoSnapshotDatabase `yaml:"databases,omitempty" mapstructure:"databases"`
 	} `yaml:"auto_snapshot,omitempty" mapstructure:"auto_snapshot"`
 	// AutoCleanup lets the watcher periodically reclaim orphaned lerd images
 	// (safe tier only, never service images). On by default; set false to turn
@@ -1014,6 +1036,7 @@ func cloneGlobalConfig(in *GlobalConfig) *GlobalConfig {
 	if in.Mounts != nil {
 		out.Mounts = append([]string(nil), in.Mounts...)
 	}
+	out.UI.TrustedOrigins = slices.Clone(in.UI.TrustedOrigins)
 	if in.DNS.Upstream != nil {
 		out.DNS.Upstream = append([]string(nil), in.DNS.Upstream...)
 	}

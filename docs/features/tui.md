@@ -1,3 +1,8 @@
+---
+title: "Terminal dashboard (TUI) for local PHP sites"
+description: "Type lerd tui to manage local PHP sites, services and databases from the terminal. It's handy in a tmux pane or over SSH."
+---
+
 # Terminal Dashboard (TUI)
 
 `lerd tui` opens a full-screen dashboard in your terminal. It shows your sites, services, databases and runtimes, updates live, and drives the same reversible operations the web UI exposes without leaving the terminal.
@@ -46,11 +51,11 @@ With the sidebar focused, `↑` `↓` move, `enter` opens the row and hands focu
 
 ## Dashboard
 
-The dashboard leads with **Needs attention**: a stopped DNS, nginx or watcher, and every crashed worker, one card each. `tab` moves onto the cards, `enter` opens the site behind one, and `r` applies its fix, restarting that worker on its own unit or bringing a stopped core process back with `lerd start`. With nothing wrong it says so in one line.
+The dashboard leads with **Needs attention**: a stopped DNS, nginx or watcher, and every crashed worker, one card each. `tab` moves onto the cards, `enter` opens the site behind one, and `r` applies its fix, restarting that worker on its own unit or bringing a stopped core process back with `lerd start`. On a Mac, a Podman VM that has run out of memory since it booted gets a card too, naming the processes its kernel killed and the `lerd machine memory` command that gives it more. That card has no `r`: the restart stops every container, so it is left to the command or to the web dashboard's banner. With nothing wrong it says so in one line.
 
 Under it, **Resources** fills the first column and **System** sits in the second with **Recent** below it, both columns ending on the same row. System pairs its facts into two columns when the panel is wide enough. On a narrow pane the three stack, System first:
 
-- **Resources**: a CPU sparkline over the last few minutes, memory against the host total, and the three largest containers. Memory excludes reclaimable page cache and CPU is a share of the whole machine, the same figures the web dashboard shows, polled every 3 seconds.
+- **Resources**: a CPU sparkline over the last few minutes, memory against the host total (on macOS a bar for lerd's own processes and the machine itself against the Mac's, then one for the containers against the memory the Podman machine was given, which stays with every service asleep), and the three largest containers. Memory excludes reclaimable page cache and CPU is a share of the whole machine, the same figures the web dashboard shows, polled every 3 seconds.
 - **System**: DNS, nginx and the watcher, workers running, asleep and crashed, autostart, LAN, the lerd version with any available update, and the platform.
 
 **Recent** lists site link, pause, resume, start and stop, service add, remove, start and stop, worker fail and heal, and DNS transitions, derived live from successive snapshots since the TUI opened.

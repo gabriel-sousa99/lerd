@@ -17,10 +17,11 @@ import (
 // Worktree represents a git worktree checkout for a registered site.
 type Worktree struct {
 	Name      string // subdirectory name under .git/worktrees/
-	Branch    string // sanitized branch (subdomain-safe)
+	Branch    string // the branch's subdomain-safe key, unique within the site
 	GitBranch string // the branch as git names it, slashes and full length kept
 	Path      string // absolute path to checkout dir
-	Domain    string // "<sanitized-branch>.<siteDomain>"
+	Label     string // Branch, or a free label when something else serves on that one
+	Domain    string // "<label>.<siteDomain>"
 }
 
 // MainBranch returns the current branch of the main repo checkout at sitePath,
@@ -51,8 +52,88 @@ func IsMainRepo(sitePath string) bool {
 	return info.IsDir()
 }
 
-// DetectWorktrees returns the list of active worktrees for the given site.
+// DetectWorktrees returns the list of active worktrees for the given site, each
+// on an address nothing else of the site serves.
 func DetectWorktrees(sitePath, siteDomain string) ([]Worktree, error) {
+	wts, err := readWorktrees(sitePath)
+	if len(wts) == 0 {
+		return nil, err
+	}
+	reserved, used := reservedLabels(sitePath), map[string]bool{}
+	for _, wt := range wts {
+		used[wt.Branch] = true
+	}
+	for i := range wts {
+		wts[i].Label = wts[i].Branch
+		if reserved[wts[i].Branch] {
+			wts[i].Label = freeLabel(wts[i].Branch, func(l string) bool { return reserved[l] || used[l] })
+			used[wts[i].Label] = true
+		}
+		wts[i].Domain = wts[i].Label + "." + siteDomain
+	}
+	return wts, nil
+}
+
+// WorktreePaths lists the site's worktree checkouts without resolving their
+// addresses, for config to read while it is still resolving the instances.
+func WorktreePaths(sitePath string) []string {
+	wts, _ := listWorktrees(sitePath)
+	paths := make([]string, len(wts))
+	for i, wt := range wts {
+		paths[i] = wt.Path
+	}
+	return paths
+}
+
+// freeLabel is the first of branch-wt, branch-wt2, ... that is not taken.
+func freeLabel(branch string, taken func(string) bool) string {
+	label := branch + "-wt"
+	for n := 2; taken(label); n++ {
+		label = fmt.Sprintf("%s-wt%d", branch, n)
+	}
+	return label
+}
+
+// reservedLabels are the subdomains of the site at sitePath that a group
+// secondary, a worker or an instance serves, which a worktree yields to.
+func reservedLabels(sitePath string) map[string]bool {
+	labels := map[string]bool{}
+	site, err := config.FindSiteByPath(sitePath)
+	if err != nil {
+		return labels
+	}
+	for _, h := range append(config.WorkerSubdomainHosts(*site), site.DeclaredInstanceDomains()...) {
+		if label, ok := strings.CutSuffix(h, "."+site.PrimaryDomain()); ok {
+			labels[label] = true
+		}
+	}
+	// By name too: an instance on a domain of its own still names its database
+	// and its public address for the label.
+	for _, name := range config.DeclaredInstanceNames(sitePath) {
+		labels[name] = true
+	}
+	reg, err := config.LoadSites()
+	if err != nil {
+		return labels
+	}
+	for _, s := range reg.Sites {
+		// By group too: a rename of the main reaches its secondaries after it.
+		if s.IsGroupSecondary() && (site.IsGroupMain() && s.Group == site.Group || s.PrimaryDomain() == s.GroupSubdomain+"."+site.PrimaryDomain()) {
+			labels[s.GroupSubdomain] = true
+		}
+	}
+	return labels
+}
+
+// readWorktrees lists the site's checkouts with their keys, Domain unset.
+func readWorktrees(sitePath string) ([]Worktree, error) {
+	wts, err := listWorktrees(sitePath)
+	assignKeys(filepath.Join(sitePath, ".git", "worktrees"), wts)
+	return wts, err
+}
+
+// listWorktrees reads the checkouts git records for the site, Branch unset.
+func listWorktrees(sitePath string) ([]Worktree, error) {
 	if !IsMainRepo(sitePath) {
 		return nil, nil
 	}
@@ -83,75 +164,13 @@ func DetectWorktrees(sitePath, siteDomain string) ([]Worktree, error) {
 			continue // checkout dir gone
 		}
 
-		sanitized := SanitizeBranch(branch)
 		result = append(result, Worktree{
 			Name:      name,
-			Branch:    sanitized,
 			GitBranch: branch,
 			Path:      path,
-			Domain:    sanitized + "." + siteDomain,
 		})
 	}
 	return result, nil
-}
-
-// ServableWorktrees returns the worktrees that should be web-served for a site:
-// DetectWorktrees minus any whose subdomain is reserved by a group secondary.
-// Every path that generates a worktree vhost or certificate SAN should use this
-// rather than DetectWorktrees, so a reserved subdomain can never collide with
-// the secondary that owns it.
-func ServableWorktrees(sitePath, siteDomain string) ([]Worktree, error) {
-	wts, err := DetectWorktrees(sitePath, siteDomain)
-	if err != nil {
-		return nil, err
-	}
-	return FilterReservedWorktrees(wts), nil
-}
-
-// FilterReservedWorktrees drops any worktree whose domain a group secondary or
-// a worker subdomain of the main site already serves, since its vhost would
-// collide with theirs on the same server_name.
-func FilterReservedWorktrees(wts []Worktree) []Worktree {
-	if len(wts) == 0 {
-		return wts
-	}
-	reg, err := config.LoadSites()
-	if err != nil {
-		return wts
-	}
-	reserved := make(map[string]bool)
-	for _, s := range reg.Sites {
-		if s.Group != "" && s.GroupSubdomain != "" {
-			reserved[s.PrimaryDomain()] = true
-		}
-		// Only the site these worktrees belong to can claim their subdomains,
-		// so its definition is the only one worth loading.
-		if hasDomainUnder(wts, s.PrimaryDomain()) {
-			for _, h := range config.WorkerSubdomainHosts(s) {
-				reserved[h] = true
-			}
-		}
-	}
-	if len(reserved) == 0 {
-		return wts
-	}
-	out := wts[:0]
-	for _, wt := range wts {
-		if reserved[wt.Domain] {
-			continue
-		}
-		out = append(out, wt)
-	}
-	return out
-}
-
-func hasDomainUnder(wts []Worktree, primary string) bool {
-	for _, wt := range wts {
-		if strings.HasSuffix(wt.Domain, "."+primary) {
-			return true
-		}
-	}
-	return false
 }
 
 // readBranch reads the branch name from .git/worktrees/<name>/HEAD.
@@ -201,6 +220,10 @@ func readCheckoutPath(wtDir string) string {
 // stdout/stderr (which is what the watcher daemon's launchd unit captures
 // to lerd-watcher.log).
 func EnsureWorktreeDeps(mainRepoPath, worktreePath, worktreeDomain string, secured bool, out io.Writer) {
+	ensureWorktreeDeps(mainRepoPath, worktreePath, worktreeDomain, secured, out, true)
+}
+
+func ensureWorktreeDeps(mainRepoPath, worktreePath, worktreeDomain string, secured bool, out io.Writer, inPass bool) {
 	// Each entry: filesystem dir to seed from main, plus a sibling lockfile
 	// (or files) that gates the copy. When the worktree's lockfile differs
 	// from main's, skip the copy and let composer/npm rebuild the tree from
@@ -257,7 +280,7 @@ func EnsureWorktreeDeps(mainRepoPath, worktreePath, worktreeDomain string, secur
 	// APP_URL falling back to literal "/", etc.).
 	EnsureWorktreeEnv(mainRepoPath, worktreePath, worktreeDomain, secured)
 
-	if err := InstallDependencies(worktreePath, out); err != nil {
+	if err := installDependencies(worktreePath, out, inPass); err != nil {
 		if out != nil {
 			_, _ = io.WriteString(out, "[WARN] worktree dependency install: "+err.Error()+"\n")
 		} else {
@@ -330,6 +353,17 @@ func lockfilesMatch(mainRepoPath, worktreePath string, lockfiles []string) bool 
 	return true
 }
 
+// SyncWorktreeURL points a worktree's env at a new domain or scheme, then lays
+// its env_overrides back on top, since the URL sync alone writes the bare
+// domain over a URL the map declares.
+func SyncWorktreeURL(mainRepoPath, worktreePath, domain string, secured bool) error {
+	if err := config.SyncSiteURL(worktreePath, domain, secured); err != nil {
+		return err
+	}
+	EnsureWorktreeEnv(mainRepoPath, worktreePath, domain, secured)
+	return nil
+}
+
 // EnsureWorktreeEnv seeds the worktree's env file from the main repo when
 // missing (gitignored, so `git worktree add` never carries it across) and
 // rewrites the framework's url_key to the worktree domain. The env file, its
@@ -377,30 +411,28 @@ func EnsureWorktreeEnv(mainRepoPath, worktreePath, worktreeDomain string, secure
 	// url_key: none opts out (Magento keeps its base URL in the database), so the
 	// seeded file is left as copied and only its database credentials carry over.
 	if !strings.EqualFold(urlKey, "none") {
-		updates[urlKey] = scheme + "://" + worktreeDomain
+		updates[urlKey] = config.SiteURL(worktreeDomain, secured)
 	}
 	// worktree_url_keys point the seeded file at the worktree's own domain even
 	// when url_key is none, so a database-hosted base URL (Magento) is overridden
 	// and the worktree serves itself instead of redirecting to the parent.
 	for _, k := range worktreeURLKeys {
-		updates[k] = scheme + "://" + worktreeDomain + "/"
+		updates[k] = config.SiteURL(worktreeDomain, secured) + "/"
 	}
 
 	// env_overrides are dotenv KEY=VALUE templates (Laravel multi-tenancy and
 	// similar); they don't apply to the php-config formats.
-	if format == "dotenv" {
-		cfg, _ := config.LoadProjectConfig(mainRepoPath)
-		if cfg != nil && len(cfg.EnvOverrides) > 0 {
-			tmpl := worktreeTemplate(mainRepoPath, worktreeDomain, scheme)
+	if format == envfile.FormatDotenv {
+		if overrides := config.EnvOverrides(mainRepoPath, worktreeDomain, scheme, true); len(overrides) > 0 {
 			// An isolated worktree's database key belongs to SetWorktreeDBIsolated,
 			// and a template for it would clobber it on the next watcher tick.
 			dbIsolated := config.WorktreeDBIsolated(worktreePath)
 			binding := config.DBEnvBindingFor(mainRepoPath)
-			for k, v := range cfg.EnvOverrides {
+			for k, v := range overrides {
 				if dbIsolated && (k == "DB_DATABASE" || k == binding.NameKey || k == binding.URLKey) {
 					continue
 				}
-				updates[k] = tmpl.Replace(v)
+				updates[k] = v
 			}
 		}
 	}
@@ -434,27 +466,6 @@ func worktreeEnvTarget(mainRepoPath string) (envFile, format string, fw *config.
 	return envFile, format, fw, true
 }
 
-// worktreeTemplate expands the worktree placeholders. {{site}} is the legacy
-// slug of the full domain (feat_a_acme_test), {{branch}} the domain's first
-// label (feat-a) and {{parent}} the parent site's slug (acme).
-func worktreeTemplate(mainRepoPath, worktreeDomain, scheme string) *strings.Replacer {
-	branch := worktreeDomain
-	if i := strings.IndexByte(worktreeDomain, '.'); i > 0 {
-		branch = worktreeDomain[:i]
-	}
-	parent := ""
-	if s, err := config.FindSiteByPath(mainRepoPath); err == nil && s != nil {
-		parent = config.SiteSlug(s.Name)
-	}
-	return strings.NewReplacer(
-		"{{domain}}", worktreeDomain,
-		"{{scheme}}", scheme,
-		"{{site}}", config.SiteSlug(worktreeDomain),
-		"{{branch}}", branch,
-		"{{parent}}", parent,
-	)
-}
-
 // ApplyWorktreeWorkerEnv writes a framework's worktree worker_env into the
 // worktree's env file before a worker it names starts there, so the worker
 // stops sharing the parent's queue. Keys the project's env_overrides set win.
@@ -470,7 +481,7 @@ func ApplyWorktreeWorkerEnv(mainRepoPath, worktreePath, worktreeDomain string, s
 	if secured {
 		scheme = "https"
 	}
-	tmpl := worktreeTemplate(mainRepoPath, worktreeDomain, scheme)
+	tmpl := config.EnvTemplate(mainRepoPath, worktreeDomain, scheme)
 	cfg, _ := config.LoadProjectConfig(mainRepoPath)
 	updates := map[string]string{}
 	for k, v := range env {
@@ -480,12 +491,8 @@ func ApplyWorktreeWorkerEnv(mainRepoPath, worktreePath, worktreeDomain string, s
 			}
 		}
 		resolved := tmpl.Replace(v)
-		if i := strings.Index(resolved, "{{"); i >= 0 {
-			end := strings.Index(resolved[i:], "}}")
-			if end < 0 {
-				end = len(resolved) - i - 2
-			}
-			return fmt.Errorf("worktree worker_env %s uses %s, a placeholder this lerd does not know; update lerd", k, resolved[i:i+end+2])
+		if p := config.UnknownPlaceholder(resolved); p != "" {
+			return fmt.Errorf("worktree worker_env %s uses %s, a placeholder this lerd does not know; update lerd", k, p)
 		}
 		updates[k] = resolved
 	}
@@ -534,8 +541,24 @@ func copyFile(src, dst string) error {
 var nonSlugChars = regexp.MustCompile(`[^a-z0-9-]`)
 var multiHyphen = regexp.MustCompile(`-{2,}`)
 
-// SanitizeBranch converts a branch name to a subdomain-safe slug.
+// maxSlug leaves room in a 63-character DNS label for what lerd adds to a slug.
+const maxSlug = 50
+
+// SanitizeBranch converts a branch name to a subdomain-safe slug. Two branches
+// can share one, so a worktree is looked up by its Branch, never by this.
 func SanitizeBranch(branch string) string {
+	s := slugify(branch)
+	if len(s) > maxSlug {
+		s = strings.TrimRight(s[:maxSlug], "-")
+	}
+	if s == "" {
+		return "branch"
+	}
+	return s
+}
+
+// slugify is SanitizeBranch at full length.
+func slugify(branch string) string {
 	s := strings.ToLower(branch)
 	// Replace common separators with hyphens
 	s = strings.NewReplacer("/", "-", "_", "-", ".", "-").Replace(s)
@@ -543,14 +566,12 @@ func SanitizeBranch(branch string) string {
 	s = nonSlugChars.ReplaceAllString(s, "")
 	// Collapse consecutive hyphens
 	s = multiHyphen.ReplaceAllString(s, "-")
-	// Trim leading/trailing hyphens
-	s = strings.Trim(s, "-")
-	// Truncate to 50 chars
-	if len(s) > 50 {
-		s = strings.TrimRight(s[:50], "-")
-	}
-	if s == "" {
-		return "branch"
-	}
-	return s
+	return strings.Trim(s, "-")
+}
+
+// EnsureNewWorktreeDeps provisions a worktree just created, outside a reconcile
+// pass. Its install neither reads nor writes the pass's failed-lockfile memo, so
+// an install that failed for another worktree does not skip this one.
+func EnsureNewWorktreeDeps(mainRepoPath, worktreePath, worktreeDomain string, secured bool, out io.Writer) {
+	ensureWorktreeDeps(mainRepoPath, worktreePath, worktreeDomain, secured, out, false)
 }

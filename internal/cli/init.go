@@ -21,6 +21,7 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/linker"
 	nodeDet "github.com/gabriel-sousa99/lerd/internal/node"
 
+	"github.com/gabriel-sousa99/lerd/internal/webserver"
 	"github.com/spf13/cobra"
 )
 
@@ -520,12 +521,10 @@ func runCustomContainerWizard(cwd string, defaults *config.ProjectConfig, gcfg *
 		}
 	}
 
-	containerCfg := &config.ContainerConfig{
-		Port: port,
+	if containerfile == "Containerfile.lerd" {
+		containerfile = ""
 	}
-	if containerfile != "Containerfile.lerd" && containerfile != "" {
-		containerCfg.Containerfile = containerfile
-	}
+	containerCfg := containerConfigFor(defaults.Container, port, containerfile)
 
 	return &config.ProjectConfig{
 		Secured:       persistedSecured(secured, httpsAvailable, defaults.Secured),
@@ -713,10 +712,15 @@ func runHostProxyWizard(cwd string, defaults *config.ProjectConfig, gcfg *config
 		fmt.Println("config/environments/development.rb, or requests fail with \"Blocked hosts\".")
 	}
 
+	proxy := proxyConfigFor(devServer, command, port)
+	keepProxySettings(proxy, defaults.Proxy)
+	if repeatsDefinition(proxy, devServer) {
+		proxy = nil
+	}
 	return &config.ProjectConfig{
 		Secured:     persistedSecured(secured, httpsAvailable, defaults.Secured),
 		Services:    buildProjectServices(selectedServices, defaults),
-		Proxy:       proxyConfigFor(devServer, command, port),
+		Proxy:       proxy,
 		AppURL:      defaults.AppURL,
 		Domains:     defaults.Domains,
 		AppName:     defaults.AppName,
@@ -1050,7 +1054,7 @@ const (
 var rubyToolDirs = []string{miseShims, ".rbenv/shims", asdfShims}
 
 // knownRuntimes is the single source of truth for non-PHP runtime support.
-// First match wins on detection. Node's manifests mirror isNodeProject so the
+// First match wins on detection. Node's manifests mirror node.IsProject so the
 // two agree on what a Node project is.
 var knownRuntimes = []projectRuntime{
 	// Rack leads because a Rails app with jsbundling also has a package.json.
@@ -1168,6 +1172,26 @@ func proxyConfigFor(d *config.FrameworkDevServer, command string, port int) *con
 		proxy.PortEnvKey, proxy.HostEnvKey = d.PortEnvKey, d.HostEnvKey
 	}
 	return proxy
+}
+
+// keepProxySettings carries over what init doesn't ask about from the project's
+// own proxy block, so running it again changes only its answers.
+func keepProxySettings(p, prev *config.ProxyConfig) {
+	if prev == nil {
+		return
+	}
+	p.SSL, p.PortEnvKey, p.HostEnvKey, p.InjectHost = prev.SSL, prev.PortEnvKey, prev.HostEnvKey, prev.InjectHost
+}
+
+// containerConfigFor is the container block init saves: its answers on top of
+// the rest of the project's own block.
+func containerConfigFor(prev *config.ContainerConfig, port int, containerfile string) *config.ContainerConfig {
+	var c config.ContainerConfig
+	if prev != nil {
+		c = *prev
+	}
+	c.Port, c.Containerfile = port, containerfile
+	return &c
 }
 
 func devServerStartPort(d *config.FrameworkDevServer) int {
@@ -1442,17 +1466,17 @@ func settledRegistration(cwd string) (config.Site, bool) {
 	if err != nil || !plan.MatchesRegistration(*existing) {
 		return config.Site{}, false
 	}
+	// An instance declared while the watcher was not running, as by a pull, has no vhost yet.
+	if webserver.MissingInstanceVhost(*existing) != "" {
+		return config.Site{}, false
+	}
 	return *existing, true
 }
 
 // siteAddress is the URL a site answers on, for the line that reports a link
 // there was no need to run.
 func siteAddress(site config.Site) string {
-	scheme := "http"
-	if site.Secured {
-		scheme = "https"
-	}
-	return scheme + "://" + site.PrimaryDomain()
+	return config.SiteURL(site.PrimaryDomain(), site.Secured)
 }
 
 func applyProjectConfig(cwd string) error {

@@ -15,6 +15,13 @@ check, with the full output in `tests/vm/logs/`. Phase 10 (browser, tray) and
 phase 14 (macOS) stay by hand. See `tests/vm/guests.example` to describe your
 own machines; the scripts need no particular VM.
 
+While developing, run only the phases a change touches, as a list in order
+(`vm.sh run <guest> 05,06`); a long phase is cut into parts, so `6b` runs only
+phase 6's sleeping services. A phase run alone refuses a guest whose installed
+lerd differs from the pushed build in `~/rc`. `vm.sh timings <guest>` shows how
+long each phase of the last run took and its slowest checks. A release still
+runs `all`.
+
 ---
 
 ## Execution rules
@@ -157,6 +164,7 @@ phases once the next release makes it ordinary.
 | Node driven through mise by default | 1, 10, 12 |
 | The ODBC stack in every PHP image, `lerd php:odbc` | 4 |
 | `php:ports` actually publishing, tinker on the served PHP | 4 |
+| `php:ondemand` switching the FPM pool | 4 |
 | A service moving off a port taken while it was down | 5 |
 | lerd's vhost following service installs, RustFS console logins | 5 |
 | SpamAssassin scoring caught mail, admin tools fronting several engines | 5 |
@@ -316,6 +324,16 @@ Then the ways in that are not a terminal:
       start streams back unit by unit rather than leaving a dead page
 - [ ] The Linux application entry cold-starts lerd and reports its progress
 - [ ] macOS: the Lerd app's splash reads the same stream
+- [ ] `lerd install` with no terminal asks nothing about the desktop app
+- [ ] With `nginx.http_port: 18080`, `nginx.https_port: 18443`, no
+      `/etc/sysctl.d/99-lerd-ports.conf` and the limit back at 1024, `lerd install`
+      leaves both alone and nginx is published on 18443
+- [ ] `lerd install --http-port 18080 --https-port 18443` on an installed lerd names
+      `lerd nginx:ports` instead, and the same port given twice is refused, both
+      with the ports unchanged
+- [ ] A first install with another program on port 80 asks whether to serve on
+      18080 and 18443: yes publishes nginx there, Enter keeps 80 and 443, and the two options take
+      other ports without asking
 
 ---
 
@@ -415,6 +433,8 @@ paths than the CLI:
       come back on the right scheme, **200 each**
 
 ---
+- [ ] A project set up before it had git: its first commit carries no
+      `.lerd.local.yaml`
 
 ## Phase 3 — the `.localhost` path and the DNS round trip
 
@@ -454,6 +474,9 @@ left there is where resolved fails over after one dropped upstream query:
 - [ ] Internet lookups still resolve while lerd-dns is stopped
 - [ ] `lerd start` puts `127.0.0.1:5300` back on the uplink
 - [ ] **`curl -k ... https://demo.test` → 200** after that `lerd start`
+- [ ] After saving a host-local upstream, external lookups use it and local
+      HTTPS still works after `lerd start` and a network reconnect. `lerd quit`
+      restores the connection's DNS and internet lookups work immediately.
 
 ---
 
@@ -530,6 +553,33 @@ left there is where resolved fails over after one dropped upstream query:
 - [ ] Changing `.php-version` on a **secured** site rewrites the HTTPS vhost it is
       served from (no `<domain>-ssl.conf` left beside it) and answers on the new version
 - [ ] `lerd php:ext add amqp` with no `--apk-deps` rebuilds and amqp is loaded
+- [ ] An installed PHP version whose image is gone (a failed build, `podman rmi`)
+      builds it again on the next `lerd php` instead of failing to start
+- [ ] In a Laravel 11 project not linked yet, `lerd isolate 8.5` is refused with
+      nothing written, `--force` pins it and says link will run 8.4, and
+      `lerd link` names the `.php-version` pin it moved
+- [ ] A project whose `composer.json` requires `"php": "^8"` takes
+      `lerd isolate 8.4`, the bare major read as `^8.0`
+- [ ] PHP 8.6, which ships no pecl: `lerd php:ext add lzf` builds it from its
+      release tarball and it is loaded
+- [ ] With a provider set, `lerd site:doctor` shows no Env Drift for a key
+      `.env.example` lists and only the provider supplies
+- [ ] A provider that is a CLI in `~/.local/bin` runs from `lerd env` under
+      systemd's bare `PATH` (`env -i PATH=/usr/bin:/bin`), as the watcher's
+      start on boot runs it
+- [ ] A changed provider command run by `lerd env` with no terminal waits for
+      approval and removes the site's provided-env file
+- [ ] A provider that fails after giving values removes the site's
+      provided-env file, and the next request sees none of the values it gave
+- [ ] `lerd env` runs the provider after it writes `.env`: with `APP_URL`
+      removed, a provider that reads it from `.env` sees the value restored
+- [ ] With an IDE listening on port 9003 that never answers, `lerd xdebug on 8.3
+      --mode debug` and `lerd xdebug off 8.3` both finish
+- [ ] `lerd php:ondemand on` restarts the FPM containers with `pm = ondemand`
+      (`php-fpm -tt` in the container says so), the site still serves
+      **https → 200**, and `php:ondemand off` puts `pm = dynamic` back
+- [ ] The MCP `runtime` tool's `trust_host_ca` reports the setting, and its
+      `mode: off` saves it and rebuilds the PHP images
 
 ---
 
@@ -539,6 +589,7 @@ Add, use, and remove at least one database and one non-database service.
 
 - [ ] `lerd service preset` lists presets, `lerd service search redis` filters
 - [ ] `lerd service start mysql` auto-installs on first use and comes up
+- [ ] MySQL runs with the binary log off: `SELECT @@log_bin` returns `0`
 - [ ] `lerd env` wires `DB_*` into the site `.env` from the preset
 - [ ] `lerd db:create demo` creates `demo`, and `demo_testing` only when the
       project's tests use that database rather than SQLite
@@ -602,9 +653,14 @@ Database operations:
 - [ ] `lerd db:snapshot before-change`, change data, `lerd db:restore
       before-change` puts it back, `lerd db:snapshots` lists it,
       `lerd db:snapshot:rm` removes it
+- [ ] Settings > Snapshots lists every engine's snapshots with a Service
+      column, filters by service, and acts on the right engine
 - [ ] `lerd db:snapshot:auto` schedules snapshots globally and per site,
       retention drops the oldest past the window, and `lerd db:snapshot:keep`
       exempts one from it for good
+- [ ] `lerd db:snapshot:auto database mysql <name> on` lists a database no
+      site points at in the status, and refuses a site's own database naming
+      the site
 - [ ] `lerd db:shell` opens an interactive shell
 - [ ] `lerd db:move --from mysql --to mysql-9-7 --site demo` (a move stays
       within one engine family) moves the schema and
@@ -645,6 +701,16 @@ Removing a service and what it leaves behind:
       runs `lerd service domain mysql` starts, setting and removing it
 - [ ] `lerd service remove` and `lerd service stop` on a name lerd never
       installed fail with `unknown service`, and neither records the name
+- [ ] `lerd service external <name> --engine redis` refuses a wrong password,
+      adds the server once it answers `PING`, and `lerd service use <name>`
+      writes its host, port and password into the site's env without starting
+      lerd's redis
+- [ ] The MCP `service` tool has no `external` action, and its `use`
+      points a site at a server added with `lerd service external`
+- [ ] MCP `db restore` answers, `db restore_status` says done, and killing the
+      MCP server during a restore does not stop the load
+- [ ] `lerd env` on a host-proxy site whose name contains `lerd-` keeps that
+      domain in `APP_URL` while it moves service hosts to `127.0.0.1`
 
 ---
 
@@ -672,7 +738,8 @@ and `lerd idle timeout 1m` so each round takes a couple of minutes:
       dns and php-fpm, and the dashboard shows the moon and "N/M suspended"
 - [ ] A cold request to a sleeping site answers the app's own response in the
       wake time, **https → 200**, with no redirect: `curl -sk` without `-L`.
-      Record the time; mysql lands around 1.3–1.6s, redis around 0.5s
+      Record the time; mysql lands around 1.3–1.6s, redis around 0.5s.
+      An unregistered subdomain (`tenant.<site>.test`) wakes the site the same way
 - [ ] A cold `curl -X POST -d a=1` reaches the app with its body and gets the
       app's own answer (a 405 or 419 is fine), not a 307 and not the waking page
 - [ ] Fire a request the instant `lerd idle status` lists mysql, while its stop
@@ -697,6 +764,9 @@ and `lerd idle timeout 1m` so each round takes a couple of minutes:
 - [ ] `lerd service pin <svc>` keeps it awake; the pin button sits in the
       service's button group while services sleep
 - [ ] `lerd service stop <svc>` on a sleeping service keeps it stopped
+- [ ] A container site whose `.env` no longer names mailpit, with lerd env's
+      record still listing it, pinned, does not keep mailpit awake, and its
+      Overview drops mailpit; one reaching a service by its domain keeps it
 - [ ] `lerd idle services off` wakes everything, puts the real vhosts back, and
       the sites answer **200**
 
@@ -751,6 +821,12 @@ The store's package layer sits under the definitions:
 - [ ] A worker started while its site sleeps under idle-suspend, one not on
       the suspended list, is put to sleep at the next sweep rather than left
       running with the site still reported idle
+- [ ] Pausing a site idle-suspend has put to sleep, then `lerd idle off`,
+      leaves its workers stopped; `lerd unpause` brings them back
+- [ ] A worker started by hand on a paused site is stopped by the watcher
+      within two minutes, and `lerd unpause` brings it back
+- [ ] After a reboot, a PHP version only a paused site uses is stopped a
+      minute after login; the default version stays up
 - [ ] With services sleeping, `lerd idle pin <site>` shows on the open
       dashboard within seconds, its services naming the site that keeps them
       awake, and `lerd idle unpin` takes that away as quickly
@@ -783,6 +859,36 @@ The store's package layer sits under the definitions:
       ui, watcher, tray, dns, autostart, a Stripe listener and host nginx (native
       runtime) run under it, an upgrade moves their plists over, and logging out
       and back in brings everything up again
+- [ ] `/api/stats` tags each row with what it is: the site's queue worker reads
+      `"kind":"worker"` with the site's name as its `site` and `queue` as its
+      `worker`, and `lerd-ui` reads
+      `"kind":"lerd"`
+- [ ] Starting or stopping a worker (`lerd worker start schedule`, the
+      dashboard toggle) in a project whose `.lerd.yaml` is committed leaves it
+      byte-identical and records the choice under `worker_overrides` in
+      `.lerd.local.yaml`; `lerd start`
+      brings back the committed list with those exceptions applied
+- [ ] A worker started in a project with no `.lerd.yaml` yet writes the file
+      with that worker in its `workers:` list
+- [ ] Two host workers and a container worker running the same command in one
+      directory, and a host worker whose command is wrapped in `sh -c`: stopping
+      one leaves the others running in the container, and the stopped one leaves
+      nothing behind there
+- [ ] macOS: a custom worker whose command is `sh -c "FOO=bar php artisan
+      queue:work"`: kill its host-side `podman exec` and one `queue:work` comes
+      back in the container, not two; `lerd worker stop` leaves none
+- [ ] Over MCP, `schedule_start` starts the same unit `lerd worker start
+      schedule` writes, a timer or a service as the definition gives it, and
+      `schedule_stop` stops it
+- [ ] With redis stopped and `QUEUE_CONNECTION=redis # a comment` in `.env`,
+      `lerd worker start queue` refuses and says to start redis
+- [ ] With idle-suspend on, a file in `database/` ending in `-wal` written every
+      15s does not keep the site awake, and saving a migration wakes it
+- [ ] With the queue running, changing `CACHE_STORE` or `QUEUE_CONNECTION` in
+      `.env` restarts it: a job dispatched to the new queue runs with no manual
+      `queue:stop` / `queue:start`, and a job already running finishes first
+- [ ] Opening sleeping Typesense Dashboard from the sidebar shows the waking
+      page, then the dashboard already logged in, not its login form
 
 ---
 
@@ -856,6 +962,34 @@ lerd worktree add -b feat-x
 - [ ] Switching the main checkout to a branch whose composer.json requires a
       newer installed PHP moves the site onto it before composer install runs,
       prints `PHP switched to <version> for this branch`, **200**
+- [ ] With nvm as the Node manager, a worktree's `npm ci` and `npm run build`
+      run through the manager: `lerd worktree setup` reports no failure, the
+      worktree's `node_modules` is freshly installed and its Vite manifest built
+- [ ] `lerd worktree setup` on a plain git worktree returns only once the
+      watcher's `npm ci` for it is done, also where `/home` is a symlink
+- [ ] With `env_overrides` in `.lerd.yaml`, `lerd env` writes a `{{domain}}`
+      value into the main checkout's `.env` resolved for the parent and leaves
+      a value naming `{{branch}}` out, while a new worktree still gets both
+      resolved for its own domain and keeps an `APP_URL` from the map through `lerd env`
+      run inside it; `lerd unsecure` then moves a `{{scheme}}` value in the main
+      checkout and the worktree's map-given `APP_URL` to `http` at once, with no wait
+      for the watcher, and a connection key lerd writes for the
+      database, set by the map, is skipped in the main checkout with a line naming it,
+      and an empty `APP_KEY` the map declares leaves the main checkout's working key in place
+- [ ] With a site at `<name>.test` and another at `admin.<name>.test`, removing a
+      worktree of the first and then unlinking it leaves the second site's worktree
+      vhost in place, still serving its own branch
+- [ ] A worktree's `.lerd.local.yaml` that lerd emptied to `{}` is written back as
+      plain YAML on the next change, not in braces
+- [ ] A plain `git worktree add` is named by its branch in the watcher log from
+      the first `Worktree added` line, never `detached-0000000`
+- [ ] On a site whose database name is 13 characters or longer, `lerd db:isolate`
+      in a worktree with a long branch creates a schema of at most 63 characters
+- [ ] Two branches whose names are cut to the same slug, long ones that differ
+      only at the end, each serve their own checkout on their own subdomain and
+      isolated schema
+- [ ] Removing the second of them over MCP with `keep_db: false` leaves the first
+      one's checkout and schema
 
 ---
 
@@ -864,6 +998,7 @@ lerd worktree add -b feat-x
 - [ ] `lerd pause demo` swaps in the landing page and stops workers; the landing
       page itself answers **200**
 - [ ] `lerd unpause demo` restores the vhost and restarts workers, **200**
+      (Resume on the landing page does the same and reloads into the site)
 - [ ] `lerd restart demo`, **200**
 - [ ] `lerd domain add foo` on a linked site, **200 on foo.test**
 - [ ] `lerd unlink` stops serving it (connection refused or 404, not a stale 200)
@@ -895,6 +1030,9 @@ lerd worktree add -b feat-x
       stop it. Cover a signup-free one (`--serveo` or `--pinggy`) at minimum
 - [ ] `lerd stripe:config` stores the keys and `lerd stripe:listen` **starts**
       the listener (it once stopped one instead), then stops it
+- [ ] `lerd stripe:listen --thin-events` on a running listener switches it to
+      thin events only, adding `--thin-path` forwards both kinds on two routes,
+      the same route for both is refused, and `--thin-events ""` puts it back
 - [ ] `lerd nginx` opens the site's override, a location-scope block survives a
       `lerd restart`, and `lerd nginx reset` puts it back, **200** after each
 - [ ] A broken directive saved through `lerd nginx edit` is rolled back and the
@@ -930,6 +1068,34 @@ lerd worktree add -b feat-x
       copy over it) is restarted by the next `lerd link` and serves **200**
 - [ ] A hand-written `.lerd.local.yaml` in a project inside a repository's
       subfolder, or in a worktree checkout, stays out of `git status` once linked
+- [ ] A custom container whose app answers plain HTTP, linked with `ssl: true`
+      under `container:`: `lerd link` shows `(app serves HTTPS)`, the site answers
+      502 and `lerd site:doctor` names `container.ssl` rather than the app;
+      without it the site answers **200** again
+- [ ] `lerd init --fresh` on a custom container with its own `containerfile` and
+      `build_context`, every answer left at its default, keeps both in
+      `.lerd.yaml` and the site still serves
+- [ ] With `lerd lan:expose` on, a dashboard claim issued on `127.0.0.1:7073`
+      and redeemed on `lerd.localhost` redirects to the requested page on
+      `http://lerd.localhost`
+- [ ] Pausing a site from the dashboard closes the public share of its worktree,
+      and resuming opens it again on the same port
+- [ ] A domain holding a shell character, such as `x$y`, is refused by `lerd
+      domain add` and by `lerd link` when `.lerd.yaml` declares it, and neither
+      registers it
+- [ ] A folder called `vm odd (copy)` links as `vm-odd-copy`, **200**
+- [ ] A domain holding a shell command, left in `sites.yaml` by a lerd older than
+      that refusal, is not run by a framework command naming `{{domain}}`
+- [ ] `lerd nginx:ports 18080 18443` moves nginx at once, a secured site answers
+      **200** on 18443 and its plain HTTP address redirects there, a port another
+      program holds is refused with nothing changed, the site's `APP_URL` names
+      the new port and its PHP container reaches the site there, the dashboard
+      answers on `http://lerd.localhost:18080` and opens sites on 18443, and
+      `lerd nginx:ports default` brings 80 and 443 and the old `APP_URL` back
+- [ ] The dashboard refuses a LAN share of a branch that has no worktree, and
+      records no port for it
+- [ ] While exposed, nginx answers over IPv4 on both `127.0.0.1` and the LAN
+      address, not only over IPv6
 
 ---
 
@@ -984,6 +1150,8 @@ NativePHP is supported end to end, and both halves need a look:
 - [ ] The mobile half builds and its commands are offered on Laravel only
 - [ ] `lerd site:doctor` runs the package's own checks and names what is missing
 - [ ] A framework definition's `nginx.fastcgi_params` reach PHP as server variables, `{{root}}` expanded to the site's path, and an entry carrying `$` is dropped with a warning instead of breaking nginx
+- [ ] `laravel --version` answers with the pinned Laravel CLI, `laravel new`
+      creates an app with lerd's PHP, and it never offers to update itself
 
 ---
 
@@ -1018,6 +1186,9 @@ Dashboard (drive it in a browser, not with curl):
 - [ ] With every preset installed, at a 560px high window the rail scrolls its
       launchers and settings stay on screen
 - [ ] The System tab's LAN and remote-access toggles match the CLI state
+- [ ] System > PHP carries Xdebug, its mode and the version's action menu on
+      every version's row, not above the tabs; both dropdowns open in full
+      over the list, and at phone width the buttons wrap under the version
 - [ ] A command pinned to a site's control row runs from there, survives a
       reload, and unpins again
 - [ ] The shell button opens the terminal the desktop is configured to use, not
@@ -1040,7 +1211,9 @@ Themes:
       toggles announce their state
 - [ ] The installed app window's title reads Lerd once, while a browser tab
       reads `Dashboard · Lerd`, and `Mailpit · Lerd` once Mailpit, or any
-      other service dashboard, the docs or the profiler, is opened over it
+      other service dashboard, the docs or the profiler, is opened over it; a
+      docs page reads `Site Management · Documentation · Lerd` and follows
+      each page you move to
 - [ ] Stopping a service logs one stop in the activity feed, and its Logs tab
       says it is not running instead of reconnecting, picking up once it starts
 - [ ] Each of the twelve themes applies, and its accent reads correctly as link
@@ -1174,6 +1347,9 @@ Other surfaces:
       banner and in the dashboard footer
 - [ ] `lerd open demo` opens the browser
 - [ ] Node: `node:install`, `node:use`, `isolate:node`, `lerd npm run build`
+- [ ] `lerd link` and `isolate:node` fetch the site's Node for the PHP
+      container, so `lerd composer exec -- node --version` matches the host's major,
+      and while that build is missing `lerd php` says it runs the image's Node
 - [ ] The Node version a project pins in `mise.toml`, `.mise.toml` or
       `.tool-versions` is the one `lerd which`, `lerd npm` and the link use,
       `.nvmrc` and `.node-version` still win over them, and a site pinning none
@@ -1224,6 +1400,44 @@ Other surfaces:
       awake
 - [ ] The site wizard's Create a project step and `lerd new` on a terminal list
       the frameworks alphabetically by name, and both open on Laravel
+- [ ] In `lerd tui` a service installed from a preset, phpMyAdmin or a second
+      MySQL version, carries no `custom` tag while one added with
+      `lerd service add` does
+- [ ] The Resources card's memory bar is split by kind, services, sites and
+      lerd, and under it the card lists those kinds with their count, memory
+      and CPU instead of individual containers; clicking a kind opens the full
+      list filtered to it, Show all opens every row heaviest first, the CPU
+      column header there ranks by CPU, and a row opens its page and closes
+      the list
+- [ ] With no dashboard open for a few minutes, `/api/stats/history` still
+      has a point for each of those minutes, the rows tagged as `/api/stats`
+      tags them (every container on Linux, the host-side processes and the
+      machine on macOS), `?range=7d` comes back as no more than 120 points, and lerd-ui
+      idles no busier than it did before
+- [ ] Show all draws a chart above its list for 15m, 1h, 24h or 7d, memory
+      or CPU, stacked by the card's kinds and colours with the time lerd was
+      stopped left as a gap; hovering shows each kind's total, clicking pins
+      that moment so the list shows what ran then, × goes back to now, and the
+      history is fetched only as the dialog opens or the range changes;
+      switching the chart to CPU or Memory sorts the list by it, and a
+      column header still sorts it by hand until the next switch
+- [ ] `node` run from a dependency's folder under `node_modules` gets the
+      site's Node, not one from the dependency's own `engines.node`
+- [ ] System > PHP's header **Check for updates** reads every version past the
+      cache on both runtimes; a native version shows **Update build** only once
+      a newer build is published
+- [ ] With DNS, nginx and the watcher running and a newer lerd release out,
+      the dashboard's System health pill stays Healthy, not Attention
+- [ ] With more than 50 notifications recorded, the bell lists them all, up to
+      200, and its unread count goes past 50
+- [ ] The dashboard Sites card shows the sidebar's workspace headers, order,
+      nested group secondaries and collapse state, with empty workspaces left off
+- [ ] Show all filtered to Sites groups its rows under each site with that
+      site's memory and CPU total, sites ranked by the sorted column and the
+      shared PHP runtimes in a Shared group last, each worker named by the
+      worker under its site, with a note that a site's total leaves out its
+      share of services; a pinned moment groups the same
+      way, and All and the other filters stay one flat list
 
 ---
 
@@ -1278,9 +1492,10 @@ Other surfaces:
 - [ ] `sites.bkp` beside the registry holds the last ten versions, a save that
       changes nothing takes no slot, and `lerd sites:restore` lists them and
       puts one back with every site serving **200** afterwards
-- [ ] `lerd tools:update` brings Composer, the Node manager and mkcert to the current pins
+- [ ] `lerd tools:update` brings Composer, the Node manager and the Laravel CLI to the current pins
 - [ ] `lerd env:check`, `lerd env:override`, `lerd env:restore` round trip,
-      and the override file stays out of git without an edit to `.gitignore`
+      and the override file stays out of git without an edit to `.gitignore`;
+      an `APP_URL` it pins keeps its value through `lerd unsecure` and `lerd secure`
 - [ ] `lerd auth ssh` loads a key and `lerd composer` reaches a private repo
 - [ ] With no `~/.config/composer` and a global `auth.json` in `~/.composer`,
       `lerd composer` reads it, the way composer itself would
@@ -1307,6 +1522,18 @@ Other surfaces:
       `lerd start` has run, though tmpfs came back empty
 - [ ] `lerd status` lists podman by name and version only, and its card under
       System > Tools shows the version with no pill, hint or update button
+- [ ] The resources card's disk figure and its Clean up button open one Disk
+      dialog, lerd's images first and what a cleanup reclaims below with the
+      Reclaim button, Clean up landing on the reclaim section, and after a
+      reclaim the dialog stays open on what is left
+- [ ] `lerd machine auto-stop on` is refused on Linux, saying there is no VM
+      to stop, and leaves the setting off
+- [ ] The MCP `runtime` tool's `updates` reports nginx, each PHP version
+      and the host tools, and `update` with `target: tools` brings the tools
+      to their pins
+- [ ] The dashboard opened through a reverse proxy on a hostname of your own
+      updates live once `ui.trusted_origins` lists its address, any other
+      hostname stays refused, and `lerd doctor` names an entry it cannot use
 
 ---
 
@@ -1350,6 +1577,8 @@ Repeat the upgrade leg on the packaging lanes:
 
 - [ ] dnf: `sudo dnf upgrade` on a COPR guest, **200 after**
 - [ ] brew: `brew upgrade lerd` on `fedora43-2-clone`, **200 after**
+- [ ] The upgrade prints no "port already in use" warning for ports lerd itself
+      holds (on macOS, the launchd port-forward jobs on 80/443)
 
 ---
 
@@ -1379,10 +1608,20 @@ Run last on each guest, because it is destructive.
 - [ ] `lerd uninstall --force` skips prompts on a second guest
 - [ ] Reinstall on top of the uninstalled machine and **https → 200** again on a
       re-linked existing project, with its data intact
+- [ ] On macOS, by hand: after `lerd uninstall`, a reinstall prints no
+      `lerd-supervisor` WARN, nginx, lerd-dns and under the native runtime the
+      PHP pools the sites use come up, and no
+      `~/.local/share/lerd/runner/*.disabled` marker is left behind
+- [ ] On macOS, by hand: `lerd install` with no desktop app asks to install it,
+      a yes installs the signed app and switches notifications to native, a no
+      is not asked again, and the one-line installer's own question is not
+      repeated by the `lerd install` it runs
 - [ ] On macOS, by hand: `lerd uninstall` asks to remove the desktop app, quits
       it and deletes `Lerd.app`; its `~/Library/Application Support/Lerd` goes
       only with **remove my data**, and an app that will not quit is left in
       place with a note. No other `Lerd.app`, the launcher included, is touched
+- [ ] On WSL, an uninstall that keeps data and the reinstall on top leave
+      `lerd.exe` working from Windows again
 
 ---
 
@@ -1398,8 +1637,10 @@ exist. Run this on a Mac against a real site, or record the whole phase as
 skipped rather than quietly passing it.
 
 - [ ] A fresh `install.sh` asks the PHP runtime question after the DNS one;
-      answering yes ends the install on native (`lerd php:runtime` says so),
-      the default answer stays on containers, and a re-run does not ask
+      the default answer (Enter) ends the install on native (`lerd php:runtime`
+      says so), answering no stays on containers, on an 8 GB Mac no also warns
+      that the 2 GB VM will run short, an install piped with no terminal stays
+      on containers, and a re-run does not ask
 - [ ] `lerd php:runtime` reports the current runtime, and the dashboard's
       System, Runtime card agrees with it
 - [ ] Switching to native rewrites each site's env for the addresses the new
@@ -1421,6 +1662,9 @@ skipped rather than quietly passing it.
 - [ ] `lerd php:ext` and `lerd php:pkg` refuse under this runtime, and
       `lerd shell` says there is no container to enter rather than starting one
 - [ ] Xdebug, `dump()` and the profiler all still work, **200 with each**
+- [ ] With nginx on the host, its `nginx.conf` says `worker_processes 4;`,
+      `_native-upstreams.conf` says `keepalive 24;`, and right after a burst
+      of requests to a site the Profiler view still loads, **200**
 - [ ] With Xdebug on, switch native to container and back: the ini is rewritten
       each way, and `lerd php -v` inside the container shows no failed load of
       the native `xdebug.so`
@@ -1445,6 +1689,23 @@ skipped rather than quietly passing it.
       binaries it deletes and the command that fetches them back
 - [ ] The Debug lenses fill on the native runtime from the capture seams under
       the data directory
+- [ ] The Resources card and the TUI give memory two bars, the native pools'
+      and lerd's own against the Mac's first, then the containers' against the
+      memory the Podman machine was given, and the VM bar fills as the
+      containers use it
+- [ ] With every service asleep the Resources card and the TUI still show the
+      VM bar, empty, against the memory the machine was given
+- [ ] A container's memory in the Resources card is what
+      `podman stats --no-stream` reports for it in binary units, so podman's
+      `915.5MB` reads 873 MB, and its limit matches the VM's `MemTotal`
+- [ ] The Podman machine is a row in the Resources card whose memory matches
+      `footprint -p <pid>` of the `com.apple.Virtualization.VirtualMachine`
+      process holding the machine's disk, the host bar is lerd's processes plus
+      that row, and the line under the bars matches the CPUs, memory and disk
+      `podman machine inspect` reports
+- [ ] The Podman machine's row has its own icon and opens System → Runtime,
+      and a native PHP pool's row opens its version under System, as a
+      `phpNN-fpm` row does
 - [ ] A native build republished with the same PHP version is offered as an
       update by its date, and the action is always pressable
 - [ ] `lerd install` on the native runtime starts no shared FPM container, and
@@ -1463,6 +1724,13 @@ skipped rather than quietly passing it.
 - [ ] `lerd machine reclaim` caps the guest journal, vacuums what it grew past,
       trims the filesystem and reports the host disk returned, touching no
       container, image, volume or site data
+- [ ] `lerd machine memory 2` on a Mac whose default is larger leaves the VM at
+      2048 MB, in `podman machine inspect`, after its own start and after a
+      later `lerd stop && lerd start`
+- [ ] System → Runtime's VM memory slider restarts the VM at the picked size,
+      half GB steps included, and says the VM only fits native PHP below the
+      container size; picking Container on such a VM shows the runtime warning
+- [ ] A first macOS install that picks native PHP creates the VM at 2048 MB
 - [ ] A native `lerd pest` that passes, and one stopped with Ctrl+C, leave no
       Playwright server or Chromium behind, and one killed with `kill -9` is
       cleaned up by lerd-watcher within a minute
@@ -1473,8 +1741,10 @@ skipped rather than quietly passing it.
 - [ ] Switching back to the container runtime brings every site home,
       **https → 200**
 - [ ] With the debug bridge on, `go run ./tools/bench` finishes all three runs
-      on the native runtime with no 502 or 504, and the Mac's TIME_WAIT count
-      (`netstat -an -p tcp | grep -c TIME_WAIT`) stays in the hundreds during it
+      on the native runtime with no 502 or 504, and TIME_WAIT to the native PHP
+      pools (`netstat -an -p tcp | grep TIME_WAIT | grep -cE '\.94[0-9]{2} '`)
+      stays in the hundreds during it; the bench's own client adds about 1.5k
+      more on :80, from nginx closing a connection every 1000 requests
 - [ ] `lerd php:runtime native` prints that nginx moved to the host, `lerd status`
       shows `nginx (host)`, every site including a paused one answers, and
       `lerd php:runtime container` brings the nginx container back the same way
@@ -1484,6 +1754,8 @@ skipped rather than quietly passing it.
       after pausing and resuming it on the host; once it has a worktree, `lerd install`
       keeps nginx in its container and `lerd status` names the site as the reason,
       and the worktree still answers after `lerd php:runtime native` and `lerd start`
+- [ ] With nginx on the host, `lerd doctor` reports the container → host
+      probe as skipped (nginx runs on the host), not as a failure
 - [ ] With nginx on the host, `lerd lan:expose` and `lerd lan:unexpose` leave
       `lerd status` on `nginx (host)` with no `lerd-nginx` container restarting,
       and `http://lerd.localhost` opens the dashboard in both states
@@ -1493,6 +1765,9 @@ skipped rather than quietly passing it.
 - [ ] With a custom container site linked, `lerd php:runtime native`, `lerd status`
       and `lerd doctor` each say why nginx stays in its container, and the host
       nginx's log has no `worker_connections exceed open file resource limit`
+- [ ] Under native PHP, a worktree's own queue or Horizon worker runs on the host
+      (`ps` shows `php artisan queue:work` from the worktree) and its log has no
+      `no container with name or ID "lerd-php…-fpm"`
 - [ ] With nginx on the host, `lerd worktree add` on a FrankenPHP site is refused
       naming `lerd php:runtime container`
 - [ ] With nginx on the host, after `lerd service port mailpit 18026 --container 8025`
@@ -1502,6 +1777,36 @@ skipped rather than quietly passing it.
       `lerd lan:expose` puts it back on every interface
 - [ ] A site on `mariadb-10-11` with a `DB_DATABASE` other than its own name keeps
       both `DB_PORT` and `DB_DATABASE` through `lerd php:runtime native` and back
+- [ ] With `lerd machine memory` reporting kills since the VM booted, the `lerd tui`
+      dashboard shows a Podman Machine card naming the killed processes and the
+      `lerd machine memory <GB>` fix, `r` on it does nothing, and the card goes
+      once the VM restarts
+- [ ] With kills since the VM booted, dismissing the dashboard's memory banner
+      keeps it gone after a reload, and it comes back on the next kill
+- [ ] The Resources card's VM bar is split by the containers' kinds, the
+      VM overhead kind row shows the machine's footprint less the containers in it so
+      the kinds add up to the memory headline, and the host bar splits the
+      same way as the kinds
+- [ ] With no dashboard open for a few minutes, `/api/stats/history` has a row
+      of kind `vm` for each of those minutes, its memory close to the machine's
+      row on the Resources card, and after `podman machine stop` and `start`
+      the row carries on under the new process within a minute or two
+- [ ] With a second PHP version installed that no site uses and that is not
+      the default, `lerd start` leaves its pool stopped and `lerd status`
+      shows it as idle, not as a pool that is not running
+- [ ] With every service paused and no FrankenPHP or custom container site,
+      `lerd machine auto-stop on` stops the VM, `lerd start` leaves it stopped,
+      `lerd status` and `lerd doctor` call it stopped by choice with no red
+      row, and `lerd service start mysql` boots it with a notice; the toggle
+      under System, Runtime does the same and is absent on container PHP
+- [ ] With the VM stopped by choice, Add a service, Discover and the palette
+      offer no presets but still the external server, site suggestions lose
+      their add button, the PHP runtime switch is hidden, and
+      `lerd service preset redis` and `lerd php:runtime container` are
+      refused with a pointer to `lerd machine auto-stop off`
+- [ ] With `nginx.http_port: 18080`, `nginx.https_port: 18443` and no
+      `com.lerd.port-forward-*` job, `lerd php:runtime native` moves nginx to the
+      host without a password, and a site answers **200** on 18443
 
 ## Phase 15 — plugins
 
@@ -1561,13 +1866,49 @@ prove what it draws through the API it reads.
       its shell in the site's folder, closing the terminal stops the shell, and
       a plain GET lists the site's terminals
 - [ ] A plugin's share tool is listed in the share menu as `<plugin>:<name>`,
+      stays listed but disabled with its install hint when its declared binary
+      is missing, and becomes selectable once the binary is on the plugin's
+      PATH; while the binary is missing, the dashboard and CLI reject starting
+      the tunnel and `lerd share:tool` refuses to set it as the default. The tool
       starts from the dashboard with the site's proxy port, reports the URL it
       announced, stops together with what it started, and
       `lerd share:tool <plugin>:<name>` takes it as the default; started with
-      `lerd share --tool` it shows as a CLI share, and stopping it from the
-      dashboard ends the share and what the plugin started; its declared
+      `lerd share --tool` it shows as a CLI share within a few seconds,
+      stopping it from the dashboard ends the share and what the plugin
+      started, and ending it in the terminal clears it from the dashboard
+      within a few seconds; its declared
       settings save from `lerd share:option` and the dashboard, a secret is
       never sent back, and the run file gets them as `LERD_OPTION_<KEY>`
+- [ ] Each mail Mailpit catches is announced once: by lerd until a plugin
+      providing `mail_notification` is allowed to notify, then by that plugin
+      alone, which gets the mail's id in Mailpit
+- [ ] `#sites/<domain>/plugin:<name>/<id>` opens the plugin's tab on that site, or
+      on the worktree when the domain is a worktree's, and its page gets `<id>`
+      as `lerd.context.open`
+- [ ] On Linux, with lerd-ui started before the desktop session, clicking a native
+      notification opens the desktop app, or the browser without it
+- [ ] A plugin's declared process is asked about at install like a
+      schedule, refuses to start until `lerd plugin process on <plugin>`, runs
+      nothing until `lerd plugin process start <plugin> <process>`, then runs in the plugin's
+      folder with `LERD_PROCESS` set as the unit `lerd-plugin-<plugin>-<process>`,
+      shows as active in `lerd plugin process status`, `lerd status` and
+      under Plugins on the dashboard's Workers card, is
+      started again by lerd when it dies, starts and lists through the API with
+      the plugin's token, and is stopped and its unit removed by `stop`, by
+      `lerd plugin process off`, and by removing the plugin
+- [ ] The MCP `plugin` tool's `failures` returns a plugin's latest failures,
+      newest first, and refuses a name that is not a plugin's
+- [ ] A plugin process declared with `site: true` refuses a start without a
+      site, runs once per site started with `--site <site>` as the unit
+      `lerd-plugin-<plugin>-<process>_<site>` with `LERD_SITE` set, shows as
+      `<plugin>/<process>@<site>` in `lerd status` and beside the workers on the
+      site's Workers card, whose switch stops and starts it, stops with its unit
+      gone when the site is paused and
+      comes back on unpause, sleeps with its idle site and wakes on the next
+      request, is stopped when its site is unlinked while another site's keeps
+      running, and is stopped by removing the plugin; with `lerd idle services
+      on`, a process that belongs to no site sleeps once every site is idle and
+      wakes on the next request to any of them, or when idle-suspend is turned off
 
 ## Phase 16 — two users on one machine (Linux)
 
@@ -1582,7 +1923,8 @@ mode is turned off again for both users.
 
 - [ ] While our lerd runs, the second user's `lerd install` names us as the
       user holding the ports and tells us to run `lerd quit`
-- [ ] Its `lerd start` names us the same way
+- [ ] Its `lerd start` names us the same way, and its `lerd dashboard` refuses
+      to open our dashboard and says whose it is
 - [ ] After our `lerd quit`, its `lerd start` serves its site, and the
       dashboard on 7073 lists its site and none of ours
 - [ ] With `lerd multi-user enable` on for both users, putting the second
@@ -1632,10 +1974,13 @@ no cargo and C compiler skips Rust, and one with no rails, bundler and C
 compiler skips Rails. The lane needs at least one guest with all four.
 
 - [ ] `lerd new --framework` scaffolds NestJS through its host create command,
-      into the folder it was asked for
+      into the folder it was asked for, and names the missing binary without
+      making a folder for a framework whose create or dev command the host
+      cannot run, which the create list leaves out, unless the definition
+      declares a runtime lerd can install with mise, which it then names
 - [ ] A project is detected from its own manifest (`package.json`,
       `requirements.txt`, `Gemfile`, `Cargo.toml`) and offered the declared dev
-      command and port, and a plain `lerd link` refuses it naming `lerd init`
+      command and port, and a plain `lerd link` serves it from the definition with no proxy block in `.lerd.yaml`
 - [ ] A composer project that also uses the package stays a PHP project
 - [ ] A dev-server project under a parked folder is not registered
 - [ ] NestJS answers with its own page: framework kept on the registry, redis
@@ -1647,6 +1992,24 @@ compiler skips Rails. The lane needs at least one guest with all four.
 - [ ] NestJS, Django and Rails serve a saved file without a restart
 - [ ] With the catalog's `rust` plugin Axum serves a save, and a failed build
       leaves the last one serving
+- [ ] A definition with a `build:` block serves a build page instead of a 502
+      while its server is down: Compiling during the first build, Dev server
+      stopped when it was stopped by hand, and Build failed, which is not
+      rebuilt on every restart and clears on its own once the fix is saved.
+      The compiler's output shows in the dashboard, never on the page, a
+      route that crashes keeps its own 502, and a build step added to or
+      dropped from the definition applies with no re-link
+- [ ] A definition with `socket: inherit` hands its port to a project that
+      uses listenfd and lets one without it bind its own, and under cargo
+      watch a rebuild after a save refuses no request (needs `cargo-watch` on
+      the guest, `cargo install --locked cargo-watch`)
+- [ ] A compiled site woken from idle-suspend starts on what it built when no
+      watched file changed, wakes onto the build page while it rebuilds when
+      one did, and a server restarted by its own watcher keeps a moved port
+- [ ] Build tools a definition suggests show in the site doctor as warnings:
+      a missing one with its install hint and, when its installer is on the
+      host, a fix that runs it, an installed but unused one with the snippet
+      to add, never a failure, and nothing written to the project
 - [ ] With another process on its port, unpause says so and starts the site on
       a free one, with the registry, nginx and the server agreeing
 - [ ] `lerd restart` and a re-link keep the moved port
@@ -1659,7 +2022,136 @@ compiler skips Rails. The lane needs at least one guest with all four.
 - [ ] A port edited in `.lerd.yaml` reaches nginx and the server on `lerd link`
 - [ ] A command that names its port is never moved, and doctor names the port
 - [ ] A worktree of a dev-server site answers **200** on its own server
+- [ ] Starting a vite worker in that worktree keeps its vhost a proxy and the
+  worktree keeps serving its own code
 - [ ] The first site answers **200** after all of it
+- [ ] A project linked without the runtime its framework declares says so on
+      link, on its page and in doctor, and comes up by itself once the
+      dashboard installs the runtime through mise; doctor turns an installed
+      but unused tool on in the user-wide file, never the project's
+- [ ] System > Runtimes lists that runtime as not installed before the
+      install, and with the version mise installed after it; a runtime mise
+      has a newer release of shows Update, which fetches it; its sites button
+      lists the linked site that runs on it, and a site whose `.lerd.yaml`
+      command calls the runtime's program, remove is refused while that site
+      is linked and takes the runtime off the machine once it is unlinked
+- [ ] A runtime page installs a second release line beside the default, a
+      site pins it from its dropdown into its .tool-versions and back,
+      `lerd runtime:use --site` pins it by the site's name, and the radio
+      makes it mise's global default
+- [ ] A site's runtime dropdown sits in front of Node's and lists the
+      default version once, plus the version a pin names when it equals the
+      default
+- [ ] A host-served site whose `.env` reaches MySQL on loopback, at the port
+      lerd publishes, shows up in `lerd db:snapshot:auto status` once opted in
+- [ ] The MCP `logs` tool lists `build` for a compiled site and its fetch
+      returns the compiler's error from a failed build
+- [ ] `lerd install` while a dev server sleeps keeps its waking vhost
+      (`grep _lerd/wake` on the vhost) instead of proxying to the stopped port
+- [ ] The MCP `runtime` tool's `lang_list` shows a declared runtime as not
+      installed, `lang_install` installs it through mise, and `lang_list` then
+      shows it installed
+
+## Phase 19 — instances
+
+Runs on demo as phase 5 leaves it, on FPM and MySQL. It adds the instances
+`eu` and `us`, checks each one, and removes them again, so demo ends as it
+began.
+
+- [ ] `lerd instance add` writes `instances:` into `.lerd.yaml`, and
+      `lerd instance list` names both
+- [ ] Each instance domain answers **200**
+- [ ] A request on an instance domain sees its own `LERD_INSTANCE`, its own
+      `env_overrides` and its own database
+- [ ] Each instance's requests carry a Redis and cache prefix of its own,
+      named for the instance
+- [ ] The bare domain still serves the app, as the main, with no instance
+- [ ] Each instance's database is created on the site's database service,
+      and an instance whose `db.database` names another's is refused
+- [ ] On https, the site's certificate covers a domain under an instance
+- [ ] The console without `-i` runs as the main, with no instance
+- [ ] `lerd artisan -i eu migrate` migrates the eu database
+- [ ] The framework's test command is refused with `-i`
+- [ ] `lerd worker start queue` starts the main's queue and leaves the
+      instances' stopped; `-i eu` starts eu's own copy
+- [ ] `lerd worker stop queue -i eu` leaves the us queue and the main's running
+- [ ] `lerd worker stop queue` stops the main's queue and every instance's
+- [ ] `lerd instance add` migrates the new instance's database and starts no
+      worker
+- [ ] With two instances on Redis, every job dispatched from one runs on that
+      instance's own worker
+- [ ] The dashboard API and MCP's site list report the instances
+- [ ] The dashboard's queue toggle with eu picked starts eu's queue and leaves
+      us's and the main's stopped
+- [ ] After that start, `.lerd.local.yaml` holds `queue: true` under
+      `instances.eu.worker_overrides`, and `lerd start` runs eu's queue and
+      leaves us's stopped
+- [ ] Manage Domains adds an instance and removes it again, as `lerd instance`
+      does
+- [ ] On a guest with lerd DNS, `lerd dns:disable` with the TLD rewrite
+      declined, then `lerd dns:enable`, rewrite each instance's `APP_URL`
+- [ ] A worktree answers **200** at `<branch>.eu.<site>`, as the instance,
+      on the worktree
+- [ ] With that worktree on its own database, `lerd instance add eu-<branch>`
+      is refused, since its database is the worktree's copy of eu's
+- [ ] `lerd worker start queue` in a worktree runs its own queue and one per
+      instance there, and a job dispatched by a request to
+      `<branch>.eu.<site>` runs on it, as eu on that branch
+- [ ] A worktree on its own database gets back a copy of an instance's
+      database that was dropped and left out of the registry, on the
+      watcher's next pass
+- [ ] A `lerd instance add` whose migration fails warns, keeps the instance
+      served, and `lerd setup` then migrates it
+- [ ] `lerd worktree remove` stops the worktree's instance queues and removes
+      their units
+- [ ] `lerd instance remove` stops serving the instance, and without a
+      terminal keeps its database
+- [ ] On macOS's native PHP runtime, an instance's values are a file only you
+      can read under lerd's run directory, and a request on its domain runs as it
+- [ ] On the native runtime, the console without `-i` runs as the main, and
+      `lerd artisan -i eu` runs as eu
+- [ ] On the native runtime, an instance's queue worker runs as that instance
+- [ ] On the native runtime, an `env_provider` is still refused
+- [ ] From another address without full access, the dashboard's instance add
+      and remove answer **403** and leave `.lerd.yaml` as it was
+- [ ] The site answers **200** after all of it
+- [ ] `LERD_INSTANCE=eu php` runs as eu
+- [ ] The doctor with eu picked checks eu, and refuses an instance the site
+      lacks
+- [ ] `lerd instance add --db clone-main` gives the instance a copy of the
+      main's database
+- [ ] `lerd lan:share -i eu` serves eu on a port of its own, and removing an
+      instance closes the port it was shared on
+- [ ] A plugin called with an instance reaches that instance's database, the
+      app's own without one, and one the site does not declare is refused
+- [ ] `lerd shell -i eu` runs everything typed in it as eu
+- [ ] With Vite running, an instance added on a domain of its own gets its
+      assets from it, and so does `<branch>.eu` from the worktree's Vite
+- [ ] `lerd site:doctor -i eu` checks eu, and refuses an instance the site lacks
+- [ ] MCP's `instance_add` and `instance_remove` do what `lerd instance` does
+- [ ] A worktree on an instance's name is listed and answers on
+      `<branch>-wt.<host>`, the instance keeps its own address, and the worktree's
+      isolated database is not the instance's
+- [ ] `lerd instance add` refuses a name whose address a worktree answers on
+- [ ] An instance that arrives in a pulled `.lerd.yaml` takes the address a
+      worktree had: the worktree moves with its env URL, and moves back once the
+      instance is removed
+- [ ] On a new app on SQLite, `lerd instance add eu` needs nothing set: eu gets
+      a database file of its own beside the main's
+- [ ] `lerd instance add` refuses an app whose database is set in a PHP file,
+      such as `wp-config.php`, and names the file
+- [ ] On CodeIgniter, whose setting names hold dots, an instance reads its own
+      database name
+- [ ] `lerd instance add` on an app whose database lerd cannot find, such as
+      CodeIgniter 3, warns that the instance may use the main's
+- [ ] `lerd instance remove eu` undone within two seconds, by putting
+      `.lerd.yaml` back, has eu served again, and one added and undone as fast
+      is no longer served
+- [ ] With the main's and an instance's queue running, `/api/stats` and
+      `/api/stats/history` tag the instance's worker with its instance, and
+      Show all names it apart from the main's, live and at a pinned moment
+      under the Sites filter, after an upgrade from a version whose history
+      had no instance as well
 
 ## Sign-off
 

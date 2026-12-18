@@ -9,6 +9,7 @@ import (
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
 	phpPkg "github.com/gabriel-sousa99/lerd/internal/php"
 	"github.com/gabriel-sousa99/lerd/internal/platform"
+	"github.com/gabriel-sousa99/lerd/internal/plugins"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 	"github.com/gabriel-sousa99/lerd/internal/services"
 )
@@ -152,6 +153,16 @@ func RegisteredReverbUnits() []string {
 	return services.Mgr.ListServiceUnits("lerd-reverb-*")
 }
 
+// RegisteredPluginProcessUnits returns the units of the plugin processes that
+// were started and not stopped since, site ones included, which lerd start and
+// stop take along.
+func RegisteredPluginProcessUnits() []string {
+	return slices.DeleteFunc(services.Mgr.ListServiceUnits(plugins.ProcessUnit("*", "*")), func(u string) bool {
+		_, _, _, ok := plugins.ParseProcessUnit(u)
+		return !ok
+	})
+}
+
 // RegisteredTimerUnits returns names for every lerd-* timer unit on disk,
 // each with the explicit `.timer` suffix so callers pass them straight to
 // systemctl. These drive scheduled (cron-style) framework workers like
@@ -178,17 +189,31 @@ func RegisteredFrameworkWorkerUnits() []string {
 		if err != nil || proj == nil {
 			continue
 		}
-		for _, w := range proj.Workers {
+		fw, _ := config.GetFrameworkForDirLocal(s.Framework, s.Path)
+		insts, _ := s.Instances()
+		declared := config.DeclaredInstanceNames(s.Path)
+		for _, w := range proj.RunWorkers() {
 			if w == "stripe" {
 				continue
 			}
-			out = append(out, "lerd-"+w+"-"+s.Name)
+			var def config.FrameworkWorker
+			if fw != nil {
+				def = fw.Workers[w]
+			}
+			// A worker run per instance has no unit of the site's own, as lerd worker start writes none.
+			if _, perInstance := s.WorkerInstancesAmong(insts, w, def); !perInstance {
+				out = append(out, config.WorkerUnit(w, s.Name, ""))
+			}
+			// An instance's unit exists only for a worker that runs per instance.
+			for _, inst := range declared {
+				out = append(out, services.Mgr.ListServiceUnits(config.InstanceWorkerUnit(w, s.Name, inst))...)
+			}
 		}
 		// Enumerate the dev-server unit unconditionally: this list also drives
 		// stop/quit, so a drifted unit must stay visible to be stoppable. The
 		// drift guard lives in restoreSiteInfrastructure, which won't write the
 		// drifted command, so start can only ever launch the approved one.
-		if s.IsHostProxy() && proj.Proxy != nil && proj.Proxy.Command != "" {
+		if proxy := config.ProjectProxy(s.Path, proj); s.IsHostProxy() && proxy != nil && proxy.Command != "" {
 			out = append(out, config.HostProxyWorkerUnit(s.Name))
 		}
 	}
@@ -208,7 +233,7 @@ func RegisteredWorktreeWorkerUnits() []string {
 		if s.Ignored {
 			continue
 		}
-		wts, err := gitpkg.ServableWorktrees(s.Path, s.PrimaryDomain())
+		wts, err := gitpkg.DetectWorktrees(s.Path, s.PrimaryDomain())
 		if err != nil {
 			continue
 		}
@@ -225,11 +250,26 @@ func WorktreeWorkerUnits(siteName, wtBase string) []string {
 	if siteName == "" || wtBase == "" {
 		return nil
 	}
-	suffix := "-" + siteName + "-" + config.WorktreeUnitSlug(wtBase)
+	slug := config.WorktreeUnitSlug(wtBase)
+	suffixes := []string{"-" + siteName + "-" + slug}
+	if s, err := config.FindSite(siteName); err == nil {
+		// A worktree left out of the instances writes no instance unit, and one
+		// whose own unit names are an instance's has none of its own to stop.
+		switch c := s.WorktreeInstanceClash(wtBase); {
+		case c.OwnUnits:
+			return nil
+		case !c.Taken():
+			for _, inst := range config.DeclaredInstanceNames(s.Path) {
+				suffixes = append(suffixes, "-"+siteName+"-"+inst+"-"+slug)
+			}
+		}
+	}
 	var out []string
-	for _, u := range services.Mgr.ListServiceUnits("lerd-*" + suffix) {
-		if strings.HasSuffix(u, suffix) {
-			out = append(out, u)
+	for _, suffix := range suffixes {
+		for _, u := range services.Mgr.ListServiceUnits("lerd-*" + suffix) {
+			if strings.HasSuffix(u, suffix) && !plugins.IsProcessUnit(u) && !slices.Contains(out, u) {
+				out = append(out, u)
+			}
 		}
 	}
 	return out
@@ -269,6 +309,7 @@ func StopUnitSet(skip ...string) []string {
 	units = append(units, RegisteredScheduleUnits()...)
 	units = append(units, RegisteredReverbUnits()...)
 	units = append(units, RegisteredFrameworkWorkerUnits()...)
+	units = append(units, RegisteredPluginProcessUnits()...)
 	// Stop scheduled-worker timers explicitly. Stopping the sibling
 	// oneshot .service is a no-op (it isn't running between firings),
 	// so without this the timer keeps dispatching after `lerd stop`.

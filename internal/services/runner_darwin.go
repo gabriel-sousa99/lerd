@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,16 @@ import (
 
 func runnerUnitPath(name string) string {
 	return filepath.Join(config.RunnerUnitDir(), name+".service")
+}
+
+// ErrNoSupervisor is a stop answered by no lerd-supervisor, so nothing of
+// its runs: after lerd quit, a unit's process is already stopped.
+var ErrNoSupervisor = runner.ErrNoRunner
+
+// RunnerProcessRunning reports whether a runner unit's recorded process still
+// runs, as one a restarting supervisor left for the next to adopt does.
+func RunnerProcessRunning(name string) bool {
+	return runner.Running(config.RunnerStateDir(), name)
 }
 
 // RunnerCommand resolves a runner unit to what the watcher runs: its command,
@@ -302,4 +313,42 @@ func plistRestart(plist string) string {
 		return "always"
 	}
 	return "no"
+}
+
+// RestartSupervisor moves lerd-supervisor onto the binary just installed and
+// waits for the new process to answer. The reload runs in the background, and a
+// unit started before it finishes reloads the job a second time, which unloads it.
+func RestartSupervisor() error {
+	target := uidDomain() + "/" + plistLabel(SupervisorUnit)
+	old := supervisorPID(target)
+	if err := Mgr.Restart(SupervisorUnit); err != nil {
+		return err
+	}
+	for waited := time.Duration(0); waited < 15*time.Second; waited += runnerWaitTick {
+		_, err := runnerStatus()
+		if pid := supervisorPID(target); err == nil && pid != 0 && pid != old {
+			return nil
+		}
+		time.Sleep(runnerWaitTick)
+	}
+	return fmt.Errorf("%s did not come back after its restart", SupervisorUnit)
+}
+
+func supervisorPID(target string) int {
+	out, err := launchctl("print", target)
+	if err != nil {
+		return 0
+	}
+	return parseLaunchdPID(string(out))
+}
+
+// parseLaunchdPID reads the job's process id from `launchctl print`, 0 with none.
+func parseLaunchdPID(out string) int {
+	for _, line := range strings.Split(out, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "pid = "); ok {
+			n, _ := strconv.Atoi(v)
+			return n
+		}
+	}
+	return 0
 }

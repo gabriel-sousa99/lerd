@@ -23,10 +23,14 @@
     openFolder,
     loadSites,
     activeWorktreeDomain,
+    checkoutInstances,
     toggleTLS,
     toggleLANShare,
+    shareKey,
+    shareState,
     startTunnel,
-    stopTunnel
+    stopTunnel,
+    siteURL
   } from '$stores/sites';
   import {
     openDomainModal,
@@ -52,6 +56,7 @@
   import ShareLink from './ShareLink.svelte';
   import ShareMenu from './ShareMenu.svelte';
   import WorkspaceMenuItems from './WorkspaceMenuItems.svelte';
+  import InstanceTabs from './InstanceTabs.svelte';
   import GitStatusBadge from '$components/GitStatusBadge.svelte';
   import GitSync from '$components/GitSync.svelte';
   import BrowserLogsSiteToggle from '$components/BrowserLogsSiteToggle.svelte';
@@ -71,6 +76,9 @@
     tabs?: Snippet;
     activeWorktreeBranch?: string;
     onWorktreeChange?: (branch: string) => void;
+    // The picked instance, which the URL and the open button follow.
+    instance?: string;
+    onInstanceChange?: (name: string) => void;
     onOpenNginx?: () => void;
   }
   let {
@@ -78,6 +86,8 @@
     tabs,
     activeWorktreeBranch = '',
     onWorktreeChange = () => {},
+    instance = '',
+    onInstanceChange = () => {},
     onOpenNginx = () => {}
   }: Props = $props();
 
@@ -123,7 +133,7 @@
     }
   }
 
-  const activeDomain = $derived(activeWorktreeDomain(site, activeWorktreeBranch));
+  const activeDomain = $derived(activeWorktreeDomain(site, activeWorktreeBranch, instance));
   const activeWorktree = $derived.by(() => {
     if (!activeWorktreeBranch) return undefined;
     return (site.worktrees || []).find((w) => w.branch === activeWorktreeBranch);
@@ -151,6 +161,8 @@
     return [main, ...wts];
   });
   const showWorktreeTabs = $derived(Boolean(site.branch) && !site.paused);
+  // The main checkout's instances, picked from its tab, or a strip of their own without git.
+  const mainInstances = $derived(checkoutInstances(site, ''));
   const activeEntry = $derived(
     tabEntries.find((e) => (e.isMain ? activeWorktreeBranch === '' : e.branch === activeWorktreeBranch))
   );
@@ -203,34 +215,26 @@
   }
 
   const urlEditable = $derived(!site.paused && !activeWorktreeBranch);
-  // HTTPS toggle no longer gated on dns.enabled: the mkcert CA is installed
-  // regardless of the DNS choice (see oracle.19), and .localhost domains
-  // resolve via RFC 6761. The previous && dnsEnabled hid the padlock from
-  // users on the recommended WSL2 / no-DNS path even though SecureSite works.
   const tlsToggleable = $derived(urlEditable);
-  const lanPort = $derived(activeWorktree ? activeWorktree.lan_port ?? 0 : site.lan_port ?? 0);
-  const lanURL = $derived(activeWorktree ? activeWorktree.lan_share_url ?? '' : site.lan_share_url ?? '');
-  const lanOn = $derived(Boolean(lanPort));
+  // The picked worktree or instance is shared on its own, so the chips follow it.
+  const sharedKey = $derived(shareKey(activeWorktreeBranch, instance));
+  const share = $derived(shareState(site, sharedKey));
+  const lanURL = $derived(share.lan_share_url ?? '');
+  const lanOn = $derived(Boolean(share.lan_port));
   // QR lookup keys off the parent site's primary domain (the only one in the
-  // registry); branch carries the sanitized worktree name so the backend can
-  // resolve the worktree port.
+  // registry); branch carries the share key so the backend can resolve the
+  // worktree's or the instance's port.
   const lanQrSrc = $derived(
-    apiBase + '/api/lan-qr/' + site.domain + (activeWorktreeBranch ? '?branch=' + encodeURIComponent(activeWorktreeBranch) : '')
+    apiBase + '/api/lan-qr/' + site.domain + (sharedKey ? '?branch=' + encodeURIComponent(sharedKey) : '')
   );
-  // A worktree tunnels its own subdomain, so the chip follows the active view
-  // the same way the LAN one does.
-  const tunnelURL = $derived(activeWorktree ? activeWorktree.tunnel_url ?? '' : site.tunnel_url ?? '');
+  const tunnelURL = $derived(share.tunnel_url ?? '');
   const tunnelQrSrc = $derived(
-    apiBase + '/api/tunnel-qr/' + site.domain + (activeWorktreeBranch ? '?branch=' + encodeURIComponent(activeWorktreeBranch) : '')
+    apiBase + '/api/tunnel-qr/' + site.domain + (sharedKey ? '?branch=' + encodeURIComponent(sharedKey) : '')
   );
-  const publicShared = $derived(
-    activeWorktree ? Boolean(activeWorktree.public_shared) : Boolean(site.public_shared)
-  );
-  const publicURL = $derived(
-    activeWorktree ? activeWorktree.public_share_url ?? '' : site.public_share_url ?? ''
-  );
+  const publicShared = $derived(Boolean(share.public_shared));
+  const publicURL = $derived(share.public_share_url ?? '');
   const publicQrSrc = $derived(
-    apiBase + '/api/public-qr/' + site.domain + (activeWorktreeBranch ? '?branch=' + encodeURIComponent(activeWorktreeBranch) : '')
+    apiBase + '/api/public-qr/' + site.domain + (sharedKey ? '?branch=' + encodeURIComponent(sharedKey) : '')
   );
   let tunnelBusy = $state(false);
 
@@ -238,7 +242,7 @@
     if (tunnelBusy) return;
     tunnelBusy = true;
     try {
-      const res = await startTunnel(site, '', activeWorktreeBranch);
+      const res = await startTunnel(site, '', sharedKey);
       if (!res.ok) openErrorModal(res.error || m.common_requestFailed());
       await loadSites();
     } finally {
@@ -247,7 +251,7 @@
   }
 
   async function stopTunnelNow() {
-    await stopTunnel(site, activeWorktreeBranch);
+    await stopTunnel(site, sharedKey);
     await loadSites();
   }
 
@@ -269,7 +273,8 @@
   const showLanToggle = $derived(!site.paused && ($accessMode.localControl || lanOn));
 
   function openTarget() {
-    openSiteInBrowser(site, activeWorktreeBranch, remoteView && lanOn && lanURL ? lanURL : undefined);
+    const instanceURL = instance ? siteURL(site, activeDomain) : undefined;
+    openSiteInBrowser(site, activeWorktreeBranch, remoteView && lanOn && lanURL ? lanURL : instanceURL);
   }
 
   async function togglePause() {
@@ -308,15 +313,17 @@
     if (lanBusy) return;
     lanBusy = true;
     try {
-      await toggleLANShare(site, activeWorktreeBranch);
+      await toggleLANShare(site, sharedKey);
       await loadSites();
     } finally {
       lanBusy = false;
     }
   }
 
+  // A branch is its checkout's main instance, so picking it drops any instance.
   function pickWorktree(e: TabEntry) {
     onWorktreeChange(e.isMain ? '' : e.branch);
+    onInstanceChange('');
   }
 
   function onDocClick(ev: MouseEvent) {
@@ -347,6 +354,14 @@
   });
 </script>
 
+{#snippet address()}
+  <span class="text-sm text-gray-500 dark:text-gray-400 shrink-0 leading-none">{scheme}</span>
+  <span class="text-sm font-semibold text-gray-800 dark:text-gray-100 truncate leading-none">{activeDomain}</span>
+  {#if site.url_port}
+    <span class="text-sm text-gray-500 dark:text-gray-400 shrink-0 leading-none">:{site.url_port}</span>
+  {/if}
+{/snippet}
+
 <div class="border-b border-gray-100 dark:border-lerd-border shrink-0 @container flex flex-col">
   {#if showWorktreeTabs}
     <div class="flex items-center page-header">
@@ -355,8 +370,11 @@
       {#each tabEntries as e (e.isMain ? '__main__' : e.branch)}
         {@const isActive = e.isMain ? activeWorktreeBranch === '' : e.branch === activeWorktreeBranch}
         {@const git = checkoutFor(gitCheckouts, e)}
+        {@const withInstances = isActive && checkoutInstances(site, e.isMain ? '' : e.branch).length > 0}
+        {@const branchPicked = isActive && !(withInstances && instance)}
+        <!-- The active tab grows to hold its instances, so its branch keeps the cap. -->
         <div
-          class="group flex items-center rounded-lg transition-colors max-w-56 shrink-0 {isActive
+          class="group flex items-center rounded-lg transition-colors shrink-0 {withInstances ? '' : 'max-w-56'} {isActive
             ? 'bg-white dark:bg-white/10 shadow-sm dark:shadow-none'
             : 'hover:bg-gray-200/60 dark:hover:bg-white/5'}"
         >
@@ -364,13 +382,14 @@
             type="button"
             onclick={() => pickWorktree(e)}
             use:tooltip={`${e.gitBranch} · ${e.domain}`}
-            class="flex items-center gap-1.5 pl-3 pr-3 py-2 text-xs min-w-0 {isActive
+            aria-pressed={withInstances ? branchPicked : undefined}
+            class="flex items-center gap-1.5 pl-3 pr-3 py-2 text-xs min-w-0 {withInstances ? 'max-w-48' : ''} {branchPicked
               ? 'text-gray-800 dark:text-gray-100 font-medium'
               : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'}"
           >
             {#if e.isMain}
               <svg
-                class="w-3.5 h-3.5 shrink-0 {isActive ? 'text-lerd-red' : 'text-gray-500 dark:text-gray-400'}"
+                class="w-3.5 h-3.5 shrink-0 {branchPicked ? 'text-lerd-red' : 'text-gray-500 dark:text-gray-400'}"
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2"
@@ -383,7 +402,7 @@
               </svg>
             {:else}
               <svg
-                class="w-3.5 h-3.5 shrink-0 {isActive ? 'text-lerd-red' : 'text-violet-400'}"
+                class="w-3.5 h-3.5 shrink-0 {branchPicked ? 'text-lerd-red' : 'text-violet-400'}"
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2"
@@ -428,6 +447,14 @@
               </svg>
             </button>
           {/if}
+          {#if withInstances}
+            <InstanceTabs
+              {site}
+              active={instance}
+              branch={e.isMain ? '' : e.branch}
+              onpick={onInstanceChange}
+            />
+          {/if}
         </div>
       {/each}
       {#if !site.paused && site.branch}
@@ -466,21 +493,33 @@
         {/if}
       {/if}
     </div>
-  {:else if noRepo && !site.paused}
+  {:else if !site.paused && (noRepo || mainInstances.length > 0)}
+    <!-- Without git there are no checkout tabs, but the instances still need a picker. -->
     <div class="flex items-center page-header">
-      <div class="px-3">
-      <button
-        type="button"
-        onclick={runInitGit}
-        disabled={initingGit}
-        use:tooltip={m.sites_initGitHint()}
-        class="flex items-center gap-1.5 px-3 py-2 text-xs rounded-lg bg-white dark:bg-white/10 shadow-sm dark:shadow-none text-gray-800 dark:text-gray-100 font-medium opacity-60 hover:opacity-100 transition-opacity disabled:opacity-40"
-      >
-        <svg class="w-3.5 h-3.5 shrink-0 text-lerd-red" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">
-          <path d="M6 3v12M15 6a3 3 0 1 0 6 0a3 3 0 1 0-6 0M3 18a3 3 0 1 0 6 0a3 3 0 1 0-6 0M18 9a9 9 0 0 1-9 9" />
-        </svg>
-        <span>{m.sites_initGit()}</span>
-      </button>
+      <div class="flex items-center gap-1 px-3 py-1 -my-1 overflow-x-auto flex-1 min-w-0">
+        {#if noRepo}
+          <button
+            type="button"
+            onclick={runInitGit}
+            disabled={initingGit}
+            use:tooltip={m.sites_initGitHint()}
+            class="flex items-center gap-1.5 px-3 py-2 text-xs rounded-lg bg-white dark:bg-white/10 shadow-sm dark:shadow-none text-gray-800 dark:text-gray-100 font-medium opacity-60 hover:opacity-100 transition-opacity disabled:opacity-40"
+          >
+            <svg class="w-3.5 h-3.5 shrink-0 text-lerd-red" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">
+              <path d="M6 3v12M15 6a3 3 0 1 0 6 0a3 3 0 1 0-6 0M3 18a3 3 0 1 0 6 0a3 3 0 1 0-6 0M18 9a9 9 0 0 1-9 9" />
+            </svg>
+            <span>{m.sites_initGit()}</span>
+          </button>
+        {/if}
+        {#if mainInstances.length > 0}
+          <InstanceTabs
+            {site}
+            active={instance}
+            main={site.name}
+            divider={noRepo}
+            onpick={onInstanceChange}
+          />
+        {/if}
       </div>
     </div>
   {:else if $sidePanelHidden && $isDesktop}
@@ -592,13 +631,11 @@
           aria-label={m.sites_manageDomains()}
           class="flex items-center min-w-0 flex-1 font-mono cursor-text text-left pt-1.5"
         >
-          <span class="text-sm text-gray-500 dark:text-gray-400 shrink-0 leading-none">{scheme}</span>
-          <span class="text-sm font-semibold text-gray-800 dark:text-gray-100 truncate leading-none">{activeDomain}</span>
+          {@render address()}
         </button>
       {:else}
-        <span title={scheme + activeDomain} class="flex items-baseline min-w-0 flex-1 font-mono pt-1.5">
-          <span class="text-sm text-gray-500 dark:text-gray-400 shrink-0 leading-none">{scheme}</span>
-          <span class="text-sm font-semibold text-gray-800 dark:text-gray-100 truncate leading-none">{activeDomain}</span>
+        <span title={siteURL(site, activeDomain)} class="flex items-baseline min-w-0 flex-1 font-mono pt-1.5">
+          {@render address()}
         </span>
       {/if}
 
@@ -679,6 +716,7 @@
         <ShareMenu
           {site}
           {activeWorktreeBranch}
+          {instance}
           {lanOn}
           {lanBusy}
           lanUrl={lanURL}
@@ -735,6 +773,7 @@
         <ShareMenu
           {site}
           {activeWorktreeBranch}
+          {instance}
           {lanOn}
           {lanBusy}
           lanUrl={lanURL}

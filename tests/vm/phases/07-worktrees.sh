@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Phase 7, git worktrees, through the wrapper, bare git and MCP.
 source "$(dirname "$0")/../lib.sh"
-need_demo
+need_demo_mysql
 cd "$DEMO_DIR" || exit 1
 name=$(site_name "$DEMO_DIR")
 scheme=https
@@ -38,8 +38,12 @@ check_out "7.8 [partial] the worktree's asset worker is its own unit on its own 
 mkdir -p "$(wt "$x")/emptypkg"
 check "7.10 [partial] a worktree whose package.json declares nothing settles" bash -c "cd '$(wt "$x")' && lerd worktree wait '$(wt "$x")' --timeout 3m"
 
+bare_since=$(date '+%Y-%m-%d %H:%M:%S')
 git worktree add -q "$(wt "$y")" -b "$y"
 check "7.11 lerd worktree setup finishes a plain git worktree" bash -c "cd '$(wt "$y")' && lerd worktree setup --db share"
+check_not "7.34 the watcher sets a plain git worktree up under its branch, never as detached" 'Worktree added: detached' journalctl --user -u lerd-watcher --since "$bare_since" --no-pager -o cat
+# Setup waits on the watcher's install lock; where /home is a link the two spelled the path apart.
+check "7.30 lerd worktree setup returns only once the worktree's own npm install is done" bash -c "cd '$(wt "$y")' && test node_modules/.package-lock.json -nt package-lock.json"
 expect_200 "7.12 [partial]" "$(wt_url "$y")"
 
 check "stop and start" bash -c 'lerd stop && lerd start'
@@ -63,7 +67,10 @@ check_out "7.17 db:isolate --source main clones into <parent_db>_<branch>" "^${d
 check "7.18 a bare db:isolate starts the schema empty" bash -c "cd '$(wt "$i")' && lerd db:share && lerd db:isolate && [ \"\$(podman exec '$dbc' mysql -h127.0.0.1 -uroot -plerd -N -e 'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=\"$idb\"' 2>/dev/null)\" = 0 ]"
 check "7.20 lerd db:share puts the worktree back on the parent's schema" bash -c "cd '$(wt "$i")' && lerd db:share && grep -q '^DB_DATABASE=$db\$' .env"
 expect_200 "$(wt_url "$i")"
+# What the local file holds once lerd removed its last key.
+echo '{}' >"$(wt "$i")/.lerd.local.yaml"
 check "isolate again from main" bash -c "cd '$(wt "$i")' && lerd db:isolate --source main"
+check "7.33 an emptied .lerd.local.yaml is written back as plain YAML, not in braces" grep -qx 'db_isolated: true' "$(wt "$i")/.lerd.local.yaml"
 check "7.19 db:isolate --source <branch> clones from another isolated worktree" bash -c "cd '$(wt "$x")' && lerd db:isolate --source '$i' && grep -q '^DB_DATABASE=${db}_' .env"
 (cd "$(wt "$x")" && lerd db:share </dev/null >/dev/null 2>&1)
 orig_port=$(podman port "$dbc" 3306/tcp 2>/dev/null | head -1 | awk -F: '{print $NF}')
@@ -100,6 +107,27 @@ todo "7.24 a SQLite project's worktree gets its own database file" "needs the SQ
 check_out "7.25 MCP worktree add returns ready with setup done" 'ready\\?": ?true' mcp_call worktree "{\"action\":\"add\",\"site\":\"$name\",\"branch\":\"vmm$tag\",\"base\":\"HEAD\"}"
 expect_200 "$(wt_url "vmm$tag")"
 todo "7.26 worktree.migrations picks share / clone / empty with its reason" "needs branches that add or lack migrations"
+todo "7.35 a long branch's isolated schema stays within the identifier limit" "needs a site whose database name is 13 characters or longer"
+
+# Two branches cut to one name: each serves its own checkout on its own database,
+# and an assistant removing the second must leave the first.
+long="vml$tag/ticket-1234-implement-the-new-checkout-flow-for"
+for b in paypal stripe; do
+	check "a long branch: add $b" lerd worktree add -b "$long-$b" "$DEMO_DIR-$b$tag"
+	(cd "$DEMO_DIR-$b$tag" && lerd db:isolate --source main </dev/null >/dev/null 2>&1)
+	echo "$b$tag" >"$DEMO_DIR-$b$tag/public/which.txt"
+done
+# From the env: lerd sites shortens a domain this long.
+long_url() { grep '^APP_URL=' "$DEMO_DIR-$1$tag/.env" | cut -d= -f2; }
+long_db() { grep '^DB_DATABASE=' "$DEMO_DIR-$1$tag/.env"; }
+check_out "7.36 the first of two lookalike branches serves its own checkout" "^paypal$tag\$" curl -sk "$(long_url paypal)/which.txt"
+check_out "7.36 [partial] so does the second" "^stripe$tag\$" curl -sk "$(long_url stripe)/which.txt"
+check "7.36 [partial] each has a database of its own" bash -c '[ "$1" != "$2" ] && [ "$1" != "DB_DATABASE=$3" ] && [ "$2" != "DB_DATABASE=$3" ]' _ "$(long_db paypal)" "$(long_db stripe)" "$db"
+mcp_call worktree "{\"action\":\"remove\",\"site\":\"$name\",\"branch\":\"$long-stripe\",\"keep_db\":false,\"force\":true}"
+check "7.37 removing the second over MCP leaves the first and its database" bash -c "[ ! -d '$DEMO_DIR-stripe$tag' ] && [ -d '$DEMO_DIR-paypal$tag' ] && podman exec '$dbc' mysql -h127.0.0.1 -uroot -plerd -N -e 'SHOW DATABASES' 2>/dev/null | grep -qx '$(long_db paypal | cut -d= -f2)'"
+(cd "$DEMO_DIR-paypal$tag" && lerd db:share </dev/null >/dev/null 2>&1)
+lerd worktree remove --force "$DEMO_DIR-paypal$tag" </dev/null >/dev/null 2>&1
+git branch -q -D "$long-paypal" "$long-stripe" 2>/dev/null
 
 for b in "$x" "vmm$tag" "vmw$tag"; do lerd worktree remove --force "$(wt "$b")" </dev/null >/dev/null 2>&1; done
 git branch -q -D "$x" "$y" "$i" "vmm$tag" "vmw$tag" 2>/dev/null
@@ -116,3 +144,71 @@ check_out "the site now runs 8.5" 'PHP +8\.5' lerd which
 expect_200 "7.28 [partial]" "$parent_url"
 git switch -q "$home" && git checkout -q -- .php-version .lerd.yaml && git branch -q -D "vmphp$tag"
 lerd isolate "${was:-8.3}" </dev/null >/dev/null 2>&1
+
+# nvm gets no npm shim in lerd's bin dir, so a worktree's npm has to go through
+# the manager. A fresh install marker shows npm ci ran rather than being seeded.
+node_manager() { lerd node:manager </dev/null 2>/dev/null | awk '/manager:/ {print $NF}'; }
+if [ -s "$HOME/.nvm/nvm.sh" ]; then
+	manager_before=$(node_manager)
+	# Under mise or fnm npm already worked, so 7.29 means nothing unless nvm is active.
+	if lerd node:manager nvm </dev/null >/dev/null 2>&1 && [ "$(node_manager)" = nvm ]; then
+		git worktree add -q "$(wt "vmn$tag")" -b "vmn$tag"
+		check_not "with nvm, lerd worktree setup runs npm without a failure" 'failed|timed out' bash -c "cd '$(wt "vmn$tag")' && lerd worktree setup --db share --build script:build"
+		check "7.29 with nvm, a worktree's npm install and asset build run" bash -c "cd '$(wt "vmn$tag")' && test node_modules/.package-lock.json -nt package-lock.json && test -f public/build/manifest.json"
+		lerd worktree remove --force "$(wt "vmn$tag")" </dev/null >/dev/null 2>&1
+		git branch -q -D "vmn$tag" 2>/dev/null
+	else
+		_fail "7.29 with nvm, a worktree's npm install and asset build run" "lerd node:manager nvm did not make nvm the manager"
+	fi
+	lerd node:manager "${manager_before:-mise}" </dev/null >/dev/null 2>&1
+else
+	skip "7.29 with nvm, a worktree's npm install and asset build run" "nvm is not installed; phase 2 installs it"
+fi
+
+host=$(site_host "$DEMO_DIR")
+cp .lerd.yaml /tmp/lerd-vm-lerd.yaml && cp .env /tmp/lerd-vm-env
+printf 'env_overrides:\n  APP_URL: "{{scheme}}://app.{{domain}}"\n  SESSION_DOMAIN: ".{{domain}}"\n  VM_ASSET_URL: "{{scheme}}://cdn.{{domain}}"\n  VM_BRANCH_DB: "{{parent}}_{{branch}}"\n' >>.lerd.yaml
+check "7.31 lerd env applies env_overrides to the main checkout, less a {{branch}} value" bash -c "lerd env >/dev/null 2>&1 && grep -qx 'SESSION_DOMAIN=.$host' .env && ! grep -q '^VM_BRANCH_DB=' .env"
+check "a worktree with env_overrides" lerd worktree add -b "vmo$tag"
+check "7.31 [partial] the worktree resolves both for its own domain" bash -c "grep -qx 'SESSION_DOMAIN=.vmo$tag.$host' '$(wt "vmo$tag")/.env' && grep -q '^VM_BRANCH_DB=.*_vmo$tag\$' '$(wt "vmo$tag")/.env'"
+check "7.31 [partial] lerd env inside the worktree keeps the URL env_overrides gives it" bash -c "cd '$(wt "vmo$tag")' && lerd env >/dev/null 2>&1 && grep -qx 'APP_URL=$scheme://app.vmo$tag.$host' .env"
+if [ "$scheme" = https ]; then
+	check "7.31 [partial] lerd unsecure moves an env_overrides value to http in the main checkout" bash -c "lerd unsecure >/dev/null 2>&1 && grep -qx 'VM_ASSET_URL=http://cdn.$host' .env"
+	check "7.31 [partial] and moves the worktree's env_overrides URL to http at once" grep -qx "APP_URL=http://app.vmo$tag.$host" "$(wt "vmo$tag")/.env"
+	lerd secure </dev/null >/dev/null 2>&1
+fi
+lerd worktree remove --force "$(wt "vmo$tag")" </dev/null >/dev/null 2>&1
+git branch -q -D "vmo$tag" 2>/dev/null
+key=$(grep '^APP_KEY=' .env)
+printf '  APP_KEY: ""\n' >>.lerd.yaml
+check "7.31 [partial] an empty APP_KEY in env_overrides leaves the main checkout's key in place" bash -c "[ -n '${key#APP_KEY=}' ] && lerd env >/dev/null 2>&1 && grep -Fqx '$key' .env"
+printf '  DB_CONNECTION: vmskipped\n' >>.lerd.yaml
+check_out "7.31 [partial] lerd env skips a connection key env_overrides sets in the main checkout" 'DB_CONNECTION, skipped in the main checkout' bash -c "lerd env 2>&1; ! grep -q '^DB_CONNECTION=vmskipped' .env"
+cp /tmp/lerd-vm-lerd.yaml .lerd.yaml && cp /tmp/lerd-vm-env .env
+rm -f /tmp/lerd-vm-lerd.yaml /tmp/lerd-vm-env
+
+# A site at admin.<name> next to one at <name>: removing the outer site's worktree
+# and unlinking it must leave the inner site's worktree serving its own checkout.
+nest=$PROJECTS/vmnest$tag
+for s in outer inner; do
+	mkdir -p "$nest/$s/public" && echo "<?php echo '$s-main';" >"$nest/$s/public/index.php"
+	git -C "$nest/$s" init -q && git -C "$nest/$s" add -A && git -C "$nest/$s" -c user.email=t@t -c user.name=t commit -qm init
+done
+(cd "$nest/outer" && lerd link "vmnest$tag") </dev/null >/dev/null 2>&1
+(cd "$nest/inner" && lerd link "admin.vmnest$tag") </dev/null >/dev/null 2>&1
+confd=~/.local/share/lerd/nginx/conf.d
+inner_wt=$(host "vmnb$tag.admin.vmnest$tag") outer_wt=$(host "vmnc$tag.vmnest$tag")
+git -C "$nest/inner" worktree add -q "$nest/inner-vmnb$tag" -b "vmnb$tag"
+echo "<?php echo 'inner-branch';" >"$nest/inner-vmnb$tag/public/index.php"
+git -C "$nest/outer" worktree add -q "$nest/outer-vmnc$tag" -b "vmnc$tag"
+check "the nested and outer worktree vhosts appear" wait_for 120 test -f "$confd/$inner_wt.conf" -a -f "$confd/$outer_wt.conf"
+# The vhost file lands before nginx reloads it, so wait until it serves the branch.
+check "and the nested worktree serves its branch" wait_for 30 bash -c "[ \"\$(curl -k -s --max-time 10 http://$inner_wt)\" = inner-branch ]"
+git -C "$nest/outer" worktree remove --force "$nest/outer-vmnc$tag"
+wait_for 120 test ! -f "$confd/$outer_wt.conf"
+check_out "7.32 [partial] removing the outer site's worktree leaves the nested site's worktree serving its branch" '^inner-branch$' curl -k -s --max-time 30 "http://$inner_wt"
+(cd "$nest/outer" && lerd unlink) </dev/null >/dev/null 2>&1
+check_out "7.32 unlinking the outer site leaves the nested site's worktree serving its branch" '^inner-branch$' curl -k -s --max-time 30 "http://$inner_wt"
+git -C "$nest/inner" worktree remove --force "$nest/inner-vmnb$tag" 2>/dev/null
+(cd "$nest/inner" && lerd unlink) </dev/null >/dev/null 2>&1
+rm -rf "$nest"

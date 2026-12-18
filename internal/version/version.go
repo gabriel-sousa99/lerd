@@ -13,7 +13,7 @@ import (
 //	-X github.com/gabriel-sousa99/lerd/internal/version.Commit=<sha>
 //	-X github.com/gabriel-sousa99/lerd/internal/version.Date=<iso8601>
 var (
-	Version = "1.39.0"
+	Version = "2.0.0"
 	Commit  = "none"
 	Date    = "unknown"
 )

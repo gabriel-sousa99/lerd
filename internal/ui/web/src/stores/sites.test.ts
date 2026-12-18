@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { get } from 'svelte/store';
+import { checkoutOfDomain, siteOfDomain, type Site } from './sites';
 
 describe('sites store', () => {
   beforeEach(() => {
@@ -208,6 +209,21 @@ describe('sites store', () => {
     vi.unstubAllGlobals();
   });
 
+  it('runTinker names the instance alongside the branch', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const { runTinker } = await import('./sites');
+
+    await runTinker('acme.test', 'echo 1;', '', 'eu');
+    await runTinker('acme.test', 'echo 1;', 'feat', 'us');
+
+    expect(String(fetchMock.mock.calls[0][0])).toMatch(/\/api\/sites\/acme\.test\/tinker\?instance=eu$/);
+    expect(String(fetchMock.mock.calls[1][0])).toMatch(/\/tinker\?branch=feat&instance=us$/);
+    vi.unstubAllGlobals();
+  });
+
   it('saveSiteEnv sends a nested framework dotenv encoded', async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } })
@@ -330,5 +346,120 @@ describe('sites store', () => {
     expect(
       siteHasLogSources({ ...base, framework_workers: [{ name: 'vite', running: true }] })
     ).toBe(true);
+  });
+
+  it("serves the picked instance at its domain, under a worktree's label in a worktree", async () => {
+    const { activeWorktreeDomain } = await import('./sites');
+    const s = {
+      domain: 'acme.test',
+      worktrees: [{ branch: 'feat', domain: 'feat.acme.test' }],
+      instances: [
+        { name: 'eu', domain: 'eu.acme.test' },
+        { name: 'us', domain: 'us.acme.test' }
+      ]
+    } as unknown as import('./sites').Site;
+    expect(activeWorktreeDomain(s, '', 'eu')).toBe('eu.acme.test');
+    expect(activeWorktreeDomain(s, 'feat', 'us')).toBe('feat.us.acme.test');
+    expect(activeWorktreeDomain(s, 'feat')).toBe('feat.acme.test');
+    expect(activeWorktreeDomain(s, '', 'gone')).toBe('acme.test');
+  });
+
+  it("shows the picked instance's copy of a worker run per instance, on the checkout the tab shows", async () => {
+    const { instanceWorker } = await import('./sites');
+    const s = {
+      domain: 'acme.test',
+      instances: [
+        { name: 'eu', domain: 'eu.acme.test', workers: [{ name: 'queue', running: true }, { name: 'schedule' }] },
+        { name: 'us', domain: 'us.acme.test', workers: [{ name: 'schedule', running: true }] }
+      ],
+      worktrees: [
+        { branch: 'feat', domain: 'feat.acme.test', instance_workers: { us: [{ name: 'queue', running: true }] } }
+      ]
+    } as unknown as import('./sites').Site;
+
+    expect(instanceWorker(s, '', 'eu', 'queue')).toEqual({ perInstance: true, copy: { name: 'queue', running: true } });
+    // us does not run the queue on main, so its tab hides it.
+    expect(instanceWorker(s, '', 'us', 'queue')).toEqual({ perInstance: true, copy: undefined });
+    // A worker run once stays the checkout's own.
+    expect(instanceWorker(s, '', 'eu', 'vite')).toEqual({ perInstance: false, copy: undefined });
+    // In the worktree, only its own copies count: us runs the queue there, eu does not.
+    expect(instanceWorker(s, 'feat', 'us', 'queue').copy).toEqual({ name: 'queue', running: true });
+    // The main, no instance, shows the checkout's own unit, never hidden.
+    expect(instanceWorker(s, '', '', 'queue')).toEqual({ perInstance: false });
+    expect(instanceWorker(s, 'feat', 'eu', 'queue')).toEqual({ perInstance: true, copy: undefined });
+    expect(instanceWorker(s, 'feat', 'eu', 'schedule').perInstance).toBe(false);
+  });
+
+  it('gives a worktree left out of the instances none of them', async () => {
+    const { checkoutInstances } = await import('./sites');
+    const s = {
+      domain: 'acme.test',
+      instances: [{ name: 'eu', domain: 'eu.acme.test' }],
+      worktrees: [
+        { branch: 'feat', domain: 'feat.acme.test', instances_left_out: true },
+        { branch: 'fix', domain: 'fix.acme.test' }
+      ]
+    } as unknown as import('./sites').Site;
+    expect(checkoutInstances(s, '').map((i) => i.name)).toEqual(['eu']);
+    expect(checkoutInstances(s, 'fix').map((i) => i.name)).toEqual(['eu']);
+    expect(checkoutInstances(s, 'feat')).toEqual([]);
+  });
+
+  it("toggles the picked instance's copy of a worker, in a worktree too", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const { toggleWorker } = await import('./sites');
+    const s = { domain: 'acme.test' } as unknown as import('./sites').Site;
+
+    await toggleWorker(s, { name: 'queue', running: true }, '', 'eu');
+    await toggleWorker(s, { name: 'queue' }, 'feat', 'eu');
+
+    expect(String(fetchMock.mock.calls[0][0])).toMatch(/\/api\/sites\/acme\.test\/worker:queue:stop\?instance=eu$/);
+    expect(String(fetchMock.mock.calls[1][0])).toMatch(/\/worker:queue:start\?branch=feat&instance=eu$/);
+    vi.unstubAllGlobals();
+  });
+
+  it('counts a site plugin process among its workers', async () => {
+    const { runningWorkerDots, idleWorkerDots, siteWorkerFailing, siteHasWorkers, siteHasLogSources } = await import('./sites');
+    const running = {
+      domain: 'shop.test',
+      plugin_processes: [{ name: 'plugin-relay-tunnel', label: 'relay/tunnel', running: true }]
+    };
+    expect(siteHasWorkers(running)).toBe(true);
+    expect(siteHasLogSources(running)).toBe(true);
+    expect(runningWorkerDots(running).map((d) => d.label)).toEqual(['relay/tunnel']);
+    expect(siteWorkerFailing(running)).toBe(false);
+    expect(
+      siteWorkerFailing({ domain: 'shop.test', plugin_processes: [{ name: 'plugin-relay-tunnel', label: 'relay/tunnel', running: false, failing: true }] })
+    ).toBe(true);
+    const asleep = {
+      domain: 'shop.test',
+      idle_suspended_workers: ['plugin-relay-tunnel'],
+      plugin_processes: [{ name: 'plugin-relay-tunnel', label: 'relay/tunnel', running: false }]
+    };
+    expect(idleWorkerDots(asleep).map((d) => d.label)).toEqual(['relay/tunnel']);
+  });
+});
+
+// A link can name an instance by its domain, on a worktree too, even one that
+// is not under the site's own.
+describe('an instance domain', () => {
+  const shop = {
+    domain: 'shop.test',
+    instances: [{ name: 'eu', domain: 'europe.test' }],
+    worktrees: [
+      { branch: 'feat', domain: 'feat.shop.test' },
+      { branch: 'old', domain: 'old.shop.test', instances_left_out: true }
+    ]
+  } as unknown as Site;
+  it('finds its site, checkout and instance', () => {
+    expect(siteOfDomain([{ domain: 'a.test' } as Site, shop], 'europe.test')).toBe(shop);
+    expect(checkoutOfDomain(shop, 'shop.test')).toEqual({ branch: '', instance: '' });
+    expect(checkoutOfDomain(shop, 'europe.test')).toEqual({ branch: '', instance: 'eu' });
+    expect(checkoutOfDomain(shop, 'feat.shop.test')).toEqual({ branch: 'feat', instance: '' });
+    expect(checkoutOfDomain(shop, 'feat.europe.test')).toEqual({ branch: 'feat', instance: 'eu' });
+    expect(checkoutOfDomain(shop, 'old.europe.test')).toEqual({ branch: '', instance: '' });
   });
 });

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -120,29 +121,6 @@ func TestSetProjectPHPVersion_PreservesOtherFields(t *testing.T) {
 func TestSetProjectPHPVersion_NoOpWhenMissing(t *testing.T) {
 	dir := t.TempDir()
 	if err := SetProjectPHPVersion(dir, "8.4"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".lerd.yaml")); !os.IsNotExist(err) {
-		t.Error(".lerd.yaml should not be created")
-	}
-}
-
-// ── SetProjectWorkers ───────────────────────────────────────────────────────
-
-func TestSetProjectWorkers(t *testing.T) {
-	dir := setupProjectConfig(t, &ProjectConfig{Workers: []string{"queue"}})
-	if err := SetProjectWorkers(dir, []string{"queue", "schedule"}); err != nil {
-		t.Fatal(err)
-	}
-	cfg := loadConfig(t, dir)
-	if len(cfg.Workers) != 2 || cfg.Workers[0] != "queue" || cfg.Workers[1] != "schedule" {
-		t.Errorf("Workers = %v, want [queue schedule]", cfg.Workers)
-	}
-}
-
-func TestSetProjectWorkers_NoOpWhenMissing(t *testing.T) {
-	dir := t.TempDir()
-	if err := SetProjectWorkers(dir, []string{"queue"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".lerd.yaml")); !os.IsNotExist(err) {
@@ -740,5 +718,48 @@ func TestRemoveProjectServiceRefusesAnUnlistedService(t *testing.T) {
 	}
 	if err := RemoveProjectService(t.TempDir(), "mysql"); err == nil {
 		t.Fatal("removing from a project without .lerd.yaml succeeded")
+	}
+}
+
+// ── ReplaceProjectRoleService ───────────────────────────────────────────────
+
+// Whatever filled the role goes, a drop-in included, and nothing else does.
+func TestReplaceProjectRoleService_ReplacesWhatFilledTheRole(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	if err := SaveCustomService(&CustomService{Name: "valkey", Image: "img", Family: "valkey", EnvRole: "redis"}); err != nil {
+		t.Fatal(err)
+	}
+	dir := setupProjectConfig(t, &ProjectConfig{
+		Services: []ProjectService{{Name: "mysql"}, {Name: "redis"}, {Name: "valkey"}, {Name: "meilisearch"}},
+	})
+	if err := ReplaceProjectRoleService(dir, "cache", "redis"); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range loadConfig(t, dir).Services {
+		got = append(got, s.Name)
+	}
+	if strings.Join(got, ",") != "cache,meilisearch,mysql" {
+		t.Errorf("services = %v", got)
+	}
+}
+
+// An entry naming a preset that is not installed still counts by the preset's family.
+func TestReplaceProjectRoleService_ReplacesAnUninstalledPresetEntry(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	dir := setupProjectConfig(t, &ProjectConfig{
+		Services: []ProjectService{{Name: "local-cache", Preset: "redis"}, {Name: "mysql"}},
+	})
+	if err := ReplaceProjectRoleService(dir, "cache", "redis"); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range loadConfig(t, dir).Services {
+		got = append(got, s.Name)
+	}
+	if strings.Join(got, ",") != "cache,mysql" {
+		t.Errorf("services = %v", got)
 	}
 }

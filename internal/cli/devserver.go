@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -188,29 +189,55 @@ func devServerAddrFor(secured bool, primary string, domains []string) devServerA
 	if secured {
 		scheme = "https"
 	}
-	addr := devServerAddr{Origin: scheme + "://" + primary}
+	addr := devServerAddr{Origin: config.SiteURL(primary, secured)}
+	// The page's origin names the port when nginx is off the scheme's own.
+	port := regexp.QuoteMeta(strings.TrimPrefix(addr.Origin, scheme+"://"+primary))
 	for _, d := range domains {
 		addr.Hosts = append(addr.Hosts, "."+d)
-		addr.OriginPatterns = append(addr.OriginPatterns, "^"+scheme+`://([a-z0-9-]+\.)*`+regexp.QuoteMeta(d)+"$")
+		addr.OriginPatterns = append(addr.OriginPatterns, "^"+scheme+`://([a-z0-9-]+\.)*`+regexp.QuoteMeta(d)+port+"$")
 	}
 	return addr
 }
 
 // devServerAddress returns the addresses for whichever checkout is starting: the
-// site itself, or one of its worktrees on its own subdomain.
+// site itself, or one of its worktrees on its own subdomain, each with the
+// domains its instances answer on there.
 func devServerAddress(site *config.Site, sitePath string) (devServerAddr, error) {
 	if isSiteItself(site, sitePath) {
 		domains := site.Domains
 		if len(domains) == 0 {
 			domains = []string{site.PrimaryDomain()}
 		}
-		return devServerAddrFor(site.Secured, site.PrimaryDomain(), domains), nil
+		return devServerAddrFor(site.Secured, site.PrimaryDomain(), withInstanceDomains(site, domains, "")), nil
 	}
 	wt, ok := worktreeForPath(site, sitePath)
 	if !ok {
 		return devServerAddr{}, fmt.Errorf("no worktree registered for %s", sitePath)
 	}
-	return devServerAddrFor(site.Secured, wt.Domain, []string{wt.Domain}), nil
+	domains := []string{wt.Domain}
+	if !site.WorktreeInstanceClash(wt.Path).Taken() {
+		domains = withInstanceDomains(site, domains, wt.Branch)
+	}
+	return devServerAddrFor(site.Secured, wt.Domain, domains), nil
+}
+
+// withInstanceDomains adds what the instances answer on in the checkout of
+// branch, "" for the site's own. One under a domain already listed is left out:
+// the wildcard covers it, so adding it would restart the dev server for nothing.
+func withInstanceDomains(site *config.Site, domains []string, branch string) []string {
+	insts, _ := site.Instances()
+	out := slices.Clone(domains)
+	for _, inst := range insts {
+		if branch != "" {
+			inst = site.WorktreeInstance(inst, branch)
+		}
+		for _, d := range inst.Domains {
+			if !slices.ContainsFunc(out, func(have string) bool { return d == have || strings.HasSuffix(d, "."+have) }) {
+				out = append(out, d)
+			}
+		}
+	}
+	return out
 }
 
 func isSiteItself(site *config.Site, sitePath string) bool {
@@ -240,6 +267,12 @@ func regenSiteOrWorktreeVhost(site *config.Site, sitePath string) {
 	}
 	wt, ok := worktreeForPath(site, sitePath)
 	if !ok {
+		return
+	}
+	if site.IsHostProxy() {
+		if err := GenerateHostProxyWorktreeVhost(*site, sitePath, wt.Domain); err == nil {
+			_ = webserver.Reload()
+		}
 		return
 	}
 	phpVer := site.PHPVersion

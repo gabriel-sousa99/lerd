@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -83,6 +84,9 @@ type Framework struct {
 	PackageServices []ServiceSuggestion `yaml:"-"`
 	// Worktree declares what a worktree needs beyond the seeded env file.
 	Worktree *FrameworkWorktree `yaml:"worktree,omitempty"`
+	// InstanceEnv is set on every instance of an app, with {{instance}} for its
+	// name, so state the app writes to disk, such as a config cache, is its own.
+	InstanceEnv map[string]string `yaml:"instance_env,omitempty"`
 	// Commands are on-demand actions surfaced in the dashboard "Run command"
 	// dropdown. See FrameworkCommand for the schema. Projects extend or
 	// override this list in .lerd.yaml; use ResolveCommands to merge.
@@ -319,6 +323,9 @@ type FrameworkWorker struct {
 	// (lerd-<wname>-<site>-<wt>). Defaults to false; set true on workers that
 	// need a separate process per checkout (e.g. dev servers like vite).
 	PerWorktree *bool `yaml:"per_worktree,omitempty"`
+	// PerInstance set to false runs the worker once for an app with instances,
+	// as an asset dev server must, since its instances share one checkout.
+	PerInstance *bool `yaml:"per_instance,omitempty"`
 	// ReplacesBuild declares that, while this worker is running, the framework
 	// can render pages without a static asset build. Used by lerd worktree add
 	// and lerd setup to skip the npm run build step when the user opted into
@@ -334,6 +341,21 @@ type FrameworkWorker struct {
 // worktree. Defaults to false; framework yamls opt in with per_worktree: true.
 func (w FrameworkWorker) IsPerWorktree() bool {
 	return w.PerWorktree != nil && *w.PerWorktree
+}
+
+// IsPerInstance reports whether an app with instances runs the worker once per
+// instance. A host worker runs once, since an instance's values reach only PHP.
+func (w FrameworkWorker) IsPerInstance() bool {
+	return !w.Host && (w.PerInstance == nil || *w.PerInstance)
+}
+
+// RulesHold reports whether the worker's check rule holds at dir and its
+// exclude_check does not, in an instance's values before .env.
+func (w FrameworkWorker) RulesHold(dir string, values map[string]string) bool {
+	if w.Check != nil && !MatchesInstanceRule(dir, values, *w.Check) {
+		return false
+	}
+	return w.ExcludeCheck == nil || !MatchesInstanceRule(dir, values, *w.ExcludeCheck)
 }
 
 // RunsInWorktree reports whether the worker can run as a worktree's own unit.
@@ -390,25 +412,34 @@ func ValidateSubdomainLabel(label string) error {
 }
 
 // WorkerSubdomainHosts returns the hosts the site's workers are served on
-// through a valid proxy subdomain, e.g. docs.app.test.
+// through a valid proxy subdomain, e.g. docs.app.test, under each instance's
+// domain instead for a worker that runs per instance.
 func WorkerSubdomainHosts(s Site) []string {
 	fw, ok := GetFrameworkForDir(s.Framework, s.Path)
 	if !ok || !s.ServesWorkerSubdomains() {
 		return nil
 	}
 	var hosts []string
-	for _, np := range fw.DetectProxies(s.Path) {
-		if l := np.Proxy.Subdomain; l != "" && ValidateSubdomainLabel(l) == nil {
+	for _, np := range fw.Proxies() {
+		l := np.Proxy.Subdomain
+		if l == "" || ValidateSubdomainLabel(l) != nil {
+			continue
+		}
+		onSite, insts := s.ProxyTargets(fw, np)
+		if onSite {
 			hosts = append(hosts, l+"."+s.PrimaryDomain())
+		}
+		for _, inst := range insts {
+			hosts = append(hosts, l+"."+inst.PrimaryDomain())
 		}
 	}
 	return hosts
 }
 
-// FindSiteByHost is FindSiteByDomain that also resolves a worker's subdomain
-// host to its site, loading only definitions of sites the host sits under.
+// FindSiteByHost is FindSiteByOwnDomain that also resolves a worker's subdomain
+// host, loading only definitions of sites the host sits under.
 func FindSiteByHost(host string) (*Site, error) {
-	if s, err := FindSiteByDomain(host); err == nil {
+	if s, err := FindSiteByOwnDomain(host); err == nil {
 		return s, nil
 	}
 	reg, err := LoadSites()
@@ -416,11 +447,57 @@ func FindSiteByHost(host string) (*Site, error) {
 		return nil, err
 	}
 	for _, s := range reg.Sites {
-		if strings.HasSuffix(host, "."+s.PrimaryDomain()) && slices.Contains(WorkerSubdomainHosts(s), host) {
+		parents := append([]string{s.PrimaryDomain()}, s.InstanceDomains()...)
+		under := slices.ContainsFunc(parents, func(d string) bool { return strings.HasSuffix(host, "."+d) })
+		if under && slices.Contains(WorkerSubdomainHosts(s), host) {
 			return &s, nil
 		}
 	}
 	return nil, fmt.Errorf("site with host %q not found", host)
+}
+
+// FindSiteByOwnDomain returns the site holding domain as its own or as one of
+// its instances', the names nginx also serves a *.<domain> wildcard for.
+func FindSiteByOwnDomain(domain string) (*Site, error) {
+	if s, err := FindSiteByDomain(domain); err == nil {
+		return s, nil
+	}
+	reg, err := LoadSites()
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range reg.Sites {
+		if slices.Contains(s.InstanceDomains(), domain) {
+			return &s, nil
+		}
+	}
+	return nil, fmt.Errorf("site with domain %q not found", domain)
+}
+
+// HostAndParents lists host, then each domain above it, closest first: the order
+// nginx tries a request's host against exact names and *.<domain> wildcards.
+func HostAndParents(host string) []string {
+	out := []string{host}
+	for {
+		_, parent, ok := strings.Cut(host, ".")
+		if !ok || parent == "" {
+			return out
+		}
+		out = append(out, parent)
+		host = parent
+	}
+}
+
+// FindSiteServingHost returns the site nginx serves host from, a subdomain only
+// its *.<domain> wildcard answers included. FindSiteByHost stays exact, for
+// callers asking whether a host is already taken.
+func FindSiteServingHost(host string) (*Site, error) {
+	for _, h := range HostAndParents(host) {
+		if s, err := FindSiteByOwnDomain(h); err == nil {
+			return s, nil
+		}
+	}
+	return nil, fmt.Errorf("no site serves host %q", host)
 }
 
 // OnHost reports whether the worker's server listens on the host rather than
@@ -489,6 +566,37 @@ type FrameworkSetupCmd struct {
 	Command string         `yaml:"command"`
 	Default bool           `yaml:"default,omitempty"`
 	Check   *FrameworkRule `yaml:"check,omitempty"` // only show when check passes (file exists or composer package installed)
+	// PerInstance runs the step once per instance of an app with instances, as
+	// that instance, instead of once on the checkout: a migration, for one.
+	PerInstance bool `yaml:"per_instance,omitempty"`
+}
+
+// SetupSelection names which of a definition's setup steps a caller runs.
+type SetupSelection int
+
+const (
+	// SetupOffered is every step whose check holds, as lerd setup offers them.
+	SetupOffered SetupSelection = iota
+	// SetupDefaults is the offered steps on by default, as an unattended setup runs them.
+	SetupDefaults
+	// SetupNewInstance is the default steps that act on an instance, as a new one runs them.
+	SetupNewInstance
+)
+
+// SetupSteps returns, in order, the definition's setup steps for the checkout
+// at dir that sel takes.
+func (f *Framework) SetupSteps(dir string, sel SetupSelection) []FrameworkSetupCmd {
+	var out []FrameworkSetupCmd
+	for _, sc := range f.Setup {
+		if sc.Check != nil && !MatchesRule(dir, *sc.Check) {
+			continue
+		}
+		if (sel != SetupOffered && !sc.Default) || (sel == SetupNewInstance && !sc.PerInstance) {
+			continue
+		}
+		out = append(out, sc)
+	}
+	return out
 }
 
 // ServiceSuggestion is a service preset a definition suggests, with the reason
@@ -771,6 +879,15 @@ type FrameworkDevServer struct {
 	// MovePort lets lerd start the server on another port when its own is taken,
 	// which is only true of one that binds the port lerd injects.
 	MovePort bool `yaml:"move_port,omitempty"`
+	// Build is the compile step of a server that cannot answer until it is
+	// built. See BuildSpec.
+	Build *DevServerBuild `yaml:"build,omitempty"`
+	// Socket says the server can inherit its listening socket. See InheritsSocket.
+	Socket *DevServerSocket `yaml:"socket,omitempty"`
+	// Tools are optional helpers site doctor suggests. See BuildTool.
+	Tools []BuildTool `yaml:"tools,omitempty"`
+	// Runtime is the language toolchain the server needs. See DevServerRuntime.
+	Runtime *DevServerRuntime `yaml:"runtime,omitempty"`
 }
 
 // FrameworkEnvConf describes how the framework manages its env file.
@@ -847,6 +964,12 @@ func (f *Framework) HasEnvConfig() bool {
 	e := f.Env
 	return e.File != "" || e.FallbackFile != "" || e.ExampleFile != "" || e.KeyGeneration != nil ||
 		len(e.Services) > 0 || e.SQLite != nil
+}
+
+// WritesEnv reports whether `lerd env` writes the framework's env: it names the
+// file, its format or the services to wire there.
+func (f *Framework) WritesEnv() bool {
+	return f != nil && (f.Env.File != "" || f.Env.Format != "" || len(f.Env.Services) > 0)
 }
 
 // FrameworkNotifications lets a definition decline a warning that says nothing
@@ -1129,6 +1252,7 @@ var laravelFramework = &Framework{
 					"REDIS_HOST=lerd-redis",
 					"REDIS_PORT=6379",
 					"REDIS_PASSWORD=",
+					"REDIS_USERNAME=null",
 				},
 			},
 			"meilisearch": {
@@ -1472,9 +1596,19 @@ func newestScaffoldableFramework(name string) *Framework {
 // skeleton while the ones before it do.
 func FrameworkScaffoldSupport(name string) map[string]bool {
 	out := map[string]bool{}
+	for _, fw := range FrameworkMajors(name) {
+		out[fw.Version] = fw.ScaffoldCommand() != ""
+	}
+	return out
+}
+
+// FrameworkMajors returns every versioned definition of a framework this
+// install holds.
+func FrameworkMajors(name string) []*Framework {
+	var out []*Framework
 	for _, path := range versionedFrameworkPaths(name) {
 		if fw := loadFrameworkYAML(path); fw != nil && fw.Version != "" {
-			out[fw.Version] = fw.ScaffoldCommand() != ""
+			out = append(out, fw)
 		}
 	}
 	return out
@@ -1651,6 +1785,17 @@ func mergeUserOverlay(base *Framework) *Framework {
 // dashboard poll all land here, so it must never write to the project: use
 // SyncProjectFrameworkVersion from the commands that own .lerd.yaml.
 func GetFrameworkForDir(name, projectDir string) (*Framework, bool) {
+	return getFrameworkForDir(name, projectDir, frameworkFetchHook)
+}
+
+// GetFrameworkForDirLocal is GetFrameworkForDir from what is on disk, never
+// asking the store: for a dev server starting or a page being served, which
+// must not wait on the network when the cached definition is stale.
+func GetFrameworkForDirLocal(name, projectDir string) (*Framework, bool) {
+	return getFrameworkForDir(name, projectDir, nil)
+}
+
+func getFrameworkForDir(name, projectDir string, fetchHook FrameworkFetchFunc) (*Framework, bool) {
 	if name == "" {
 		return nil, false
 	}
@@ -1675,13 +1820,13 @@ func GetFrameworkForDir(name, projectDir string) (*Framework, bool) {
 	//    than 24 hours and may have been updated upstream. A version the cached
 	//    index says the store does not publish is never asked for, since that
 	//    request can only 404; the nearest published definition is resolved below.
-	if version != "" && frameworkFetchHook != nil && frameworkVersionPublished(name, version) {
+	if version != "" && fetchHook != nil && frameworkVersionPublished(name, version) {
 		shouldFetch := base == nil
 		if !shouldFetch && versionedPath != "" {
 			shouldFetch = olderThan(versionedPath, storeRefreshWindow)
 		}
 		if shouldFetch {
-			if fetched, err := frameworkFetchHook(name, version); err == nil && fetched != nil {
+			if fetched, err := fetchHook(name, version); err == nil && fetched != nil {
 				base = fetched
 			}
 		}
@@ -1695,8 +1840,8 @@ func GetFrameworkForDir(name, projectDir string) (*Framework, bool) {
 		if clamped := clampFrameworkVersion(name, version); clamped != "" {
 			clampedPath := filepath.Join(StoreFrameworksDir(), name+"@"+clamped+".yaml")
 			base = loadFrameworkYAML(clampedPath)
-			if base == nil && frameworkFetchHook != nil {
-				if fetched, err := frameworkFetchHook(name, clamped); err == nil && fetched != nil {
+			if base == nil && fetchHook != nil {
+				if fetched, err := fetchHook(name, clamped); err == nil && fetched != nil {
 					base = fetched
 				}
 			}
@@ -1719,9 +1864,9 @@ func GetFrameworkForDir(name, projectDir string) (*Framework, bool) {
 	//     on-disk fallback above would have served. A WordPress 7 project is
 	//     still a WordPress project, and without this it resolves nothing at all
 	//     on a machine that has never installed the framework.
-	if base == nil && frameworkFetchHook != nil {
+	if base == nil && fetchHook != nil {
 		if latest := latestPublishedFrameworkVersion(name); latest != "" {
-			if fetched, err := frameworkFetchHook(name, latest); err == nil && fetched != nil {
+			if fetched, err := fetchHook(name, latest); err == nil && fetched != nil {
 				base = fetched
 			}
 		}
@@ -2851,22 +2996,17 @@ type NamedProxy struct {
 // project can run an asset server next to a websocket server, and each needs its
 // own location.
 func (fw *Framework) DetectProxies(dir string) []NamedProxy {
-	names := make([]string, 0, len(fw.Workers))
-	for name := range fw.Workers {
-		names = append(names, name)
-	}
-	sort.Strings(names)
+	return slices.DeleteFunc(fw.Proxies(), func(np NamedProxy) bool { return !fw.HasWorker(np.Worker, dir) })
+}
 
+// Proxies returns every worker proxy, whether or not its rules hold, in
+// worker-name order, for a caller that checks each instance's values itself.
+func (fw *Framework) Proxies() []NamedProxy {
 	var out []NamedProxy
-	for _, name := range names {
-		w := fw.Workers[name]
-		if w.Proxy == nil {
-			continue
+	for _, name := range slices.Sorted(maps.Keys(fw.Workers)) {
+		if p := fw.Workers[name].Proxy; p != nil {
+			out = append(out, NamedProxy{Worker: name, Proxy: p})
 		}
-		if w.Check != nil && !MatchesRule(dir, *w.Check) {
-			continue
-		}
-		out = append(out, NamedProxy{Worker: name, Proxy: w.Proxy})
 	}
 	return out
 }
@@ -2886,7 +3026,13 @@ func (fw *Framework) DetectProxy(dir string) (*WorkerProxy, string) {
 // whether what it runs is there, so a composer rule counts a package composer
 // installed as well as one the project declares.
 func MatchesRule(dir string, rule FrameworkRule) bool {
-	return matchesRule(dir, rule, ComposerHasInstalled)
+	return MatchesInstanceRule(dir, nil, rule)
+}
+
+// MatchesInstanceRule is MatchesRule for one instance of the site at dir, whose
+// values a when_env condition reads before the checkout's .env.
+func MatchesInstanceRule(dir string, values map[string]string, rule FrameworkRule) bool {
+	return matchesRule(dir, values, rule, ComposerHasInstalled)
 }
 
 // MatchesDetectRule asks what the project is, not what is installed under it: a
@@ -2896,11 +3042,11 @@ func MatchesDetectRule(dir string, rule FrameworkRule) bool {
 	if rule.Package != nil && composerSections(dir) != nil {
 		rule.Package = nil
 	}
-	return matchesRule(dir, rule, ComposerHasPackage)
+	return matchesRule(dir, nil, rule, ComposerHasPackage)
 }
 
-func matchesRule(dir string, rule FrameworkRule, hasPackage func(string, string, ...string) bool) bool {
-	if rule.WhenEnv != "" && !envHolds(dir, rule.WhenEnv) {
+func matchesRule(dir string, values map[string]string, rule FrameworkRule, hasPackage func(string, string, ...string) bool) bool {
+	if rule.WhenEnv != "" && !EnvHolds(dir, values, rule.WhenEnv) {
 		return false
 	}
 	if rule.File != "" {
@@ -2924,12 +3070,16 @@ func matchesRule(dir string, rule FrameworkRule, hasPackage func(string, string,
 	return rule.Package != nil && rule.Package.matches(dir)
 }
 
-// envHolds reports whether the site's .env sets key to value for a "KEY=value"
-// condition, dropping an inline " # comment" the way dotenv does.
-func envHolds(dir, cond string) bool {
+// EnvHolds reports whether a "KEY=value" condition holds: in values when they
+// set the key, else in the site's .env, dropping an inline " # comment" the way
+// dotenv does.
+func EnvHolds(dir string, values map[string]string, cond string) bool {
 	key, want, ok := strings.Cut(cond, "=")
 	if !ok {
 		return false
+	}
+	if got, set := values[key]; set {
+		return got == want
 	}
 	got := envfile.ReadKey(filepath.Join(dir, ".env"), key)
 	for i := 1; i < len(got); i++ {

@@ -1,3 +1,8 @@
+---
+title: "Local MySQL, PostgreSQL, Redis and Mailpit"
+description: "Run MySQL, PostgreSQL, Redis and Mailpit for local development, or point your project at a database server you already have somewhere else."
+---
+
 # Services
 
 ## Built-in services
@@ -24,7 +29,7 @@
 
 `stop` and `remove` refuse a name lerd has nothing installed under, with the same `unknown service` error `start` gives, so a mistyped name is never reported as stopped or removed. `remove --purge` still reaches a service you removed without it, to wipe the data that remove kept.
 
-Available services: `mysql` (8.4 LTS canonical, 9.7 LTS / 5.7 alternates), `redis` (7-alpine), `postgres` (16 canonical with PostGIS, 17 / 18 alternates), `meilisearch` (v1.42), `rustfs` (S3-compatible), `mailpit` (SMTP catcher).
+Available services: `mysql` (8.4 LTS canonical, 9.7 LTS / 5.7 alternates), `redis` (7-alpine), `postgres` (16 canonical with PostGIS, 17 / 18 alternates), `meilisearch` (v1.60), `rustfs` (S3-compatible), `mailpit` (SMTP catcher).
 
 Default services are defined as YAML presets with `default: true` in the lerd binary. Adding or replacing a default service is a YAML edit, not a code change. Each preset declares its own `update_strategy` (patch / minor / rolling), whether `track_latest` should auto-bump fresh installs to the current upstream, whether `allow_major_upgrade` lets the cross-strategy upgrade button cross numeric majors, and where the engine records the version that wrote its data (`data_version_file`) so a data dir that outlives its config still gets a server that can open it. See [Service updates](service-updates.md) for the full update / upgrade / migrate / rollback flow.
 
@@ -35,7 +40,7 @@ Default services are defined as YAML presets with `default: true` in the lerd bi
 │ Service     │ Version │ Status │ Update │
 ├─────────────┼─────────┼────────┼────────┤
 │ mailpit     │ latest  │ active │        │
-│ meilisearch │ v1.42.1 │ active │        │
+│ meilisearch │ v1.60.0 │ active │        │
 │ mysql       │ v8.4.9  │ active │        │
 │ postgres    │ v16     │ active │        │
 │ redis       │ v7.4.8  │ active │        │
@@ -122,7 +127,7 @@ The shift is decided at quadlet-write time, from whether the port can be bound r
 
 The service cards fill as many columns as the Overview pane has room for, not the window: two until the pane is 48rem wide, three until 64rem, four beyond. A tiled window with the site list open keeps two wide cards rather than three or four narrow ones.
 
-The site Overview treats a service as in use when the project lists it in `.lerd.yaml`, when the env file names its container (`lerd-redis`), or when the site registry records that `lerd env` last wired it. Native sites and [host-proxy sites](host-proxy.md) reach services at `127.0.0.1`, so their env files name the loopback address; the registry record is what keeps those services on the Overview and out of the suggestion row. Container sites are read from the same record.
+The site Overview treats a service as in use when the project lists it in `.lerd.yaml`, when the env file names its container (`lerd-redis`), or when the site registry records that `lerd env` last wired it. Native sites and [host-proxy sites](host-proxy.md) reach services at `127.0.0.1`, so their env files name the loopback address; the registry record is what keeps those services on the Overview and out of the suggestion row. A container site's env names the container, so the record does not count for it: once its env stops naming a service, the service is no longer in use there, and neither is one you declined. The same rule decides which services a site keeps awake under idle-suspend.
 
 A recorded service stays listed while its quadlet is installed, whether the container is running or stopped, and a custom service is included the same way. A service that is only recorded, not declared, has a declare button on its card rather than a remove button: declare it first, then remove it. Removing a service from the Overview is remembered, so the registry entry left behind does not put it back, and a service whose quadlet is gone leaves no badge behind. A site last wired by an older lerd has no record yet: run `lerd env` in the project once and the Overview lists the services that command wired.
 
@@ -181,6 +186,30 @@ To change a server's password or tools folder, use the cog in the header of its 
 
 `.lerd.yaml` names the service, not the server. On a machine without a service of that name, `lerd env` stops and says so rather than replacing the connection with lerd's own.
 
+### Redis, Meilisearch and mail servers
+
+The same command adds a cache, search engine or mail server lerd does not run. `--engine` takes the preset whose role the server fills, `redis`, `meilisearch` or `mailpit`, or a preset standing in for one, such as `valkey` for redis. lerd checks the server answers before saving anything:
+
+```bash
+lerd service external cache --engine redis --host 127.0.0.1 --port 6379
+lerd service external search --engine meilisearch --host https://search.example.com
+lerd service external mail --engine mailpit --host 127.0.0.1 --port 1025
+```
+
+A redis server has to answer `PING`, after `AUTH` when you give a password, sent with `--user` for a server that uses ACLs. A Meilisearch server has to answer `/health`, and its `/version` has to accept the key you give, which lerd asks for in place of a password. A mail server has to greet like an SMTP server; a login given with `--user` is stored and written to `MAIL_USERNAME` and `MAIL_PASSWORD`, but not tried, so a wrong one shows up when the app first sends mail. `--host` takes a scheme, host and port only: a URL with a login or a path is refused, and so is a port that disagrees with `--port`. Left out, the port is the one the preset's container listens on, and `--host` takes a URL for a server reached over HTTPS. lerd has no TLS for redis or a mail server yet, so `rediss://` and `smtps://` are refused before anything is sent, the password included. The password or key is kept the way a database's is, in a file only you can read and never in `.lerd.yaml`. There are no client tools, dumps, snapshots or shells for these servers.
+
+To point a project at one, run this inside the project:
+
+```bash
+lerd service use cache
+```
+
+That replaces whatever `.lerd.yaml` lists for the role, `redis` or `valkey` here, with the server, then runs `lerd env`, which writes the keys your framework's definition reads for that role, `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD` and the cache, session and queue drivers on Laravel, pointed at the server, and starts nothing. A key the framework names for the role is written only if its definition declares it, so a Meilisearch key reaches the env once the framework's `meilisearch` block lists the key it reads. `lerd service use` also takes a database server, where it does what `lerd db:use` does. On the dashboard, the **+** in the server's header and the site's suggested service card work the same way.
+
+The server shows on the Services page, marked offline when it stops answering, and `lerd service external <name> --update` changes its password or key, then rewrites the env of every site listing it.
+
+An AI assistant connected to lerd's [MCP server](../features/mcp.md) can do the second step for you with the `service` tool's `use` action. Adding the server stays with you, since it takes the password, which should not pass through the assistant.
+
 ## Using a service you run on the host
 
 Moving lerd's published port lets a host-installed server keep its own. The step past that is pointing a project at your server instead of lerd's container: the database you already have, with your data and your users, while lerd keeps managing everything else.
@@ -212,7 +241,7 @@ Opting out does not stop a lerd service that is already running. Leave it (the t
 
 Use `host.containers.internal` as the host, never `127.0.0.1` or `localhost`. The app runs inside the PHP-FPM container, where loopback is the container itself; `host.containers.internal` is an entry lerd maintains that points at an address it has probed and found routable back to your machine. `lerd doctor` prints the one in force under **Container → Host connectivity**.
 
-A site on the [native runtime](../features/native-runtime.md) is the exception: its PHP runs on your machine, not in a container, so it reaches your server at `127.0.0.1` like any other local program, and `host.containers.internal` does not resolve there.
+A site on the [native runtime](../features/native-runtime.md) is the exception: its PHP runs on your machine, not in a container, so it reaches your server at `127.0.0.1` like any other local program, and `host.containers.internal` does not resolve there. Once nginx runs on the host as well, `lerd doctor` skips the Container → Host probe, since there is no nginx container to probe from.
 
 ### What the host server has to allow
 
@@ -252,7 +281,7 @@ Services run as Podman containers on the `lerd` network. Two hostnames apply dep
 | MySQL | 8.4 LTS (`mysql:8.4`) | 127.0.0.1 | lerd-mysql | 3306 | root | `lerd` | `lerd` |
 | PostgreSQL | 16 + PostGIS 3.5 | 127.0.0.1 | lerd-postgres | 5432 | postgres | `lerd` | `lerd` |
 | Redis | 7-alpine | 127.0.0.1 | lerd-redis | 6379 | - | - | - |
-| Meilisearch | v1.42 | 127.0.0.1 | lerd-meilisearch | 7700 | - | - | per-site index prefix |
+| Meilisearch | v1.60 | 127.0.0.1 | lerd-meilisearch | 7700 | - | - | per-site index prefix |
 | RustFS | latest | 127.0.0.1 | lerd-rustfs | 9000 | `lerd` | `lerdpassword` | per-site bucket |
 | Mailpit SMTP | latest | 127.0.0.1 | lerd-mailpit | 1025 | - | - | - |
 
@@ -319,6 +348,8 @@ lerd service domain rustfs storage.test  # choose a different name
 lerd service domain rustfs               # show the current domain
 lerd service domain rustfs --remove      # stop serving it there
 ```
+
+When `lerd nginx:ports` has moved nginx off port 443, the address names the port, as in `https://rustfs.test:18443`, and the move updates every site's `.env` with it.
 
 Removing it is recorded, so the preset's default is not handed back on the next start; naming one by hand clears that again. Any preset can declare a default the same way, which is why the value lives in the store and reaches every install without a release.
 

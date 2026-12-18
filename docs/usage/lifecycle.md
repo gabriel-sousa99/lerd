@@ -1,3 +1,8 @@
+---
+title: "Start, stop and autostart your PHP environment"
+description: "What lerd start, lerd stop and lerd quit each do, how to turn autostart on or off, and how to work offline without pulling any images."
+---
+
 # Start, Stop & Autostart
 
 Day-to-day lifecycle commands for the entire lerd stack: DNS, nginx, PHP-FPM containers, services, workers, the Web UI, the watcher, and the system tray.
@@ -56,7 +61,7 @@ The `lerd-ui`, `lerd-watcher` and `lerd-tray` services and the shims on your `PA
 - **Instant**: fsnotify on every parked directory (configured via `lerd park`). When a direct subdirectory gets deleted, the corresponding site is unlinked within milliseconds. The watcher reads the parked list again every few seconds, so a directory parked or unparked while lerd is running is watched, or dropped, without a restart.
 - **Periodic**: every 30 seconds the watcher sweeps the full site registry (parked and non-parked) and removes any site whose path no longer exists. The UI refreshes via the sites eventbus so the dashboard reflects the removal without a manual page reload.
 
-Either way the site gets the same teardown `lerd unlink` performs: its workers are stopped, its shares closed, its vhost and certificates dropped, any per-site container removed, and its recorded request timings forgotten. Its worktrees go with it, so the branch subdomains stop being served and their workers, LAN shares and tunnels are released too. Isolated worktree databases are kept, as they are when you remove a worktree by hand, so nothing you have not backed up is deleted behind your back.
+Either way the site gets the same teardown `lerd unlink` performs: its workers are stopped, its shares closed, its vhost and certificates dropped, any per-site container removed, and its recorded request timings forgotten. Its worktrees go with it, so the branch subdomains stop being served and their workers, LAN shares and tunnels are released too. A site linked at a subdomain of its domain keeps its own worktrees. Isolated worktree databases are kept, as they are when you remove a worktree by hand, so nothing you have not backed up is deleted behind your back.
 
 Both paths skip `Ignored: true` sites, those are explicitly parked by the user (e.g. via `lerd unpark` leaving a tombstone) and must not be reaped.
 :::
@@ -238,7 +243,7 @@ None of this runs on Linux, and nothing is missing there. Podman runs natively, 
 
 lerd is rootless, so every Linux user who runs it has their own stack: their own sites, config, containers and images. Only one of those stacks can serve at a time, because they all want ports 80, 443, 5300 and 7073. lerd turns on linger for the user who installs it, so that user's stack keeps those ports even after they switch user or log out.
 
-The simple way to take turns is `lerd quit` before the next user starts. `lerd stop` is not enough, because it leaves the dashboard and DNS running. When another user's lerd holds the ports, `lerd start` and `lerd install` name that user and say this.
+The simple way to take turns is `lerd quit` before the next user starts. `lerd stop` is not enough, because it leaves the dashboard and DNS running. When another user's lerd holds the ports, `lerd start` and `lerd install` name that user and say this. `lerd dashboard`, the application launcher and the tray's **Open Dashboard** do the same instead of opening that user's dashboard. A browser tab on `lerd.localhost` still shows whichever user's lerd is running.
 
 To have lerd hand the ports over on its own, every user turns on multi-user mode:
 
@@ -292,6 +297,7 @@ This command is macOS-only. On Linux podman writes to the host filesystem direct
 ```bash
 lerd machine memory          # has the VM run out of memory since it booted?
 lerd machine memory 6        # restart the VM with 6 GB, asks for confirmation first
+lerd machine memory 2.5      # half GB steps work too
 lerd machine memory 6 --yes  # skip the prompt
 ```
 
@@ -299,7 +305,23 @@ When the Podman Machine VM runs out of memory, its kernel kills whatever is usin
 
 With no argument the command reports the kills and suggests a size: 2 GB more than the VM has, but never past half of the Mac's memory. With a size in GB it stops the VM, waits up to two minutes for it to report stopped, sets its memory and runs `lerd start`, so every container is stopped for the minute or so that takes. Site data and databases live on the host and are untouched.
 
-The dashboard shows the same finding as a banner while the VM has had kills, with a button that does the restart. The confirm stays open through the restart with its progress, and offers a retry at the same size if it fails. `lerd doctor` reports it under Containers & Images. A size you set this way is kept: `lerd start` only ever raises the VM to its default, never lowers it.
+The dashboard shows the same finding as a banner while the VM has had kills, with a button that does the restart. The confirm stays open through the restart with its progress, and offers a retry at the same size if it fails. Dismissing the banner holds across reloads until the VM runs out of memory again or reboots. `lerd tui` shows it as a card under Needs attention with the command to run, and leaves the restart to you. `lerd doctor` reports it under Containers & Images. A size you set this way is kept, a smaller one than the default too: from then on `lerd start` raises the VM to that size instead of its default, and never lowers it.
+
+**System → Runtime** in the dashboard sizes the VM with a slider, in a row under the PHP runtime choice and reached from the VM bar and the VM's own row on the Resources card, from 2 GB up to half of the Mac's memory in 512 MB steps, and does the same restart. Below the size container PHP is recommended for on this Mac, it says the VM only fits native PHP, and the PHP runtime picker warns before a switch to containers on a VM that small.
+
+The default depends on the runtime. With native PHP the VM only runs services, so a new VM starts at 2 GB; a first install that picks native in the installer gets that size from the start. With container PHP the default scales with the Mac's memory, from 2 GB to 6 GB.
+
+---
+
+## `lerd machine auto-stop` (macOS)
+
+```bash
+lerd machine auto-stop on    # let the VM stay stopped while no container is installed and unpaused
+lerd machine auto-stop off   # lerd start keeps it running (the default)
+lerd machine auto-stop       # show the setting and what needs the VM
+```
+
+Under native PHP the Podman Machine VM only runs containers, and a setup with no service, FrankenPHP or custom container site, or nginx container has nothing for it to do. With auto-stop on, `lerd start` leaves the VM stopped in that case, turning it on stops a running VM that holds no container, and the first thing that does need it, such as `lerd service start mysql`, boots it with a notice. `lerd status` and `lerd doctor` report it as stopped by choice. Linux and the container PHP runtime refuse the setting, since there is either no VM or every site runs in it. See [letting the VM stop](../features/native-runtime.md#letting-the-vm-stop).
 
 ---
 
@@ -347,7 +369,7 @@ lerd status
 
 Shows a live snapshot: DNS reachability, nginx, PHP-FPM containers, watcher, host tools, services, certificate expiry, and LAN exposure. Run it after every `lerd start` to confirm everything is healthy. See [Troubleshooting](../troubleshooting.md) if anything is reported as down.
 
-The `[Tools]` section lists the host binaries lerd manages (Composer, mise) with their installed versions, and flags any that differ from the versions lerd currently pins. The same information appears in the web UI under System > Tools, where the pending version on a tool's card is a button that updates that one tool. Apply pending updates from the terminal with:
+The `[Tools]` section lists the host binaries lerd manages (Composer, mise, the Laravel CLI) with their installed versions, and flags any that differ from the versions lerd currently pins. The same information appears in the web UI under System > Tools, where the pending version on a tool's card is a button that updates that one tool. Apply pending updates from the terminal with:
 
 ```bash
 lerd tools:update
@@ -396,7 +418,7 @@ Where a digest is given the download is checked against it and rejected on a mis
 | lerd's VM is holding more host disk than it uses (macOS) | `lerd machine reclaim` |
 | lerd's VM keeps running out of memory (macOS) | `lerd machine memory` |
 | Verify everything's healthy | `lerd status` |
-| Update Composer / mise to their pinned versions | `lerd tools:update` |
+| Update Composer / mise / the Laravel CLI to their pinned versions | `lerd tools:update` |
 | Uninstall a service entirely (data preserved) | `lerd service remove <name>` |
 | Uninstall and wipe data (snapshots the databases first) | `lerd service remove <name> --purge` |
 | Reinstall a service in place | `lerd service reinstall <name>` |

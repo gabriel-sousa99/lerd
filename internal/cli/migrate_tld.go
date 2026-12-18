@@ -67,6 +67,14 @@ func migrateSiteTLD(oldTLD, newTLD string, forceUnsecure bool) []string {
 	}
 	oldSuffix := "." + oldTLD
 	newSuffix := "." + newTLD
+	// An instance's declared domains take the configured TLD, so it moves first
+	// for the certificates and vhosts below; the caller saves it again.
+	if cfg, err := config.LoadGlobal(); err == nil {
+		cfg.DNS.TLD = newTLD
+		if err := config.SaveGlobal(cfg); err != nil {
+			fmt.Printf("    WARN: saving TLD .%s: %v\n", newTLD, err)
+		}
+	}
 
 	reg, err := config.LoadSites()
 	if err != nil || reg == nil {
@@ -126,7 +134,7 @@ func migrateSiteTLD(oldTLD, newTLD string, forceUnsecure bool) []string {
 		if s.IsHostProxy() {
 			wtProxy = parentProxyConfig(s)
 		}
-		migrateWorktreeVhosts(worktrees, newPrimary, s.PHPVersion, s.Name, s.Secured, wtProxy)
+		migrateWorktreeVhosts(s.Path, worktrees, newPrimary, s.PHPVersion, s.Name, s.Secured, wtProxy)
 
 		// Reissue the parent cert under the NEW primary so wildcard SANs
 		// cover the renamed worktree subdomains. Without this, SSL
@@ -145,16 +153,13 @@ func migrateSiteTLD(oldTLD, newTLD string, forceUnsecure bool) []string {
 			removeStaleCerts(oldPrimary)
 		}
 
-		scheme := "http"
-		if s.Secured {
-			scheme = "https"
-		}
 		if err := config.SyncSiteURL(s.Path, newPrimary, s.Secured); err != nil {
 			fmt.Printf("    WARN: %s: update .env: %v\n", s.Name, err)
 		}
 		_ = config.SyncProjectDomains(s.Path, s.Domains, newTLD)
+		RefreshInstanceValues(&s)
 
-		feedback.Note(fmt.Sprintf("%s: %s → %s://%s", s.Name, oldPrimary, scheme, newPrimary))
+		feedback.Note(fmt.Sprintf("%s: %s → %s", s.Name, oldPrimary, config.SiteURL(newPrimary, s.Secured)))
 		changed = append(changed, s.Name)
 	}
 	return changed
@@ -180,7 +185,7 @@ func adjustSitesSecuredForDNS(tld string, enabling bool) {
 		if s.IsHostProxy() {
 			wtProxy = parentProxyConfig(s)
 		}
-		migrateWorktreeVhosts(worktrees, s.PrimaryDomain(), s.PHPVersion, s.Name, s.Secured, wtProxy)
+		migrateWorktreeVhosts(s.Path, worktrees, s.PrimaryDomain(), s.PHPVersion, s.Name, s.Secured, wtProxy)
 	}
 	suffix := "." + tld
 	for _, s := range reg.Sites {
@@ -212,8 +217,9 @@ func adjustSitesSecuredForDNS(tld string, enabling bool) {
 				fmt.Printf("    WARN: %s: reissue cert: %v\n", s.Name, err)
 			}
 			_ = config.SyncSiteURL(s.Path, s.PrimaryDomain(), true)
+			config.RefreshInstanceValues(&s)
 			regenWorktrees(s)
-			feedback.Note(fmt.Sprintf("%s: restored https://%s", s.Name, s.PrimaryDomain()))
+			feedback.Note(fmt.Sprintf("%s: restored %s", s.Name, config.SiteURL(s.PrimaryDomain(), true)))
 		} else {
 			if !s.Secured {
 				continue
@@ -226,8 +232,9 @@ func adjustSitesSecuredForDNS(tld string, enabling bool) {
 			}
 			removeStaleCerts(s.PrimaryDomain())
 			_ = config.SyncSiteURL(s.Path, s.PrimaryDomain(), false)
+			config.RefreshInstanceValues(&s)
 			regenWorktrees(s)
-			feedback.Note(fmt.Sprintf("%s: dropped to http://%s (HTTPS unavailable with DNS off)", s.Name, s.PrimaryDomain()))
+			feedback.Note(fmt.Sprintf("%s: dropped to %s (HTTPS unavailable with DNS off)", s.Name, config.SiteURL(s.PrimaryDomain(), false)))
 		}
 	}
 }
@@ -237,10 +244,10 @@ func adjustSitesSecuredForDNS(tld string, enabling bool) {
 // <branch>.<newPrimary> domain, and rewrites the worktree's .env APP_URL.
 // Worktree errors are warnings, not fatal; the parent site rename has already
 // landed and partial worktree state is preferable to abandoning the migration.
-func migrateWorktreeVhosts(worktrees []gitpkg.Worktree, newPrimary, phpVersion, siteName string, secured bool, proxy *config.ProxyConfig) {
+func migrateWorktreeVhosts(sitePath string, worktrees []gitpkg.Worktree, newPrimary, phpVersion, siteName string, secured bool, proxy *config.ProxyConfig) {
 	for _, wt := range worktrees {
 		removeStaleVhosts(wt.Domain)
-		newWTDomain := wt.Branch + "." + newPrimary
+		newWTDomain := wt.Label + "." + newPrimary
 		// Host-proxy worktrees keep their dev server (the unit is keyed by site
 		// and branch, not domain); only the proxy vhost domain changes. Mirror
 		// the parent's proxy config rather than the worktree's .lerd.yaml, which
@@ -250,7 +257,7 @@ func migrateWorktreeVhosts(worktrees []gitpkg.Worktree, newPrimary, phpVersion, 
 			if err := webserver.ApplyHostProxyWorktree(newWTDomain, wt.Path, newPrimary, port, proxy.SSL, secured); err != nil {
 				fmt.Printf("    WARN: worktree %s: regenerate vhost: %v\n", wt.Branch, err)
 			}
-			if err := config.SyncSiteURL(wt.Path, newWTDomain, secured); err != nil {
+			if err := gitpkg.SyncWorktreeURL(sitePath, wt.Path, newWTDomain, secured); err != nil {
 				fmt.Printf("    WARN: worktree %s: update .env: %v\n", wt.Branch, err)
 			}
 			continue
@@ -260,7 +267,7 @@ func migrateWorktreeVhosts(worktrees []gitpkg.Worktree, newPrimary, phpVersion, 
 		if err != nil {
 			fmt.Printf("    WARN: worktree %s: regenerate vhost: %v\n", wt.Branch, err)
 		}
-		if err := config.SyncSiteURL(wt.Path, newWTDomain, secured); err != nil {
+		if err := gitpkg.SyncWorktreeURL(sitePath, wt.Path, newWTDomain, secured); err != nil {
 			fmt.Printf("    WARN: worktree %s: update .env: %v\n", wt.Branch, err)
 		}
 	}

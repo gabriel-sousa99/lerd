@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -86,6 +87,10 @@ type ProjectConfig struct {
 	Services      []ProjectService           `yaml:"services,omitempty"`
 	Workers       []string                   `yaml:"workers,omitempty"`
 	CustomWorkers map[string]FrameworkWorker `yaml:"custom_workers,omitempty"`
+	// WorkerOverrides is one developer's exceptions to Workers, kept in
+	// .lerd.local.yaml: true starts a worker the team list leaves out, false
+	// skips one it names. Read the effective set through WantedWorkers.
+	WorkerOverrides map[string]bool `yaml:"worker_overrides,omitempty"`
 	// ReloadWorkers lists worker names this project runs in auto-reload mode
 	// (restart on file changes) for development, for workers that declare a
 	// reload_command variant. Per project so one project can develop with
@@ -171,6 +176,9 @@ type ProjectConfig struct {
 	// AppName titles the site on the dashboard and in the TUI, for a project
 	// whose framework gives lerd no name to read. Wins over a framework's own.
 	AppName string `yaml:"app_name,omitempty"`
+	// Instances run the checkout as several sites, each with its own domain,
+	// database, workers and values. See Site.Instances.
+	Instances Instances `yaml:"instances,omitempty"`
 }
 
 // MCPInjectDisabled reports whether the project opted out of automatic MCP
@@ -186,7 +194,7 @@ func (c *ProjectConfig) IsEmpty() bool {
 		c.JSRuntime == "" &&
 		c.Framework == "" && c.FrameworkVersion == "" && c.FrameworkDef == nil &&
 		c.PublicDir == "" && len(c.Services) == 0 &&
-		len(c.Workers) == 0 && len(c.CustomWorkers) == 0 && len(c.ReloadWorkers) == 0 &&
+		len(c.Workers) == 0 && len(c.WorkerOverrides) == 0 && len(c.CustomWorkers) == 0 && len(c.ReloadWorkers) == 0 &&
 		len(c.WorkerOptions) == 0 && len(c.Commands) == 0 && !c.Secured &&
 		c.AppURL == "" && c.DB.Service == "" && c.DB.Database == "" &&
 		c.Oracle == nil &&
@@ -194,7 +202,7 @@ func (c *ProjectConfig) IsEmpty() bool {
 		!c.DBIsolated && len(c.EnvOverrides) == 0 && len(c.WorktreeInclude) == 0 &&
 		len(c.EnvPassthrough) == 0 && c.EnvProvider == "" &&
 		c.RequestTimeout == 0 && !c.FrontController && c.Stripe == nil &&
-		c.MCPInject == nil && c.AppName == ""
+		c.MCPInject == nil && c.AppName == "" && len(c.Instances) == 0
 }
 
 // Validate reports configuration that can't be honoured. A site is either a
@@ -481,6 +489,11 @@ func LoadProjectConfig(dir string) (*ProjectConfig, error) {
 		}
 	}
 
+	for _, name := range overrideOnlyInstances(path, localPath) {
+		delete(cfg.Instances, name)
+	}
+	validateInstances(path, &cfg)
+
 	if err := cfg.Validate(); err != nil {
 		fmt.Printf("[WARN] %s: %v, ignoring proxy:\n", path, err)
 		cfg.Proxy = nil
@@ -548,6 +561,9 @@ func cloneProjectConfig(in *ProjectConfig) *ProjectConfig {
 	if in.ReloadWorkers != nil {
 		out.ReloadWorkers = append([]string(nil), in.ReloadWorkers...)
 	}
+	if in.WorkerOverrides != nil {
+		out.WorkerOverrides = maps.Clone(in.WorkerOverrides)
+	}
 	if in.CustomWorkers != nil {
 		out.CustomWorkers = make(map[string]FrameworkWorker, len(in.CustomWorkers))
 		for k, v := range in.CustomWorkers {
@@ -586,6 +602,7 @@ func cloneProjectConfig(in *ProjectConfig) *ProjectConfig {
 	}
 	if in.Stripe != nil {
 		cp := *in.Stripe
+		cp.ThinEvents = append([]string(nil), in.Stripe.ThinEvents...)
 		out.Stripe = &cp
 	}
 	if in.MCPInject != nil {
@@ -595,6 +612,7 @@ func cloneProjectConfig(in *ProjectConfig) *ProjectConfig {
 	if in.FrameworkDef != nil {
 		out.FrameworkDef = cloneFrameworkMutable(in.FrameworkDef)
 	}
+	out.Instances = in.Instances.clone()
 	return &out
 }
 
@@ -609,6 +627,9 @@ func SaveProjectConfig(dir string, cfg *ProjectConfig) error {
 		return err
 	}
 	if err := restoreLocalOverrides(dir, &doc); err != nil {
+		return err
+	}
+	if err := keepIgnoredInstances(dir, &doc); err != nil {
 		return err
 	}
 	var buf bytes.Buffer

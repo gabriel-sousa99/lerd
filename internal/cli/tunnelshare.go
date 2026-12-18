@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -33,6 +35,8 @@ type TunnelInfo struct {
 }
 
 type tunnelProc struct {
+	// domain is the one it sends requests to, fixed for as long as it runs.
+	domain    string
 	tool      string
 	url       string
 	cmd       *exec.Cmd
@@ -133,10 +137,20 @@ func ShareTools() ShareToolsInfo {
 			InstallURL:    meta.installURL,
 		})
 	}
-	// A plugin tool is there whenever its plugin is; the plugin's name stands
-	// where a built-in shows the binary it runs.
+	// A missing binary disables the menu row without hiding the tool.
 	for _, t := range plugins.ShareTools() {
-		info.Tools = append(info.Tools, ShareToolStatus{Name: t.ID(), Label: t.Label, Binary: t.Plugin.Name, Installed: true, Options: t.OptionStatus()})
+		binary := t.Binary
+		if binary == "" {
+			binary = t.Plugin.Name
+		}
+		info.Tools = append(info.Tools, ShareToolStatus{
+			Name:       t.ID(),
+			Label:      t.Label,
+			Binary:     binary,
+			Installed:  t.Installed(),
+			InstallURL: t.InstallURL,
+			Options:    t.OptionStatus(),
+		})
 	}
 	return info
 }
@@ -152,8 +166,11 @@ func autoShareToolName(defaultTool, ngrokToken string) string {
 	if defaultTool == "ngrok" && ngrokToken != "" {
 		return "ngrok"
 	}
-	if plugins.ShareToolByID(defaultTool) != nil {
-		return defaultTool
+	if t := plugins.ShareToolByID(defaultTool); t != nil {
+		if t.Installed() {
+			return defaultTool
+		}
+		return ""
 	}
 	for _, name := range []string{"ngrok", "cloudflare", "expose"} {
 		bin, _ := shareToolBinary(name)
@@ -192,6 +209,9 @@ func resolveTunnelTool(name, defaultTool, ngrokToken, pinggyToken string) (*shar
 		pinggy = true
 	default:
 		if t := plugins.ShareToolByID(name); t != nil {
+			if err := checkPluginShareBinary(t); err != nil {
+				return nil, err
+			}
 			return &shareTool{mode: shareModePlugin, plugin: t}, nil
 		}
 		return nil, fmt.Errorf("unknown tunnel tool %q: use %s, or auto", name, strings.Join(shareToolNames(), ", "))
@@ -431,7 +451,6 @@ func TunnelStart(siteName, branch, toolName, baseDomain string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	httpPort, httpsPort := config.NginxPorts()
 	tool, err := resolveTunnelTool(toolName, cfg.Share.DefaultTool, cfg.Share.NgrokToken, cfg.Share.PinggyToken)
 	if err != nil {
 		return "", err
@@ -458,7 +477,7 @@ func TunnelStart(siteName, branch, toolName, baseDomain string) (string, error) 
 		known = "https://" + hostname
 	}
 
-	cmd, stopProxy, err := buildTunnelCommand(tool, tunnelName, target, httpPort, httpsPort, true)
+	cmd, stopProxy, err := buildTunnelCommand(tool, tunnelName, target, true)
 	if err != nil {
 		return "", err
 	}
@@ -466,13 +485,13 @@ func TunnelStart(siteName, branch, toolName, baseDomain string) (string, error) 
 	if tool.mode == shareModeNgrok && tool.ngrok.container {
 		container = ngrokContainerName(target.name, "")
 	}
-	return startTunnelProcess(tunnelKey(siteName, branch), shareToolCanonicalName(tool), cmd, stopProxy, tunnelStartTimeout, known, container)
+	return startTunnelProcess(tunnelKey(siteName, branch), target.domain, shareToolCanonicalName(tool), cmd, stopProxy, tunnelStartTimeout, known, container)
 }
 
 // startTunnelProcess runs the tool, scans its output for the public URL, and
 // registers the tunnel under key. It replaces any tunnel already running for
 // that key. After a successful Start the exit watcher owns stopProxy.
-func startTunnelProcess(key, toolName string, cmd *exec.Cmd, stopProxy func(), timeout time.Duration, known, container string) (string, error) {
+func startTunnelProcess(key, domain, toolName string, cmd *exec.Cmd, stopProxy func(), timeout time.Duration, known, container string) (string, error) {
 	stopTunnelByKey(key)
 	if stopProxy == nil {
 		stopProxy = func() {}
@@ -494,7 +513,7 @@ func startTunnelProcess(key, toolName string, cmd *exec.Cmd, stopProxy func(), t
 		return "", err
 	}
 
-	p := &tunnelProc{tool: toolName, cmd: cmd, stopProxy: stopProxy, done: make(chan struct{}), container: container}
+	p := &tunnelProc{domain: domain, tool: toolName, cmd: cmd, stopProxy: stopProxy, done: make(chan struct{}), container: container}
 	tunnelsMu.Lock()
 	tunnels[key] = p
 	tunnelsMu.Unlock()
@@ -579,6 +598,30 @@ func TunnelStop(siteName, branch string) error {
 // terminal. Worktrees tunnel their own domain under a key of their own, so
 // stopping the site's key alone leaves them pointed at a site that is gone.
 func StopSiteTunnels(siteName string) {
+	for _, k := range siteTunnelKeys(siteName) {
+		if !stopTunnelByKey(k) {
+			stopCLITunnel(k)
+		}
+	}
+}
+
+// stopMovedTunnels stops the tunnels under key, the daemon's and a terminal's,
+// that send requests to another domain than the one their target answers on now.
+func stopMovedTunnels(key, domain string) {
+	tunnelsMu.Lock()
+	p := tunnels[key]
+	tunnelsMu.Unlock()
+	if p != nil && p.domain != "" && p.domain != domain {
+		stopTunnelByKey(key)
+	}
+	if st, ok := readTunnelStates()[key]; ok && st.Domain != "" && st.Domain != domain {
+		stopCLITunnel(key)
+	}
+}
+
+// siteTunnelKeys lists the site's own tunnel key and those its worktrees and
+// instances hold, the daemon's and the ones a terminal recorded.
+func siteTunnelKeys(siteName string) []string {
 	keys := map[string]bool{siteName: true}
 	tunnelsMu.Lock()
 	for k := range tunnels {
@@ -592,11 +635,7 @@ func StopSiteTunnels(siteName string) {
 			keys[k] = true
 		}
 	}
-	for k := range keys {
-		if !stopTunnelByKey(k) {
-			stopCLITunnel(k)
-		}
-	}
+	return slices.Sorted(maps.Keys(keys))
 }
 
 // tunnelKeyBelongsToSite reports whether a tunnel key is the site's own or one

@@ -461,13 +461,18 @@ workers:
                                   # declared once; a placeholder `command` does not spell has
                                   # no default and must be passed.
     restart_command: ""           # graceful in-container restart, e.g.
-                                  # `php artisan queue:restart` (optional)
+                                  # `php artisan queue:restart` (optional). The queue
+                                  # worker restarts on a .env change only when this is
+                                  # set. lerd sends SIGTERM to a worker that handles it
+                                  # and runs this command for one that does not
     requires_service: {}           # a lerd service the worker cannot run without (optional):
                                   #   name: redis
                                   #   when_env: QUEUE_CONNECTION=redis
                                   # `when_env` narrows the requirement to sites whose .env
-                                  # carries that KEY=VALUE. lerd refuses the start and names
-                                  # the service instead of letting the worker crash-loop.
+                                  # carries that KEY=VALUE, read as dotenv reads it, so an
+                                  # inline `# comment` after the value still counts. lerd
+                                  # refuses the start and names the service instead of
+                                  # letting the worker crash-loop.
     restart: always               # a systemd Restart= policy (default: always). Validated
                                   # before the unit is written; a value this lerd does not
                                   # know is refused rather than written, since systemd
@@ -522,6 +527,11 @@ workers:
     per_worktree: false           # run independently per git worktree under
                                   # lerd-<wname>-<site>-<wt> (optional, default:
                                   # false). Required for worktree auto-start.
+    per_instance: true            # run once per instance of an app with instances
+                                  # under lerd-<wname>-<site>-<instance> (optional,
+                                  # default: true). Set false on a worker the
+                                  # instances share, such as an asset dev server.
+                                  # A host worker always runs once.
     replaces_build: false         # while running, provides the asset manifest;
                                   # `lerd worktree add` skips the build prompt for
                                   # opted-in workers (optional, default: false).
@@ -531,6 +541,7 @@ setup:
   - label: "Run migrations"
     command: "php bin/console doctrine:migrations:migrate --no-interaction"
     default: true
+    per_instance: true                               # once per instance, as that instance (optional, default: false)
     check:
       composer: doctrine/doctrine-migrations-bundle  # skipped if package not installed
   - label: "Install the app"                         # placeholders work here too
@@ -617,6 +628,11 @@ nginx:
 # Hand every .php URL to index.php instead of the file it names (optional)
 front_controller: true
 
+# Set on every instance of an app, with {{instance}} for its name (optional)
+instance_env:
+  APP_CONFIG_CACHE: bootstrap/cache/config-{{instance}}.php
+  REDIS_PREFIX: "{{instance_key}}-database-"
+
 # What a new worktree needs once its env file is seeded (optional)
 worktree:
   db_isolation: required              # required | (unset, which prompts as usual)
@@ -633,6 +649,22 @@ worktree:
 An app that keeps deployment state in its database cannot share the parent's. Magento hashes its file config and stores the hash in the database, so seeding a worktree's own base URL into `env.php` makes the store refuse to serve until `app:config:import` re-syncs it, and running that import against a shared database would rewrite the hash out from under the parent site. `db_isolation: required` therefore skips the prompt and isolates, `db_source: main` clones the parent's data (an empty schema is useless to a store that cannot bootstrap itself), and `commands` run afterwards, in the worktree, through the framework's own `console` binary.
 
 `worker_env` gives a worktree its own queue storage. A worker in the worktree shares the parent's queue unless something in its env file tells them apart, and the two then take each other's jobs, so a job dispatched on main can run on the branch's code. Before a worker named in `workers` starts in a worktree, from the CLI, the dashboard, the MCP tools or an idle wake-up, lerd writes each `env` key into the worktree's env file, expanding the same <code v-pre>{{parent}}</code>, <code v-pre>{{branch}}</code>, <code v-pre>{{site}}</code>, <code v-pre>{{domain}}</code> and <code v-pre>{{scheme}}</code> placeholders as a project's [env overrides](../features/git-worktrees.md#env-overrides). A worktree that never starts one of those workers is left alone and keeps feeding the parent's queue, which then runs its jobs as before. A key the project's own `env_overrides` sets is left to it, a placeholder lerd does not know refuses the start with a message naming it, and only a dotenv env file can take the keys. Stopping the worker keeps them, so jobs dispatched while it is stopped, or while the worktree is asleep, wait for it rather than going to the parent.
+
+`instance_env` gives each [instance](instances.md) of an app its own copy of state the app would otherwise share. Laravel's `config:cache` writes one `bootstrap/cache/config.php` for the checkout, so the first instance to cache it would serve its values to the others; with `APP_CONFIG_CACHE` set per instance, each caches to its own file. Queues, caches and Horizon share Redis the same way, so a job dispatched from one instance could run on another's worker against the other's database; a prefix per instance keeps them apart.
+
+A value takes these placeholders, resolved for the instance in the checkout it runs in:
+
+| Placeholder | Resolves to |
+|---|---|
+| <code v-pre>{{instance}}</code> | The instance's name, such as `eu` |
+| <code v-pre>{{instance_key}}</code> | The instance in this checkout: `acme@eu` in the main checkout, `acme@eu@feat` in worktree `feat`. lerd refuses instances on a site whose name holds `@`, so no two instances share a key, and it is the one to use for a prefix |
+| <code v-pre>{{domain}}</code> | The instance's domain in this checkout, such as `eu.acme.test` or `feat.eu.acme.test` |
+| <code v-pre>{{scheme}}</code> | `http` or `https` |
+| <code v-pre>{{site}}</code> | <code v-pre>{{domain}}</code>, lowercased, with each character outside letters, digits and `_` turned into `_` |
+| <code v-pre>{{branch}}</code> | The first label of <code v-pre>{{domain}}</code>: the branch in a worktree, but the instance's own first label in the main checkout |
+| <code v-pre>{{parent}}</code> | The app's site name as a slug, such as `acme` |
+
+The keys reach the instance's processes through its provided env, after the project's own `env_overrides` and before the instance's, so the project's map cannot undo them by accident and the instance's own `env_overrides` is where to change one. This is the reverse of a worktree's `worker_env`, which leaves a key the project's `env_overrides` sets to it. The env file never wins either way, since the values are in place before the framework reads it. A key naming a placeholder lerd does not know is left out with a warning that names it, rather than reaching the app as raw text. An older lerd ignores the key.
 
 `migrations` names the folder holding the schema migrations. When a worktree is added with no database choice, from the MCP tool or a `lerd worktree add` with no terminal, lerd compares the files in that folder between the new worktree and the parent checkout, the branch the site's own folder has checked out. The same set shares the parent's database. Migrations only the branch has get a copy of the parent's database, and migrations only the parent has mean the branch's code is older than the parent's schema, so it gets an empty database. Either way the definition's `doctor.migrate_command` then runs on the new database. A required isolation or an explicit choice always wins over the comparison.
 
@@ -691,9 +723,13 @@ The <code v-pre>{{site}}</code>, <code v-pre>{{site_testing}}</code>, <code v-pr
 
 This is what lets a framework whose bootstrap needs to know where the site lives declare that step as data. Magento 2.4 removed its web installer, so a fresh store is installed with `bin/magento setup:install --base-url=… --db-name=…`; the definition can now express exactly that. A step that creates schema should carry `default: false` so it is opt-in rather than running on every `lerd setup`, and it should gate itself on `check: missing_file:` naming the file the install writes, so it is offered on a project that has never been bootstrapped and nowhere else. `default: false` alone is not enough for that: `lerd setup --all` runs every step it is offered regardless of the default, and rerunning an installer over a working app is how its data goes away.
 
+`per_instance: true` marks a setup step that acts on an [instance's](instances.md) own state, such as its database. On an app with instances, `lerd setup` and the MCP setup tool run it on the main checkout and then once per instance, as that instance. `lerd instance add` runs the new instance's `per_instance` steps that are `default: true`, after it creates the database and before it starts the instance's workers, so a queue worker never starts on empty tables. An app without instances runs the step once, as before, and so does an older lerd, which ignores the key.
+
 A framework whose fresh project is unusable until its own installer runs declares that installer as `install:` rather than as a setup step. Setup offers it ticked while its `missing_file` is absent and not at all once the file exists, so a scaffolded Drupal lands installed and a working one is never reinstalled. It is a block of its own because a setup step runs as plain arguments with no shell, and because a binary that predates the block ignores it, where the same step in `setup:` would be offered on every project by a binary that predates `missing_file`.
 
 A placeholder whose value is empty, or one lerd does not recognise, is left in the command verbatim rather than being replaced with an empty string, so a half-resolved context can never quietly produce `--base-url=://`.
+
+<code v-pre>{{domain}}</code> is also left verbatim when the site's domain holds a character [`domains`](../configuration.md) refuses, such as `$` or `(`, since a command runs through a shell that would act on it. Only a site linked by a version of lerd that still accepted the domain can have one. To correct it, run `lerd unlink` in the project, remove the character from `domains` in its `.lerd.yaml` if it is listed there, and run `lerd link` again.
 
 ## Custom commands
 
@@ -922,7 +958,7 @@ The first match wins. Detection rules are OR-based, any single matching rule is 
 
 A framework built on another one matches that one's rules as well: a Sulu project ships `symfony.lock` like any Symfony app. Such a definition declares `based_on: symfony`, on the YAML and on its entry in the store's `index.json`, since the index is all lerd has when the definition is not on disk yet. When both match, the one naming the other in `based_on` wins, whatever order they were found in. A binary that predates the key ignores it and keeps picking whichever matched first.
 
-A `package:` rule matches a dependency in the project's own manifest: `package.json` (dependencies and devDependencies), `requirements.txt`, `pyproject.toml`, `Gemfile` or `Cargo.toml`. It detects nothing in a project that has a `composer.json`, where such a package is part of the frontend and PHP still serves the site, though a worker's or a command's `check` may use it there. Any other file name matches nothing, with a message naming it.
+A `package:` rule matches a dependency in the project's own manifest: `package.json` (dependencies and devDependencies), `requirements.txt`, `pyproject.toml`, `Gemfile`, `Cargo.toml` or `go.mod` (the modules it requires directly, by module path). It detects nothing in a project that has a `composer.json`, where such a package is part of the frontend and PHP still serves the site, though a worker's or a command's `check` may use it there. Any other file name matches nothing, with a message naming it.
 
 ## Frameworks that are not PHP
 
@@ -960,14 +996,100 @@ commands:
     command: npm run lint
 ```
 
-`lerd init` and the dashboard's site wizard offer the declared command and port and save them as the `proxy:` block of `.lerd.yaml`. Until a project has that block, or a `container:` one, `lerd link` refuses it rather than serving it as PHP, and a parked folder leaves it alone.
+A project of such a framework needs no `proxy:` block in `.lerd.yaml`: `lerd link` runs the declared command on the declared port and env keys, after asking once to approve the command. A `proxy:` block only overrides, and whatever it leaves out still comes from the definition, so a workspace can set its own `command` alone. `lerd init` and the dashboard's site wizard write a block only when the answers differ from the definition. A parked folder leaves such a project alone, since starting a host command needs your approval. A lerd that predates this needs the block, which `lerd init` writes.
 
 - **Detect with `package:`, never `file:`.** A lerd that predates `dev_server` ignores it, so a `file:` rule would make that lerd serve the project as PHP. It also ignores `package:`, so it leaves the project unrecognised.
 - **Workers need `host: true`.** There is no container to run one in, so any other worker is refused when it is started.
-- **`create`** goes under `dev_server`, since an older lerd would run the top-level one and link the result as PHP. It runs on the host from the parent directory, with the project's name as its last argument. The tool has to be installed there.
+- **`create`** goes under `dev_server`, since an older lerd would run the top-level one and link the result as PHP. It runs on the host from the parent directory, with the project's name as its last argument. The tool has to be installed there: until the program `create` runs and the one the dev command starts are both found on the host, `lerd new` and the dashboard's create step leave the framework out of their list, and naming it with `--framework` says which one is missing.
 - **Reloading on save** is the dev command's own doing. A server that does not watch its files, such as `cargo run`, needs a command that does. For Rust, the catalog's `rust` plugin adds one: `lerd rust:dev`.
 
 `move_port: true` says the server binds the port lerd injects, so lerd may start it on another one: see [Ports](host-proxy.md#ports). A definition from a cloned project's `.lerd.yaml` cannot declare a `dev_server`.
+
+### Servers that compile first
+
+A server that has to be compiled before it answers (Rust, Go, Java, .NET) declares its build step, so its site shows what it is doing instead of a 502:
+
+```yaml
+dev_server:
+  command: cargo run
+  port: 3000
+  build:
+    command: cargo build
+    watch: [src, Cargo.toml]
+    page: compiling
+```
+
+- **`command`** runs in the project before the dev server starts, but only when a file under `watch` changed since the last build. A site waking from idle-suspend with nothing changed starts on what it built; one whose watched files changed while it slept wakes onto the build page and rebuilds.
+- **`watch`** lists paths inside the project, files or directories. A path that does not exist is skipped, so one list fits a single crate and a workspace alike. Leave out what the build writes itself, such as `Cargo.lock` or `go.sum`: the sources are read before the build runs, so a file it rewrites would count as a change and build again on the next start.
+- **`output`** names, as regular expressions, the lines of the dev command's own output that `start` and end (`done`, or `failed`, all three required since a failed rebuild prints no done line) a build, for a command that rebuilds by itself such as `cargo watch` or `air`. Lerd then follows those rebuilds as it does its own: the Build tab shows their output, the Proxy badge spins, and a wake after one does not build the same sources again. Matched against each line with terminal colours removed. A definition with `output` keeps lerd as the dev command's parent rather than handing the process over.
+- **`page`** is the page shown while the server's port does not answer. `compiling` is the only one, and the default. It says Compiling until the first build succeeds, Rebuilding after that, Build failed with the compiler's last lines when the build broke, Dev server stopped when the server was stopped by hand, and Dev server keeps exiting when it built but crashes at start-up, such as on a failed migration.
+
+A failed build is not compiled again on every restart. The server stays down until the next save to a watched file, or for a minute, after which lerd tries again: a build can fail on its environment, such as a database it reaches, with no source changed. The build's output shows in the site's Build tab in the dashboard, and the Proxy badge on its overview says when it is building, never on the build page itself, since `lerd share` serves that page to the internet. A request the running server drops or times out keeps nginx's own 502 or 504. Lerd reads `build` each time the server starts and each time the page is asked for, so a definition that gains or drops it reaches sites linked before the change without a re-link. A value this lerd does not know, such as another `page`, is refused by name and the site keeps nginx's own 502.
+
+### Restarts with no dropped requests
+
+A server whose own watcher restarts it after a change (`cargo watch`, `air`, `dotnet watch`) refuses requests while the new build starts. If the server can take its listening socket from its parent, lerd holds the socket instead, and requests wait in it until the server is back:
+
+```yaml
+dev_server:
+  command: cargo watch -x run
+  port: 3000
+  socket:
+    mode: inherit
+    check:
+      package: {file: Cargo.toml, name: listenfd}
+```
+
+- **`mode: inherit`** hands the socket on file descriptor 3 with `LISTEN_FDS=1`. That is systemd's convention minus `LISTEN_PID`, which is left unset so a watcher between lerd and the server passes the socket through, as `systemfd --no-pid` does. `inherit` is the only mode, and `socket: inherit` is short for the block with no `check`.
+- **`check`** is a rule like a worker's: the socket is held only for a project that matches it. An app has to be written to look for the socket, for Rust with the `listenfd` crate, and one that binds the port itself would find it taken. Libraries that insist on `LISTEN_PID`, such as Go's `go-systemd/activation`, refuse the socket behind a watcher; such an app reads it itself, in Go with `net.FileListener(os.NewFile(3, ""))` when `LISTEN_FDS` is set.
+- **The address** is the port and host lerd injects into the command. A proxy with `inject_host: false` gets no socket, since the server picks its own address.
+
+A site whose socket lerd holds gets a 120 second proxy timeout and a 75 second connect timeout, so a request waits through a short rebuild. While the socket is held the port always accepts, so a request that waits out the timeout, because the build failed or is still running, gets a Not answering page pointing at the dev server's log rather than a bare 504. Without `socket`, a restart shows the Rebuilding page instead. Lerd's own restarts of the server (a restart, a wake from idle) close the socket.
+
+### Workers and Vite on a dev-server site
+
+A dev-server site's workers run on the host like its server. A worker with a `proxy:` (`upstream: host`), such as Reverb on `/app` and `/apps`, is routed on the site's own domain, and a Vite worker gets its dev server location there too, so `laravel-vite-plugin`'s hot file points the browser through nginx exactly as on a PHP site.
+
+### The runtime it needs
+
+A framework served by its own dev server can name the language toolchain it needs, so a machine without it is offered an install instead of a framework it cannot run:
+
+```yaml
+dev_server:
+  command: cargo run
+  runtime: {name: rust, label: Rust, binary: [cargo]}
+```
+
+- **`name`** is the tool as mise knows it (`rust`, `go`, `python`, `ruby`), and **`version`** what to install, `latest` when left out.
+- **`binary`** lists the programs that each mean the runtime is there, looked for on the PATH and in the toolchain directories the dev server runs with.
+
+When none of them is found and it is what the create or dev command lacks, the create step keeps the framework, says what it needs, and installs it with `mise use -g` through the mise lerd ships, holding Create until it is there. `lerd runtime:install <name>` does the same from the terminal, `lerd new` names that command when the runtime is missing, `lerd runtime:list` shows each runtime the definitions declare and whether it is installed, `lerd runtime:remove <name>` takes one lerd's mise installed back off once no linked site runs on it, and `lerd runtime:use <name> <version>` makes another version mise holds the global default, or with `--site` followed by a site's name or one of its domains pins it in that project's `.tool-versions`. The dashboard lists the same runtimes under **System → Runtimes**, with the version mise installed and buttons to install or update it. An AI assistant reaches the same commands through the [MCP](../features/mcp.md) `runtime` tool's `lang_list`, `lang_install` and `lang_use` actions. Only a runtime an installed definition declares can be installed this way, and `name@version` picks between two definitions that ask for different versions. Linking an existing project whose runtime is missing asks to install it on a terminal and otherwise prints the command, the site doctor fails it with an Install button, and the site's page names the runtime instead of showing a 502.
+
+### Suggested build tools
+
+A definition can list tools that make builds faster or restarts smoother. The site doctor reports each one as a warning, never a failure, and never edits the project:
+
+```yaml
+dev_server:
+  tools:
+    - name: cargo-watch
+      binary: [cargo-watch]
+      why: rebuilds and restarts the server when you save
+      install: cargo install --locked cargo-watch
+    - name: a faster linker
+      binary: [mold]
+      why: links the server in a fraction of the time; your package manager has it
+      snippet:
+        files: [.cargo/config.toml, ~/.cargo/config.toml]
+        contains: fuse-ld=mold
+        content: |
+          [target.x86_64-unknown-linux-gnu]
+          rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+```
+
+- **`binary`** lists the executables that provide the tool; any one installed counts. Lerd looks on the PATH and in the toolchain directories the dev server runs with, such as `~/.cargo/bin`.
+- **`install`** is the command that installs the tool, shown while none of them is installed. When its first word, such as `cargo`, is installed and it does not start with `sudo`, the doctor also offers to run it, on the host in the project's folder. Leave it out for a tool only a system package manager provides, and say so in `why`.
+- **`snippet`** is for a tool that only helps once configured. When it is installed but no file in `files` holds `contains`, the doctor prints `content` and the first file to add it to. A path starting `~/` is in the user's home, so a setting made for every project counts too, and the doctor offers to add `content` to that file when it does not already declare the snippet's table, which TOML would refuse twice. It never writes the project's own file.
 
 ## Document root detection
 

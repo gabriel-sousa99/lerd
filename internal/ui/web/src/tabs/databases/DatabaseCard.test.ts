@@ -3,13 +3,14 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import DatabaseCard from './DatabaseCard.svelte';
 import type { DatabaseEngine, DatabaseEntry } from '$stores/databases';
 import { autoSnapshot } from '$stores/autoSnapshot';
+import { sites, type Site } from '$stores/sites';
 
-const { setSiteAutoSnapshot } = vi.hoisted(() => ({
-  setSiteAutoSnapshot: vi.fn(async () => ({ ok: true }))
+const { toggleSchedule } = vi.hoisted(() => ({
+  toggleSchedule: vi.fn(async () => ({ ok: true }))
 }));
 vi.mock('$stores/autoSnapshot', async (orig) => {
   const actual = (await orig()) as object;
-  return { ...actual, setSiteAutoSnapshot };
+  return { ...actual, toggleSchedule };
 });
 
 const { dropDatabase, exportUrl, importDatabase } = vi.hoisted(() => ({
@@ -71,17 +72,20 @@ describe('DatabaseCard', () => {
     dropDatabase.mockClear();
     exportUrl.mockClear();
     importDatabase.mockClear();
-    setSiteAutoSnapshot.mockClear();
+    toggleSchedule.mockClear();
     autoSnapshot.set({ enabled: false, every: '24h0m0s', keep: 7, keep_for: '', selection: 'opt_out', sites: [] });
   });
 
-  // The icon's presence is the whole answer, so it appears only while the
-  // schedule actually covers this database.
+  // Every database carries the clock, lit while the schedule covers it.
   it('marks a database the schedule covers, and toggles it from the card', async () => {
-    // No site points at it: nothing to include, so no control.
+    // No site points at it: it is still offered, and opts in by itself.
     const off = render(DatabaseCard, { props: { engine, entry: parent } });
-    expect(off.queryByLabelText(/schedule/)).toBeNull();
+    const include = off.getByLabelText('Snapshot this database on the schedule');
+    expect(include.getAttribute('aria-pressed')).toBe('false');
+    await fireEvent.click(include);
+    await waitFor(() => expect(toggleSchedule).toHaveBeenCalledWith(expect.anything(), 'mysql', 'havenly'));
     off.unmount();
+    toggleSchedule.mockClear();
 
     autoSnapshot.set({
       enabled: true,
@@ -98,7 +102,15 @@ describe('DatabaseCard', () => {
     expect(control.getAttribute('aria-pressed')).toBe('true');
 
     await fireEvent.click(control);
-    await waitFor(() => expect(setSiteAutoSnapshot).toHaveBeenCalledWith('havenly', 'off'));
+    await waitFor(() => expect(toggleSchedule).toHaveBeenCalledWith(expect.anything(), 'mysql', 'havenly'));
+  });
+
+  // An engine that cannot snapshot would refuse the opt-in, so no clock at all.
+  it('offers no schedule clock on an engine without snapshots', () => {
+    const { queryByLabelText } = render(DatabaseCard, {
+      props: { engine: { ...engine, supports_snapshot: false }, entry: parent }
+    });
+    expect(queryByLabelText(/schedule/)).toBeNull();
   });
 
   it('shows no segment when the entry has no testing sibling', () => {
@@ -187,6 +199,17 @@ describe('DatabaseCard', () => {
       props: { engine, entry: db('havenly_staging', 2048, 'havenly.test', 'staging') }
     });
     expect(getByRole('button', { name: 'staging.havenly.test' })).toBeInTheDocument();
+  });
+
+  it('labels it with the address the worktree answers on when an instance holds the branch name', () => {
+    sites.set([
+      { domain: 'havenly.test', worktrees: [{ branch: 'staging', domain: 'staging-wt.havenly.test' }] }
+    ] as unknown as Site[]);
+    const { getByRole } = render(DatabaseCard, {
+      props: { engine, entry: db('havenly_staging_wt', 2048, 'havenly.test', 'staging') }
+    });
+    expect(getByRole('button', { name: 'staging-wt.havenly.test' })).toBeInTheDocument();
+    sites.set([]);
   });
 
   it('reports the import as it progresses and confirms it when it lands', async () => {

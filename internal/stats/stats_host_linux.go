@@ -21,6 +21,9 @@ const hostCmdTimeout = 3 * time.Second
 // snapshot after a restart would be a column of zeroes, which reads as broken.
 var cpuPrimeGap = 250 * time.Millisecond
 
+// containersInVM: on Linux the containers run directly on the host.
+const containersInVM = false
+
 // readHostProcesses reports the resource usage of every lerd unit: the containers,
 // each of which runs as a quadlet unit, and lerd's own daemons (ui, watcher, tray)
 // and host-side workers such as a Vite dev server run via fnm. Everything is read
@@ -63,6 +66,10 @@ func readHostProcesses() ([]ContainerStat, error) {
 	}
 	return rows, nil
 }
+
+// readHostOnly is the whole host read on Linux, where the cgroup pass already
+// measures the containers alongside lerd's own units.
+func readHostOnly() ([]ContainerStat, error) { return readHostProcesses() }
 
 // cpuSample is one unit's cumulative CPU time and the moment it was read.
 type cpuSample struct {
@@ -294,3 +301,8 @@ func hostTotalRAM() int64 {
 	}
 	return 0
 }
+
+// readVM: on Linux the containers run on the host, with no VM to report.
+func readVM() *vmReading { return nil }
+
+func readTrackedVM() *vmReading { return nil }

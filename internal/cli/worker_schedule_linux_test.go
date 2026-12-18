@@ -19,7 +19,7 @@ func TestWriteWorkerUnitFile_ScheduleEmitsTimer(t *testing.T) {
 
 	changed, err := writeWorkerUnitFile(
 		"lerd-schedule-mysite", "Task Scheduler", "mysite",
-		"/srv/mysite", "8.3", "php artisan schedule:run",
+		"/srv/mysite", "", "8.3", "php artisan schedule:run",
 		"always", "minutely", "lerd-php83-fpm", "", false,
 	)
 	if err != nil {
@@ -39,6 +39,9 @@ func TestWriteWorkerUnitFile_ScheduleEmitsTimer(t *testing.T) {
 	}
 	if strings.Contains(string(svc), "Restart=") {
 		t.Errorf("scheduled worker service must not declare Restart=:\n%s", svc)
+	}
+	if !strings.Contains(string(svc), "--env=LERD_WORKER=lerd-schedule-mysite ") {
+		t.Errorf("scheduled worker service must tag its exec with its unit:\n%s", svc)
 	}
 
 	timer, err := os.ReadFile(filepath.Join(systemdDir, "lerd-schedule-mysite.timer"))
@@ -63,7 +66,7 @@ func TestWriteWorkerUnitFile_DaemonRemovesStaleTimer(t *testing.T) {
 
 	if _, err := writeWorkerUnitFile(
 		"lerd-queue-mysite", "Queue Worker", "mysite",
-		"/srv/mysite", "8.3", "php artisan queue:work",
+		"/srv/mysite", "", "8.3", "php artisan queue:work",
 		"always", "minutely", "lerd-php83-fpm", "", false,
 	); err != nil {
 		t.Fatalf("seed scheduled: %v", err)
@@ -76,7 +79,7 @@ func TestWriteWorkerUnitFile_DaemonRemovesStaleTimer(t *testing.T) {
 
 	if _, err := writeWorkerUnitFile(
 		"lerd-queue-mysite", "Queue Worker", "mysite",
-		"/srv/mysite", "8.3", "php artisan queue:work",
+		"/srv/mysite", "", "8.3", "php artisan queue:work",
 		"always", "", "lerd-php83-fpm", "", false,
 	); err != nil {
 		t.Fatalf("rewrite as daemon: %v", err)
@@ -108,7 +111,7 @@ func TestWriteWorkerUnitFile_UnparseableScheduleRefuses(t *testing.T) {
 
 	_, err := writeWorkerUnitFile(
 		"lerd-schedule-mysite", "Task Scheduler", "mysite",
-		"/srv/mysite", "8.3", "php artisan schedule:run",
+		"/srv/mysite", "", "8.3", "php artisan schedule:run",
 		"always", "every-other-tuesday", "lerd-php83-fpm", "", false,
 	)
 	if err == nil {

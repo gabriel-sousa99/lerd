@@ -1,3 +1,8 @@
+---
+title: "Desktop notifications for workers and email"
+description: "Get a desktop notification when a queue worker crashes or your local app sends an email, even if the Lerd dashboard is closed."
+---
+
 # Notifications
 
 The dashboard can pop OS-level notifications for events you'd otherwise have to keep an eye on a tab to catch: a captured email, a message your app sent to a real person, a worker that just crashed, a long-running service operation that finished, a new image tag available for a service, or a `ray()`/`dump()` arriving from a site you're debugging. Notifications fire even when the dashboard tab is minimised, in the background, or fully closed, they're delivered via Web Push, which wakes the registered service worker through your browser vendor's push infrastructure (FCM for Chrome/Brave/Edge, Mozilla autopush for Firefox).
@@ -37,7 +42,7 @@ In native mode, clicking a notification opens the [Lerd desktop app](https://ler
 
 | Kind | Fires when | Default | Urgency |
 | --- | --- | --- | --- |
-| `mail` | Mailpit captures an outgoing email | on | normal |
+| `mail` | Mailpit captures an outgoing email. A [plugin in charge of mail notifications](plugins.md#mail_notification) that you allowed to notify announces it instead, under `plugin_message` | on | normal |
 | `message` | A site sends an SMS, a chat post or a push. Unlike mail, nothing catches these locally, so the notification is the only sign one left the machine. Deduped per site over a five-second window, so one notification fanned out to several recipients is reported once. The only category besides the test that reaches the desktop while a dashboard window has focus: what it announces has already left the machine, and the developer on another tab has no other sign of it | on | normal |
 | `worker_failed` | A queue / horizon / reverb / schedule / stripe worker needs healing: it entered the `failed` state, or it's still enabled yet found stopped (drift, e.g. an FPM restart knocked it out). The dashboard banner surfaces both and offers a one-click heal | on | high |
 | `job_failed` | A queued job ends in the `failed` state, in a queue worker or wherever else it ran. Deduped per site and job class over a five-second window, so a job that is retried three times in a row is reported once | on | high |
@@ -73,7 +78,7 @@ Nothing is lost when the desktop is skipped: the dashboard shows the event in th
 
 Under the native sink the page has no browser preferences of its own to consult, since that pane is hidden, so what reaches the bell follows the daemon's resolved per-kind `notifications.kinds` settings. A category the daemon posted to the desktop is recorded in the notification centre; one it filtered out is not.
 
-Toasts are the passing surface; the bell in the sidebar is the permanent one. It keeps the last 50 notifications with an unread count, and each entry links to whatever it was about, so a migration that fails while you are on another page, or a popup you dismissed without reading, is still there to be found. lerd-ui records each notification as it sends it, in `~/.local/share/lerd/notifications.db`, so one raised while no dashboard was open, a mail caught overnight or a worker that went down with the browser closed, is waiting in the bell when you open one, and a restart keeps the list. Every window, the browser and the desktop app alike, shows the same list: opening the panel marks it read and Clear empties it everywhere. Which categories the bell lists still follows your preferences, so a category you turned off stays out of it.
+Toasts are the passing surface; the bell in the sidebar is the permanent one. It keeps the last 200 notifications with an unread count, and each entry links to whatever it was about, so a migration that fails while you are on another page, or a popup you dismissed without reading, is still there to be found. lerd-ui records each notification as it sends it, in `~/.local/share/lerd/notifications.db`, so one raised while no dashboard was open, a mail caught overnight or a worker that went down with the browser closed, is waiting in the bell when you open one, and a restart keeps the list. Every window, the browser and the desktop app alike, shows the same list: opening the panel marks it read and Clear empties it everywhere. Which categories the bell lists still follows your preferences, so a category you turned off stays out of it.
 
 With the **browser** sink (the default), two delivery paths run in parallel:
 

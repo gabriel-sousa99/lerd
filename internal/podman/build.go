@@ -830,10 +830,10 @@ func customExtBlock(phpVersion string, exts []string, userDeps map[string][]stri
 		if deps := apkDepsForExt(ext, userDeps); len(deps) > 0 {
 			prefix += "apk add --no-cache " + strings.Join(deps, " ") + " && "
 		}
-		// `yes ''` feeds default answers to interactive PECL prompts (imap asks
-		// for kerberos / c-client paths); harmless for extensions that don't ask.
+		// lerd-pecl-install is the installer lerd's own extensions use: PIE, then
+		// pecl, then the release tarball, which PHP 8.6 needs since it ships no pecl.
 		sb.WriteString(fmt.Sprintf(
-			"RUN { %s(yes '' | pecl install %s && docker-php-ext-enable %s) || docker-php-ext-install %s || true; }%s \\\n    && rm -rf /tmp/pear /var/cache/apk/*\n",
+			"RUN { %s(lerd-pecl-install %s && docker-php-ext-enable %s) || docker-php-ext-install %s || true; }%s \\\n    && rm -rf /tmp/pear /var/cache/apk/*\n",
 			prefix, ext, ext, ext, purge,
 		))
 	}
@@ -1212,6 +1212,11 @@ func renderFPMQuadletContent(version string) (string, error) {
 	content = strings.ReplaceAll(content, "{{.HostSSHDir}}", hostSSHDir())
 	content = strings.ReplaceAll(content, "{{.OracleTNSAdminDir}}", hostOracleTNSAdminDir())
 	content = strings.ReplaceAll(content, "{{.ComposerMountLine}}", composerMountLine())
+	poolLine, err := fpmPoolMountLine()
+	if err != nil {
+		return "", err
+	}
+	content = strings.ReplaceAll(content, "{{.FPMPoolMountLine}}", poolLine)
 	content = strings.ReplaceAll(content, "{{.ContainerPath}}", ContainerPath)
 	content = applyShellMounts(content, short)
 	content = InjectExtraVolumes(content, ExtraVolumePaths())

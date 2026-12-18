@@ -8,6 +8,7 @@
   import { proxies } from '$stores/proxies';
   import { openProxyAddModal, openProxyEditModal } from '$stores/modals';
   import { suggestUnifiedDomain } from '$lib/fullstack';
+  import type { SiteBuild } from '$lib/siteBuild';
   import PluginFrame from '$components/PluginFrame.svelte';
   import Icon from '$components/Icon.svelte';
   import { openSiteServiceLinkModal } from '$stores/modals';
@@ -19,8 +20,10 @@
   interface Props {
     site: Site;
     activeWorktreeBranch?: string;
+    instance?: string;
+    build?: SiteBuild | null;
   }
-  let { site, activeWorktreeBranch = '' }: Props = $props();
+  let { site, activeWorktreeBranch = '', instance = '', build = null }: Props = $props();
 
   const svcNames = $derived(site.services || []);
 
@@ -52,7 +55,7 @@
 <div class="flex-1 min-h-0 overflow-y-auto scrollbar-autohide p-4 space-y-4 @container" use:scrollbarInPadding={'y'}>
   <section>
     {@render sectionTitle(m.sites_overview_runtimeWorkers())}
-    <SiteControls {site} {activeWorktreeBranch} />
+    <SiteControls {site} {activeWorktreeBranch} {instance} {build} />
   </section>
 
   <section>
@@ -84,7 +87,8 @@
     {/if}
   </section>
 
-  {#if svcNames.length > 0 || suggested.length > 0 || unused}
+  <!-- An instance shares the main's services, so they show on the main alone. -->
+  {#if !instance && (svcNames.length > 0 || suggested.length > 0 || unused)}
     <section>
       <div class="mb-2.5 flex items-center justify-between gap-3">
         <h3 class="text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">
@@ -126,12 +130,12 @@
           plugin={p.name}
           url={p.overview_card!.url}
           title={p.overview_card!.title}
-          context={{ site: site.name ?? '', domain: activeWorktreeDomain(site, activeWorktreeBranch), branch: activeWorktreeBranch }}
+          context={{ site: site.name ?? '', domain: activeWorktreeDomain(site, activeWorktreeBranch, instance), branch: activeWorktreeBranch, instance }}
           autoHeight
         />
       </div>
     </section>
   {/each}
 
-  <SiteRequestTiming {site} {activeWorktreeBranch} />
+  <SiteRequestTiming {site} {activeWorktreeBranch} {instance} />
 </div>

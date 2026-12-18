@@ -2,7 +2,7 @@
 # Phase 11, diagnostics and housekeeping. The reboot and the late-NIC rig are
 # tier 3 and need a guest that can reboot unattended.
 source "$(dirname "$0")/../lib.sh"
-need_demo
+need_demo_mysql
 need_shop
 cd "$DEMO_DIR" || exit 1
 api=http://127.0.0.1:7073/api
@@ -26,6 +26,7 @@ sed -i 's/^DB_CONNECTION=.*/DB_CONNECTION=mysql/' .env
 lerd env </dev/null >/dev/null 2>&1
 
 check_not "lerd doctor is clean" '✗' lerd doctor
+check_out "doctor probes the host from the nginx container" '✓ host reachable from containers' lerd doctor
 check "11.1 lerd doctor --json is well formed with fix tiers" bash -c 'lerd doctor --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d[\"findings\"]; [f for f in d[\"findings\"] if \"fix\" in f and \"tier\" in f[\"fix\"]] or True"'
 
 systemctl --user stop lerd-nginx
@@ -134,6 +135,7 @@ check "11.14 no in-use image was touched" bash -c "for i in $(echo $before_use);
 expect_200 "$url"
 check "the database survived cleanup" bash -c "podman exec \$(grep -m1 ^DB_HOST= $DEMO_DIR/.env | cut -d= -f2) mysql -h127.0.0.1 -uroot -plerd -e 'SHOW DATABASES' 2>/dev/null | grep -q '^$db\$'"
 cc=$PROJECTS/ccapp
+need_ccapp
 if [ -d "$cc" ]; then
 	ccunit=$(systemctl --user list-units 'lerd-custom-*' --no-legend --plain | awk '/ccapp/ {print $1; exit}')
 	ccimage=$(podman images --format '{{.Repository}}:{{.Tag}}' | grep -m1 ccapp)
@@ -159,6 +161,12 @@ for l in lists(d):
     if key: sizes = [x[key] for x in l]; break
 print(d if not sizes else sizes)
 sys.exit(0 if sizes == sorted(sizes, reverse=True) and sizes else 1)'"
+
+# The Disk dialog reads both of its sections from the one /api/disk response.
+check "11.35 [partial] the disk response carries lerd's images and what a cleanup reclaims" bash -c "curl -s $api/disk | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+sys.exit(0 if isinstance(d.get(\"used_images\"), list) and isinstance(d.get(\"images\"), list) and d[\"used_images\"] else 1)'"
 
 check_out "lerd cleanup auto status" 'on|off|enabled|disabled' lerd cleanup auto status
 check "lerd cleanup auto off" lerd cleanup auto off
@@ -189,7 +197,34 @@ expect_200 11.22 "$url"
 expect_code "$(site_url "$SHOP_DIR")" 200 404
 
 check_out "11.23 [partial] lerd tools:update brings the tools to their pins" 'composer|mkcert|up to date' lerd tools:update
+check_out "11.37 the MCP runtime tool's updates reports nginx, PHP and the tools" 'nginx.*update_available.*php.*version.*composer' mcp_call runtime '{"action":"updates"}'
+check "11.37 and its update with target tools brings them to their pins" mcp_ok runtime '{"action":"update","target":"tools"}'
 check_out "11.34 [partial] lerd status lists podman by its version alone" '^ *. podman [0-9][^ ]*$' lerd status
+check "11.36 lerd machine auto-stop on is refused on Linux, naming why" bash -c '! out=$(lerd machine auto-stop on 2>&1) && grep -q "no VM to stop" <<<"$out"'
+check_out "11.36 the setting stays off" 'auto-stop is off' lerd machine auto-stop
+
+# The dashboard behind a reverse proxy on a hostname of the user's own (#3065).
+# ws_status <origin>: the status of a websocket handshake carrying that Origin.
+ws_status() {
+	curl -s -o /dev/null -w '%{http_code}\n' --http1.1 --max-time 2 -H 'Host: lerd.dev.example.com' -H "Origin: $1" \
+		-H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+		-H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$api/ws"
+}
+lerd_cfg=$HOME/.config/lerd/config.yaml
+cp "$lerd_cfg" /tmp/lerd-vm-config.yaml
+check_out "11.38 the websocket is refused on a hostname lerd was not told about" '^400$' ws_status https://lerd.dev.example.com
+python3 - "$lerd_cfg" <<'EOF'
+import sys, yaml
+path = sys.argv[1]
+cfg = yaml.safe_load(open(path)) or {}
+cfg.setdefault("ui", {})["trusted_origins"] = ["https://lerd.dev.example.com", "https://*.example.com"]
+yaml.safe_dump(cfg, open(path, "w"), sort_keys=False)
+EOF
+check_out "11.38 and accepted once ui.trusted_origins lists it" '^101$' ws_status https://lerd.dev.example.com
+check_out "11.38 another hostname stays refused" '^400$' ws_status https://evil.example.com
+check_out "11.38 the doctor names an entry it cannot use" 'dashboard trusted origin.*\*\.example\.com' lerd doctor
+cp /tmp/lerd-vm-config.yaml "$lerd_cfg"
+rm -f /tmp/lerd-vm-config.yaml
 
 check "lerd env:check" lerd env:check
 ignore_before=$(cat .gitignore 2>/dev/null)
@@ -206,6 +241,14 @@ lerd env </dev/null >/dev/null 2>&1
 check "11.24 lerd env:restore round trips" bash -c 'test -f .env.before_lerd && lerd env:restore </dev/null && ! grep -vE "^[[:space:]]*(#|$)" .env.example | grep -vxFf .env'
 cp /tmp/lerd-vm-env .env
 rm -f /tmp/lerd-vm-env
+# A URL the override file pins is the user's, so a TLS flip must not write over it.
+if [ "$(tld)" != localhost ]; then
+	cp .env /tmp/lerd-vm-env && cp .env.lerd_override /tmp/lerd-vm-override
+	check "11.24 [partial] a URL the override file pins survives lerd unsecure and secure" bash -c 'lerd env:override APP_URL=http://localhost:8000 >/dev/null && lerd env </dev/null >/dev/null 2>&1 && lerd unsecure </dev/null >/dev/null 2>&1 && grep -qx "APP_URL=http://localhost:8000" .env && lerd secure </dev/null >/dev/null 2>&1 && grep -qx "APP_URL=http://localhost:8000" .env'
+	lerd secure </dev/null >/dev/null 2>&1
+	cp /tmp/lerd-vm-override .env.lerd_override && cp /tmp/lerd-vm-env .env
+	rm -f /tmp/lerd-vm-env /tmp/lerd-vm-override
+fi
 
 key=$HOME/.ssh/lerd_vm_probe
 [ -f "$key" ] || ssh-keygen -q -t ed25519 -N '' -f "$key"

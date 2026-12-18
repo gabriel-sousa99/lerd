@@ -203,6 +203,11 @@ func fillServiceQuestions(q *ProjectQuestions, cwd string, defaults *config.Proj
 	q.ServiceOptions = nonDatabaseServiceNames(dbNameSet)
 	q.Database, q.Services = wizardServiceDefaults(cwd, defaults, dbNameSet)
 	q.ServiceOptions, q.Services, q.ServiceSuggestions = addSuggestedServices(q.ServiceOptions, q.Services, fw, dbNameSet, len(defaults.Services) > 0, presetAvailable, serviceInstalled)
+	// Auto-stop hides the services checklist, so a guessed service nobody can untick stays out.
+	if machineParkedFn() {
+		declared := defaults.ServiceNames()
+		q.Services = slices.DeleteFunc(q.Services, func(name string) bool { return !slices.Contains(declared, name) })
+	}
 }
 
 // addSuggestedServices offers the presets the framework and its packages
@@ -527,6 +532,19 @@ func SaveProjectAnswers(cwd string, answers ProjectAnswers) error {
 	return nil
 }
 
+// repeatsDefinition reports whether a proxy block says nothing the dev_server
+// does not, so the project needs none. A port picked in place of a taken one
+// counts as the definition's when lerd may move it anyway.
+func repeatsDefinition(p *config.ProxyConfig, d *config.FrameworkDevServer) bool {
+	if p == nil || d == nil || p.Command != d.Command || p.SSL || p.InjectHost != nil {
+		return false
+	}
+	if p.Port != d.Port && !d.MovePort {
+		return false
+	}
+	return (p.PortEnvKey == "" || p.PortEnvKey == d.PortEnvKey) && (p.HostEnvKey == "" || p.HostEnvKey == d.HostEnvKey)
+}
+
 // projectConfigFromAnswers turns answers into the .lerd.yaml a link applies,
 // carrying over the parts of an existing config the questions never ask about
 // (the public dir, the app URL, extra domains, custom workers, the app name).
@@ -562,11 +580,9 @@ func projectConfigFromAnswers(cwd string, defaults *config.ProjectConfig, a Proj
 		}
 		cfg.Services = buildProjectServices(persistedServices(a.Database, a.Services), defaults)
 		cfg.Proxy = proxyConfigFor(detectedDevServer(cwd), a.ProxyCommand, a.ProxyPort)
-		if defaults.Proxy != nil {
-			cfg.Proxy.SSL = defaults.Proxy.SSL
-			cfg.Proxy.PortEnvKey = defaults.Proxy.PortEnvKey
-			cfg.Proxy.HostEnvKey = defaults.Proxy.HostEnvKey
-			cfg.Proxy.InjectHost = defaults.Proxy.InjectHost
+		keepProxySettings(cfg.Proxy, defaults.Proxy)
+		if repeatsDefinition(cfg.Proxy, detectedDevServer(cwd)) {
+			cfg.Proxy = nil
 		}
 		return cfg, nil
 
@@ -579,12 +595,7 @@ func projectConfigFromAnswers(cwd string, defaults *config.ProjectConfig, a Proj
 			containerfile = "Containerfile.lerd"
 		}
 		cfg.Services = buildProjectServices(persistedServices(a.Database, a.Services), defaults)
-		cfg.Container = &config.ContainerConfig{Port: a.ContainerPort, Containerfile: containerfile}
-		if defaults.Container != nil {
-			cfg.Container.BuildContext = defaults.Container.BuildContext
-			cfg.Container.Target = defaults.Container.Target
-			cfg.Container.SSL = defaults.Container.SSL
-		}
+		cfg.Container = containerConfigFor(defaults.Container, a.ContainerPort, containerfile)
 		return cfg, nil
 	}
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { SiteBuild } from '$lib/siteBuild';
   import { scrollbarInPadding } from '$lib/scrollbarInPadding';
   import Toggle from '$components/Toggle.svelte';
   import {
@@ -12,7 +13,10 @@
     toggleReverb,
     toggleStripe,
     setStripeConfig,
+    stripeSettings,
     toggleWorker,
+    instanceWorker,
+    checkoutInstances,
     saveWorkerOptions,
     setWorktreeDBIsolated,
     siteHasLogSources,
@@ -22,6 +26,7 @@
   import { loadServices } from '$stores/services';
   import { phpVersions, phpOptionsForSite } from '$stores/phpVersions';
   import { nodeVersions } from '$stores/nodeVersions';
+  import { runtimes, loadRuntimes, setSiteRuntimeVersion } from '$stores/runtimes';
   import { status } from '$stores/status';
   import WorktreeDBIsolateModal from './WorktreeDBIsolateModal.svelte';
   import WorktreeDBDropModal from './WorktreeDBDropModal.svelte';
@@ -41,8 +46,47 @@
   interface Props {
     site: Site;
     activeWorktreeBranch?: string;
+    instance?: string;
+    build?: SiteBuild | null;
   }
-  let { site, activeWorktreeBranch = '' }: Props = $props();
+  let { site, activeWorktreeBranch = '', instance = '', build = null }: Props = $props();
+
+  // ctl wires every worker toggle: a picked instance shows and toggles only the
+  // copies it runs itself; a worker run once is the main's, shared, so it shows there.
+  type Ctl = { running: boolean; failing: boolean; loading: boolean; disabled: boolean; onToggle: () => void };
+  function shown(name: string): boolean {
+    return !instance || Boolean(instanceWorker(site, activeWorktreeBranch, instance, name).copy);
+  }
+  function ctl(
+    key: string,
+    name: string,
+    running: boolean | undefined,
+    failing: boolean | undefined,
+    toggle: () => Promise<{ ok: boolean; error?: string }>
+  ): Ctl {
+    const { copy } = instanceWorker(site, activeWorktreeBranch, instance, name);
+    const inst = instance;
+    if (copy) {
+      key = `${key}@${inst}`;
+      ({ running, failing } = copy);
+      toggle = async () => {
+        const r = await toggleWorker(site, copy, activeWorktreeBranch, inst);
+        if (!r.ok) openErrorModal(r.error || m.common_requestFailed());
+        return r;
+      };
+    } else if (!inst && checkoutInstances(site, activeWorktreeBranch).some((i) => instanceWorker(site, activeWorktreeBranch, i.name, name).copy)) {
+      // The picked main toggles its own unit, leaving the instances' copies be.
+      const was = Boolean(running);
+      toggle = async () => {
+        const r = await toggleWorker(site, { name, running: was }, activeWorktreeBranch, '', true);
+        if (!r.ok) openErrorModal(r.error || m.common_requestFailed());
+        return r;
+      };
+    }
+    const on = Boolean(running);
+    const pending = isPending(key);
+    return { running: on, failing: Boolean(failing), loading: pending, disabled: pending, onToggle: () => transition(key, !on, toggle) };
+  }
 
   const activeWorktree = $derived.by(() => {
     if (!activeWorktreeBranch) return undefined;
@@ -190,6 +234,13 @@
     for (const w of sourceWorkers) {
       reconcile('worker:' + w.name, Boolean(w.running));
     }
+    const copies = activeWorktreeBranch
+      ? activeWorktree?.instance_workers?.[instance] || []
+      : site.instances?.find((i) => i.name === instance)?.workers || [];
+    for (const w of copies) {
+      const running = Boolean(w.running);
+      for (const key of [w.name, 'worker:' + w.name]) reconcile(`${key}@${instance}`, running);
+    }
   });
 
   async function transition(
@@ -302,6 +353,32 @@
     }
   }
 
+  // Each language runtime the site runs, with the versions mise holds, as Node's
+  // dropdown has; worktrees share the main checkout's .tool-versions, so only it shows.
+  const siteRuntimes = $derived(
+    activeWorktreeBranch
+      ? []
+      : $runtimes
+          .filter((r) => (r.sites ?? []).includes(site.domain))
+          .map((r) => {
+            const held = [...(r.version ? [r.version] : []), ...(r.other_versions ?? [])].sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+            // The site's own pin, even one equal to the default, so it can be dropped.
+            return { r, held, value: r.site_pins?.[site.domain] ?? '' };
+          })
+          .filter((x) => x.held.length > 0)
+  );
+
+  async function onRuntimeVersionChange(tool: string, v: string) {
+    versionBusy = true;
+    try {
+      const r = await setSiteRuntimeVersion(tool, site.domain, v);
+      if (!r.ok) openErrorModal(m.sites_controls_versionChangeFailed({ error: r.error || '' }));
+      await loadRuntimes();
+    } finally {
+      versionBusy = false;
+    }
+  }
+
   async function onNodeChange(e: Event) {
     const v = (e.target as HTMLSelectElement).value;
     versionBusy = true;
@@ -331,8 +408,16 @@
         {(site.container_image || 'container') + ' :' + site.container_port}
       </span>
     {:else if site.host_proxy}
-      <span class="text-xs text-violet-500 dark:text-violet-400 border border-violet-200 dark:border-violet-500/30 rounded-sm px-2 py-1">
+      <span class="inline-flex items-center gap-1.5 text-xs text-violet-500 dark:text-violet-400 border border-violet-200 dark:border-violet-500/30 rounded-sm px-2 py-1" data-testid="proxy-badge">
         {m.sites_controls_proxyBadge()}{site.host_port ? ' :' + site.host_port : ''}
+        {#if build?.state === 'building'}
+          <span class="inline-flex items-center gap-1 text-gray-500 dark:text-gray-400">
+            <span class="w-2.5 h-2.5 rounded-full border-[1.5px] border-current border-t-transparent animate-spin" aria-hidden="true"></span>
+            {build.built ? m.sites_build_rebuilding() : m.sites_build_compiling()}
+          </span>
+        {:else if build?.state === 'failed'}
+          <span class="text-red-500">{m.sites_build_failed()}</span>
+        {/if}
       </span>
     {:else if site.runtime === 'fpm-custom'}
       <span class="text-xs text-violet-500 dark:text-violet-400 border border-violet-200 dark:border-violet-500/30 rounded-sm px-2 py-1">
@@ -356,6 +441,20 @@
       {/if}
     {/if}
 
+    {#each siteRuntimes as { r, held, value } (r.tool)}
+      <Dropdown
+        {value}
+        options={[
+          ...(r.version ? [{ value: '', label: m.sites_controls_runtimeDefaultVersion({ runtime: r.label, version: r.version }) }] : []),
+          // The default already has its entry above; only a pin to it needs a second one.
+          ...held.filter((v) => v !== r.version || value === v).map((v) => ({ value: v, label: r.label + ' ' + v }))
+        ]}
+        disabled={versionBusy}
+        placeholder={r.version ? m.sites_controls_runtimeDefaultVersion({ runtime: r.label, version: r.version }) : r.label}
+        onchange={(v) => onRuntimeVersionChange(r.tool, v)}
+      />
+    {/each}
+
     {#if $status.node_managed_by_lerd && $nodeVersions.length > 0}
       <Dropdown
         value={nodeValue}
@@ -368,6 +467,7 @@
         onchange={(v) => onNodeChange({ target: { value: v } } as unknown as Event)}
       />
     {/if}
+
 
     {#if site.runtime === 'frankenphp' && site.runtime_worker && site.is_laravel}
       <OctaneControl
@@ -388,7 +488,7 @@
     {/if}
 
     {#if activeWorktreeBranch}
-      {@const wtWorkers = activeWorktree?.framework_workers || []}
+      {@const wtWorkers = (activeWorktree?.framework_workers || []).filter((w) => shown(w.name))}
       {#if wtWorkers.length === 0}
         <span
           class="text-[11px] text-gray-500 dark:text-gray-400 italic"
@@ -398,114 +498,113 @@
         </span>
       {:else}
         {#each wtWorkers as w (w.name)}
+          {@const c = ctl('worker:' + w.name, w.name, w.running, w.failing, () => toggleWorker(site, w, activeWorktreeBranch))}
           <WorkerControl
             label={w.label || w.name}
-            running={Boolean(w.running)}
-            failing={Boolean(w.failing)}
+            {...c}
             unreachable={Boolean(w.unreachable)}
-            loading={isPending('worker:' + w.name)}
-            disabled={isPending('worker:' + w.name)}
-            onToggle={() => transition('worker:' + w.name, !w.running, () => toggleWorker(site, w, activeWorktreeBranch))}
             onLogs={logsFor('worker:' + w.name)}
-            title={w.running ? m.sites_controls_workerToggle_on({ label: w.label || w.name }) : m.sites_controls_workerToggle_off({ label: w.label || w.name })}
+            title={c.running ? m.sites_controls_workerToggle_on({ label: w.label || w.name }) : m.sites_controls_workerToggle_off({ label: w.label || w.name })}
           />
         {/each}
       {/if}
     {:else}
-      {#if site.has_queue_worker}
+      {#if site.has_queue_worker && shown('queue')}
+        {@const c = ctl('queue', 'queue', site.queue_running, site.queue_failing, () => toggleQueue(site))}
         <WorkerControl
           label={m.sites_controls_queue()}
-          running={Boolean(site.queue_running)}
+          {...c}
           asleep={asleepWorkers.has('queue')}
-          failing={Boolean(site.queue_failing)}
-          loading={isPending('queue')}
-          disabled={isPending('queue')}
           options={site.worker_options?.queue || []}
-          onToggle={() => transition('queue', !site.queue_running, () => toggleQueue(site))}
           onSaveOptions={(values) => saveOptions('queue', values)}
           onLogs={logsFor('queue')}
-          title={site.queue_failing ? m.sites_controls_queueToggle_failing() : site.queue_running ? m.sites_controls_queueToggle_on() : m.sites_controls_queueToggle_off()}
+          title={c.failing ? m.sites_controls_queueToggle_failing() : c.running ? m.sites_controls_queueToggle_on() : m.sites_controls_queueToggle_off()}
         />
       {/if}
 
-      {#if site.has_horizon}
+      {#if site.has_horizon && shown('horizon')}
+        {@const c = ctl('horizon', 'horizon', site.horizon_running, site.horizon_failing, () => toggleHorizon(site))}
         <HorizonControl
-          running={Boolean(site.horizon_running)}
+          running={c.running}
+          failing={c.failing}
+          onToggle={c.onToggle}
           asleep={asleepWorkers.has('horizon')}
-          failing={Boolean(site.horizon_failing)}
           reload={Boolean(site.horizon_reload)}
-          horizonLoading={isPending('horizon') || reloadRestarting}
+          horizonLoading={c.loading || reloadRestarting}
           reloadLoading={reloadRestarting}
-          onToggle={() => transition('horizon', !site.horizon_running, () => toggleHorizon(site))}
           onToggleReload={onToggleHorizonReload}
           onLogs={logsFor('horizon')}
         />
       {/if}
 
-      {#if site.has_schedule_worker}
+      {#if site.has_schedule_worker && shown('schedule')}
+        {@const c = ctl('schedule', 'schedule', site.schedule_running, site.schedule_failing, () => toggleSchedule(site))}
         <WorkerControl
           label={m.sites_controls_schedule()}
-          running={Boolean(site.schedule_running)}
+          {...c}
           asleep={asleepWorkers.has('schedule')}
-          failing={Boolean(site.schedule_failing)}
-          loading={isPending('schedule')}
-          disabled={isPending('schedule')}
-          onToggle={() => transition('schedule', !site.schedule_running, () => toggleSchedule(site))}
           onLogs={logsFor('schedule')}
-          title={site.schedule_running ? m.sites_controls_scheduleToggle_on() : m.sites_controls_scheduleToggle_off()}
+          title={c.running ? m.sites_controls_scheduleToggle_on() : m.sites_controls_scheduleToggle_off()}
         />
       {/if}
 
-      {#if site.has_reverb}
+      {#if site.has_reverb && shown('reverb')}
+        {@const c = ctl('reverb', 'reverb', site.reverb_running, site.reverb_failing, () => toggleReverb(site))}
         <WorkerControl
           label={m.sites_controls_reverb()}
-          running={Boolean(site.reverb_running)}
+          {...c}
           asleep={asleepWorkers.has('reverb')}
-          failing={Boolean(site.reverb_failing)}
-          loading={isPending('reverb')}
-          disabled={isPending('reverb')}
-          onToggle={() => transition('reverb', !site.reverb_running, () => toggleReverb(site))}
           onLogs={logsFor('reverb')}
-          title={site.reverb_running ? m.sites_controls_reverbToggle_on() : m.sites_controls_reverbToggle_off()}
+          title={c.running ? m.sites_controls_reverbToggle_on() : m.sites_controls_reverbToggle_off()}
         />
       {/if}
 
-      {#if site.stripe_secret_set}
+      {#if site.stripe_secret_set && !instance}
         <StripeControl
           running={Boolean(site.stripe_running)}
           asleep={asleepWorkers.has('stripe')}
           loading={isPending('stripe')}
-          webhookPath={site.stripe_webhook_path}
-          secretEnvKey={site.stripe_secret_env_key}
-          projectName={site.stripe_project_name}
+          settings={stripeSettings(site)}
           onToggle={() => transition('stripe', !site.stripe_running, () => toggleStripe(site))}
-          onSaveConfig={(path, key, project) => setStripeConfig(site, path, key, project)}
+          onSaveConfig={(settings) => setStripeConfig(site, settings)}
           onLogs={logsFor('stripe')}
         />
       {/if}
 
-      {#each site.framework_workers || [] as w (w.name)}
+      {#each (site.framework_workers || []).filter((w) => shown(w.name)) as w (w.name)}
         {@const isVite = w.name === 'vite'}
         {@const shortLabel = isVite ? m.sites_controls_vite() : w.label || w.name}
+        {@const c = ctl('worker:' + w.name, w.name, w.running, w.failing, () => toggleWorker(site, w))}
         <WorkerControl
           label={shortLabel}
-          running={Boolean(w.running)}
+          {...c}
           asleep={asleepWorkers.has(w.name)}
-          failing={Boolean(w.failing)}
           unreachable={Boolean(w.unreachable)}
-          loading={isPending('worker:' + w.name)}
-          disabled={isPending('worker:' + w.name)}
           options={site.worker_options?.[w.name] || []}
-          onToggle={() => transition('worker:' + w.name, !w.running, () => toggleWorker(site, w))}
           onSaveOptions={(values) => saveOptions(w.name, values)}
           onLogs={logsFor('worker:' + w.name)}
           title={isVite
-            ? w.running
+            ? c.running
               ? m.sites_controls_viteToggle_on()
               : m.sites_controls_viteToggle_off()
-            : w.running
+            : c.running
               ? 'Stop ' + shortLabel
               : 'Start ' + shortLabel}
+        />
+      {/each}
+
+      {#each instance ? [] : site.plugin_processes || [] as p (p.name)}
+        {@const label = p.label || p.name}
+        <WorkerControl
+          {label}
+          running={Boolean(p.running)}
+          asleep={asleepWorkers.has(p.name)}
+          failing={Boolean(p.failing)}
+          loading={isPending('worker:' + p.name)}
+          disabled={isPending('worker:' + p.name)}
+          onToggle={() => transition('worker:' + p.name, !p.running, () => toggleWorker(site, p))}
+          onLogs={logsFor('plugin:' + p.name)}
+          title={p.running ? m.sites_controls_workerToggle_on({ label }) : m.sites_controls_workerToggle_off({ label })}
         />
       {/each}
     {/if}
@@ -527,7 +626,7 @@
       </button>
     {/if}
 
-    <CommandsDropdown domain={site.domain} branch={activeWorktreeBranch} />
+    <CommandsDropdown domain={site.domain} branch={activeWorktreeBranch} {instance} />
     </div>
   </div>
   </div>
@@ -538,6 +637,7 @@
     open={doctorOpen}
     {site}
     branch={activeWorktreeBranch}
+    {instance}
     onclose={() => (doctorOpen = false)}
   />
 {/if}

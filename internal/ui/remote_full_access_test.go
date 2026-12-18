@@ -233,6 +233,11 @@ func TestIsLoopbackOnlyPath(t *testing.T) {
 		{"/api/sites/pull-undo", true},
 		{"/api/sites/myapp.test/git:push", true},
 		{"/api/sites/myapp.test/git:fetch", true},
+		// Adding an instance runs its setup and migrations, as a branch switch
+		// does; one instance's worker toggles like any other worker.
+		{"/api/sites/myapp.test/instance:add", true},
+		{"/api/sites/myapp.test/instance:remove", true},
+		{"/api/sites/myapp.test/worker:queue:start", false},
 		{"/api/sites/git-status", false},
 		{"/api/sites/git-diff", true},
 		{"/api/databases", true},
@@ -241,6 +246,7 @@ func TestIsLoopbackOnlyPath(t *testing.T) {
 		{"/api/databases/mysql/export", true},
 		{"/api/databases/postgres/snapshots/nightly", true},
 		{"/api/databases-overview", false},
+		{"/api/snapshots", true},
 		{"/api/tools/composer/update", true},
 		{"/api/settings/mcp", true},
 		{"/api/share-tools", false},

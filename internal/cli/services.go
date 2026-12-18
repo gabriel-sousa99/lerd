@@ -122,6 +122,7 @@ func NewServiceCmd() *cobra.Command {
 	cmd.AddCommand(newServiceListCmd())
 	cmd.AddCommand(newServiceAddCmd())
 	cmd.AddCommand(newServiceExternalCmd())
+	cmd.AddCommand(newServiceUseCmd())
 	cmd.AddCommand(newServicePresetCmd())
 	cmd.AddCommand(newServiceSearchCmd())
 	cmd.AddCommand(newServiceUpdateCmd())
@@ -210,7 +211,7 @@ service stays reachable at lerd-<name> on the podman network either way.`,
 			}
 			if len(args) == 1 {
 				if current := config.ServiceDomain(name); current != "" {
-					fmt.Printf("%s is served at https://%s -> port %d%s\n", name, current,
+					fmt.Printf("%s is served at %s -> port %d%s\n", name, config.SiteURL(current, true),
 						serviceops.ServiceDomainPort(name), corsSuffix(name))
 					return nil
 				}
@@ -227,7 +228,7 @@ service stays reachable at lerd-<name> on the podman network either way.`,
 					return err
 				}
 			}
-			feedback.Done("serving " + feedback.Val(name) + " at https://" + domain + corsSuffix(name))
+			feedback.Done("serving " + feedback.Val(name) + " at " + config.SiteURL(domain, true) + corsSuffix(name))
 			syncServiceDomainSites(name, affected)
 			return nil
 		},
@@ -264,7 +265,7 @@ func adoptDefaultServiceDomains() {
 		// Resolved after the adoption on purpose: the sites still name the
 		// container at this point, which is what the lookup matches on.
 		sites := config.SitesUsingService(service)
-		step := feedback.Start("serving " + feedback.Val(service) + " at https://" + config.ServiceDomain(service))
+		step := feedback.Start("serving " + feedback.Val(service) + " at " + serviceops.ServiceDomainURL(service))
 		step.OK("")
 		syncServiceDomainSites(service, sites)
 	}
@@ -324,6 +325,11 @@ func newServiceStartCmd() *cobra.Command {
 					return fmt.Errorf("unknown service %q", name)
 				}
 			}
+			release, err := serviceops.WakeForStart(name)
+			if err != nil {
+				return err
+			}
+			defer release()
 			image := serviceops.StartImage(name)
 
 			if image != "" && !podman.ImageExists(image) {
@@ -422,7 +428,7 @@ func newServiceUpdateCmd() *cobra.Command {
 
 With no tag argument, applies the safe in-strategy update (e.g. mysql 8.4 → 8.4.9).
 Pass an explicit tag to opt into the cross-strategy upgrade (e.g. meilisearch
-v1.7.6 → v1.42.1) — this may require manual data migration; you've been warned.
+v1.42.1 → v1.60.0) — this may require manual data migration; you've been warned.
 
 With --all, applies the safe update to every installed service that has one,
 one at a time, and reports each failure without stopping the rest.`,
@@ -857,7 +863,7 @@ interactive, lerd prompts for the version:
   lerd service preset mysql --version 5.7
   lerd service preset mysql           # interactive picker
 
-Presets are installed as ordinary custom services. They can then be started,
+Installed presets are ordinary services. They can then be started,
 stopped, removed, exposed, or pinned with the usual service subcommands.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
@@ -883,8 +889,8 @@ stopped, removed, exposed, or pinned with the usual service subcommands.`,
 				return err
 			}
 			fmt.Printf("Installed preset %q. Start it with: lerd service start %s\n", svc.Name, svc.Name)
-			if domain := config.ServiceDomain(svc.Name); domain != "" {
-				fmt.Printf("Served at: https://%s\n", domain)
+			if url := serviceops.ServiceDomainURL(svc.Name); url != "" {
+				fmt.Printf("Served at: %s\n", url)
 			}
 			if svc.Dashboard != "" {
 				fmt.Printf("Dashboard: %s\n", svc.Dashboard)
@@ -1598,6 +1604,52 @@ func stopUnusedNativePools(installed []string, active map[string]bool, running f
 	}
 }
 
+// fpmRunsACommand reports whether a PHP-FPM container has a command running in
+// it; a seam so a test stands in for podman.
+var fpmRunsACommand = func(container string) bool {
+	// Processes, not ExecIDs: podman keeps a detached exec's ID after it ends.
+	out, err := podman.Run("top", container, "args")
+	if err != nil {
+		return false
+	}
+	return fpmTopHasCommand(out)
+}
+
+// fpmTopHasCommand reports whether `podman top <fpm> args` lists any process
+// besides php-fpm itself, after the header line.
+func fpmTopHasCommand(out string) bool {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	for _, l := range lines[1:] {
+		if l = strings.TrimSpace(l); l != "" && !strings.HasPrefix(l, "php-fpm") {
+			return true
+		}
+	}
+	return false
+}
+
+// StopUnusedFPMs stops every PHP-FPM no active site or worktree needs, keeping
+// the default version; the watcher runs it once after login.
+func StopUnusedFPMs() { autoStopUnusedFPMs() }
+
+// phpVersionsKept is every PHP version lerd keeps running: the active sites',
+// the default for the php and composer shims, and under the native runtime any
+// a worktree pins.
+func phpVersionsKept() map[string]bool {
+	kept := activePHPVersions()
+	if kept == nil {
+		kept = map[string]bool{}
+	}
+	if cfg, err := config.LoadGlobal(); err == nil && cfg != nil {
+		kept[cfg.PHP.DefaultVersion] = true
+	}
+	if !lifecycle.FPMContainersWanted() {
+		for _, v := range nativeVersionsWanted() {
+			kept[v] = true
+		}
+	}
+	return kept
+}
+
 // autoStopUnusedFPMs stops any PHP-FPM container or native pool whose PHP version is no longer
 // referenced by any active (non-ignored, non-paused) site.
 func autoStopUnusedFPMs() {
@@ -1605,17 +1657,8 @@ func autoStopUnusedFPMs() {
 	if err != nil {
 		return
 	}
-	active := activePHPVersions()
-	// Never stop the globally configured default PHP version — it must always be
-	// available for `php`, `composer`, and `laravel new` shims even when no site
-	// explicitly references it (same logic as coreUnits).
-	if cfg, cfgErr := config.LoadGlobal(); cfgErr == nil && cfg != nil {
-		active[cfg.PHP.DefaultVersion] = true
-	}
+	active := phpVersionsKept()
 	if !lifecycle.FPMContainersWanted() {
-		for _, v := range nativeVersionsWanted() {
-			active[v] = true
-		}
 		stopUnusedNativePools(nativephp.ListInstalled(), active, nativephp.Running, nativephp.Stop)
 	}
 	for _, v := range versions {
@@ -1624,7 +1667,7 @@ func autoStopUnusedFPMs() {
 		}
 		unit := "lerd-php" + strings.ReplaceAll(v, ".", "") + "-fpm"
 		status, _ := podman.UnitStatus(unit)
-		if status == "active" || status == "activating" {
+		if (status == "active" || status == "activating") && !fpmRunsACommand(unit) {
 			if err := podman.StopUnit(unit); err != nil {
 				feedback.Warn("stopping %s: %v", unit, err)
 			}

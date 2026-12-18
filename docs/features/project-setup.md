@@ -1,3 +1,8 @@
+---
+title: "Set up a PHP project with lerd init"
+description: "Set up an existing PHP project with lerd init or lerd setup. Also explains how to bring over a project from Laravel Herd, DDEV or Lando."
+---
+
 # Project Setup
 
 Two commands cover project bootstrap:
@@ -46,7 +51,7 @@ The services list includes both built-in services and any custom services alread
 |---|---|
 | `--fresh` | Re-run the wizard with existing `.lerd.yaml` values as defaults instead of applying them silently |
 
-Use `--fresh` when you want to change the database engine, swap PHP versions, add or remove services, or otherwise re-answer the wizard.
+Use `--fresh` when you want to change the database engine, swap PHP versions, add or remove services, or otherwise re-answer the wizard. It changes only what it asks about: on a custom container or dev server project the other keys under `container:` or `proxy:`, such as `build_context`, `target`, `ssl`, `trust_ca` and the port and host variables, are kept as they were.
 
 ---
 

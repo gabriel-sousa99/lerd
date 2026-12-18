@@ -20,11 +20,19 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/linker"
 	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
+	"github.com/gabriel-sousa99/lerd/internal/sitedoctor"
 	"github.com/gabriel-sousa99/lerd/internal/siteops"
 	"github.com/gabriel-sousa99/lerd/internal/webserver"
 )
 
 func init() {
+	// The doctor finds a build tool where the dev server would: in the project's
+	// toolchain dirs (~/.cargo/bin), which a daemon's PATH leaves out.
+	sitedoctor.ToolDirs = func(projectPath string) []string {
+		home, _ := os.UserHomeDir()
+		dirs, fallback := hostToolDirs(projectPath, home, "/")
+		return append(dirs, fallback...)
+	}
 	// certs.SecureSite/UnsecureSite regenerate worktree vhosts but can't import
 	// cli (which owns host-proxy port allocation), so they call back through this
 	// hook for host-proxy worktrees. Mirrors SetupHostProxyWorktree's vhost step.
@@ -147,7 +155,7 @@ func repointHostProxySite(s config.Site) bool {
 			rebindHostProxyDevServer(proxy, s.Name, s.Path, w)
 		}
 	}
-	if wts, wErr := gitpkg.ServableWorktrees(s.Path, s.PrimaryDomain()); wErr == nil {
+	if wts, wErr := gitpkg.DetectWorktrees(s.Path, s.PrimaryDomain()); wErr == nil {
 		for _, wt := range wts {
 			_ = certs.RegenerateHostProxyWorktreeVhost(s, wt.Path, wt.Domain, s.Secured)
 			if proxy != nil {
@@ -206,7 +214,7 @@ func rebindHostProxyDevServer(proxy *config.ProxyConfig, siteName, sitePath stri
 	}
 	command := resolveWorkerCommand(sitePath, hostProxyWorkerName, w)
 	fpmUnit := resolveWorkerFPMUnit(siteName, "")
-	changed, err := writeWorkerUnitFile(unitName, label, unitSiteName, sitePath, "", command, restart, w.Schedule, fpmUnit, requiredServiceUnit(sitePath, w), w.Host)
+	changed, err := writeWorkerUnitFile(unitName, label, unitSiteName, sitePath, "", "", command, restart, w.Schedule, fpmUnit, requiredServiceUnit(sitePath, nil, w), w.Host)
 	if err != nil {
 		feedback.Warn("rebinding dev server for %s: %v", siteName, err)
 		return
@@ -479,19 +487,6 @@ func portFromCommand(command string) int {
 	return n
 }
 
-// isNodeProject reports whether dir is a Node project, used to decide whether a
-// host worker's command runs through fnm (Node) or directly (host-proxy sites in
-// Python, Ruby, Go, and other languages). A package.json, .nvmrc, or
-// .node-version all count; none of these exist in a non-Node project.
-func isNodeProject(dir string) bool {
-	for _, f := range []string{"package.json", ".nvmrc", ".node-version"} {
-		if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
-			return true
-		}
-	}
-	return false
-}
-
 // hostToolDirs returns the toolDirs and fallbackDirs present on this machine for
 // every runtime whose manifest sitePath has, absolute ones under root. Host workers
 // run with a fixed PATH, so a toolchain outside it would otherwise not resolve.
@@ -568,7 +563,7 @@ func siteHostPorts(exceptSite string) (ports map[int]bool, exceptPort int) {
 			continue
 		}
 		key := hostProxyPortEnvKey(proxy)
-		wts, _ := gitpkg.ServableWorktrees(s.Path, s.PrimaryDomain())
+		wts, _ := gitpkg.DetectWorktrees(s.Path, s.PrimaryDomain())
 		for _, wt := range wts {
 			if p, _ := strconv.Atoi(envfile.ReadKey(filepath.Join(wt.Path, ".env"), key)); p > 0 {
 				ports[p] = true
@@ -630,8 +625,10 @@ func WorktreeHostPort(siteName string, parentPort int, wtPath, portEnvKey string
 // fields persisted on the registered Site (proxy config is local config, so a
 // worktree checkout usually can't see it).
 func parentProxyConfig(site config.Site) *config.ProxyConfig {
-	if proj, err := config.LoadProjectConfig(site.Path); err == nil && proj.Proxy != nil {
-		return liveProxy(site, proj.Proxy)
+	if proj, err := config.LoadProjectConfig(site.Path); err == nil {
+		if proxy := config.ProjectProxy(site.Path, proj); proxy != nil {
+			return liveProxy(site, proxy)
+		}
 	}
 	if site.HostCommand == "" && site.HostPort == 0 {
 		return nil
@@ -719,7 +716,7 @@ func prepareHostProxyStart(site *config.Site, proxy *config.ProxyConfig) (*worke
 	if !ok {
 		return nil, nil
 	}
-	return prepareWorkerStart(site.Name, site.Path, "", hostProxyWorkerName, w)
+	return prepareWorkerStart(site.Name, site.Path, "", "", hostProxyWorkerName, w)
 }
 
 // gateHostProxyAutostart authorises auto-(re)starting a host-proxy dev command

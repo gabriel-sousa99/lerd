@@ -155,6 +155,7 @@ func workerDisplayName(name string, w config.FrameworkWorker) string {
 func newGeneratedWorkerStartCmd(use, name string, w config.FrameworkWorker) *cobra.Command {
 	flags := config.WorkerTuneFlags(w)
 	values := make(map[string]*string, len(flags))
+	var target *workerTarget
 
 	cmd := &cobra.Command{
 		Use:   use,
@@ -170,7 +171,7 @@ func newGeneratedWorkerStartCmd(use, name string, w config.FrameworkWorker) *cob
 					tuned[f.Name] = *values[f.Name]
 				}
 			}
-			return runWorkerStart(name, tuned)
+			return runWorkerStart(name, *target, tuned)
 		},
 	}
 	for _, f := range flags {
@@ -178,16 +179,19 @@ func newGeneratedWorkerStartCmd(use, name string, w config.FrameworkWorker) *cob
 		cmd.Flags().StringVar(v, f.Name, f.Default, "Value substituted for {"+f.Name+"} in the worker command")
 		values[f.Name] = v
 	}
+	target = addWorkerInstanceFlag(cmd)
 	return cmd
 }
 
 func newGeneratedWorkerStopCmd(use, name string, w config.FrameworkWorker) *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   use,
 		Short: "Stop " + workerDisplayName(name, w) + " for the current site",
 		Args:  cobra.NoArgs,
-		RunE:  func(_ *cobra.Command, _ []string) error { return runWorkerStop(name) },
 	}
+	target := addWorkerInstanceFlag(cmd)
+	cmd.RunE = func(_ *cobra.Command, _ []string) error { return runWorkerStop(name, *target) }
+	return cmd
 }
 
 // newGeneratedWorkerReloadCmd toggles auto-reload mode on or off for a worker
@@ -258,7 +262,7 @@ func parseOnOff(arg string) (bool, error) {
 // runWorkerStart is the one start path behind `lerd worker start <name>` and
 // every generated `<name>:start`. tuned carries the placeholder values the user
 // overrode, empty when none were.
-func runWorkerStart(name string, tuned map[string]string) error {
+func runWorkerStart(name string, target workerTarget, tuned map[string]string) error {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return err
@@ -267,6 +271,12 @@ func runWorkerStart(name string, tuned map[string]string) error {
 	if err != nil {
 		return err
 	}
+	if target.instance != "" && target.main {
+		return fmt.Errorf("-i and --main each name one copy, so take one of them")
+	}
+	if target.one() {
+		return StartInstanceWorker(site, cwd, target.instance, name, tuned)
+	}
 	w, err := frameworkWorkerFrom(fw, name)
 	if err != nil {
 		return err
@@ -274,20 +284,16 @@ func runWorkerStart(name string, tuned map[string]string) error {
 	if err := persistWorkerOptions(cwd, name, w, tuned); err != nil {
 		return err
 	}
-
-	if err := WorkerStartForSite(site.Name, cwd, phpVersion, name, w, true); err != nil {
-		return err
+	if _, wt := config.ParentSiteForWorktreeDir(cwd); !wt {
+		ClearInstanceWorkerStops(site, name)
 	}
-	if !site.Paused {
-		_ = config.SetProjectWorkers(site.Path, CollectDeclaredWorkerNames(site))
-	}
-	return nil
+	return WorkerStartForSite(site.Name, cwd, phpVersion, name, w, true)
 }
 
-// runWorkerStop is the one stop path behind `lerd worker stop <name>` and every
-// generated `<name>:stop`. A worker missing from the definition can still be
-// stopped when its unit is running, so a store change never strands a process.
-func runWorkerStop(name string) error {
+// runWorkerStop is the stop path behind `lerd worker stop` and every `<name>:stop`.
+// A running worker the definition dropped still stops, so a store change never
+// strands a process.
+func runWorkerStop(name string, target workerTarget) error {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return err
@@ -295,6 +301,12 @@ func runWorkerStop(name string) error {
 	site, fw, _, err := resolveSiteAndFramework(cwd)
 	if err != nil {
 		return err
+	}
+	if target.instance != "" && target.main {
+		return fmt.Errorf("-i and --main each name one copy, so take one of them")
+	}
+	if target.one() {
+		return StopInstanceWorker(site, cwd, target.instance, name)
 	}
 	if _, ok := fw.Workers[name]; !ok {
 		if !isServiceActiveOrRestarting(WorkerUnitName(site.Name, cwd, name)) {
@@ -304,9 +316,7 @@ func runWorkerStop(name string) error {
 	if err := WorkerStopForSite(site.Name, cwd, name); err != nil {
 		return err
 	}
-	if !site.Paused {
-		_ = config.SetProjectWorkers(site.Path, CollectDeclaredWorkerNames(site))
-	}
+	recordWorkerStopAt(site, cwd, name)
 	return nil
 }
 

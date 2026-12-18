@@ -75,7 +75,7 @@
   import CopyButton from '$components/CopyButton.svelte';
   import { doctorAgentPrompt } from '$lib/agentPrompt';
   import { loadDoctor, type DoctorCheck, type DoctorReport } from '$stores/doctor';
-  import { loadCommands, launchCommand, runSettled, executeDoctorFix, type Command } from '$stores/commands';
+  import { loadCommands, launchCommand, runSettled, executeDoctorFix, executeRuntimeInstall, type Command } from '$stores/commands';
   import { goToTab } from '$stores/route';
   import { pendingEnvDuplicates } from '$stores/modals';
   import { activeWorktreeDomain, type Site } from '$stores/sites';
@@ -85,11 +85,13 @@
     open: boolean;
     site: Site;
     branch?: string;
+    // The picked instance, whose checks and fixes run as it; empty is the main.
+    instance?: string;
     onclose: () => void;
   }
-  let { open, site, branch = '', onclose }: Props = $props();
+  let { open, site, branch = '', instance = '', onclose }: Props = $props();
 
-  const activeDomain = $derived(activeWorktreeDomain(site, branch));
+  const activeDomain = $derived(activeWorktreeDomain(site, branch, instance));
 
   let report = $state<DoctorReport | null>(null);
   let commands = $state<Command[]>([]);
@@ -105,10 +107,11 @@
     error = '';
     const domain = site.domain;
     const b = branch;
+    const inst = instance;
     // A run superseded by a newer one (the modal reopened mid-run) must not write
     // into the newer one's report, even for the same site and branch.
     const id = ++runId;
-    const current = () => id === runId && site.domain === domain && branch === b;
+    const current = () => id === runId && site.domain === domain && branch === b && instance === inst;
     // Rows are drawn as each check lands; the final report then replaces them
     // with the backend's own order and counts.
     report = { checks: [], failures: 0, warnings: 0 };
@@ -121,7 +124,7 @@
       };
     };
     try {
-      const [r, cmds] = await Promise.all([loadDoctor(domain, b, onCheck), loadCommands(domain, b)]);
+      const [r, cmds] = await Promise.all([loadDoctor(domain, b, onCheck, inst), loadCommands(domain, b)]);
       if (!current()) return;
       report = r;
       commands = cmds;
@@ -164,6 +167,13 @@
     worker_env_set: 'Set the .env value and start the worker'
   };
 
+  // A missing build tool the doctor can install itself; the key ends in its slug.
+  const BUILD_TOOL_INSTALL = 'build_tool_install_';
+  // A runtime the site's dev server needs and the host lacks, installed with mise.
+  const RUNTIME_INSTALL = 'runtime_install_';
+  // An installed tool the project does not use, turned on in the user-wide file.
+  const BUILD_TOOL_SNIPPET = 'build_tool_snippet_';
+
   async function runFix(check: DoctorCheck) {
     if (!check.fix || fixing) return;
     // Duplicate keys are resolved by the user, not by lerd: only the project
@@ -179,13 +189,19 @@
       // Both paths drive the global CommandRunModal so the user sees streamed
       // output; once the run finishes we re-check.
       if (check.fix in DOCTOR_FIX) {
-        await executeDoctorFix(site.domain, check.fix, DOCTOR_FIX[check.fix], branch);
+        await executeDoctorFix(site.domain, check.fix, DOCTOR_FIX[check.fix], branch, instance);
+      } else if (check.fix.startsWith(BUILD_TOOL_SNIPPET)) {
+        await executeDoctorFix(site.domain, check.fix, `Turn on ${check.label ?? check.name} for every project`, branch, instance);
+      } else if (check.fix.startsWith(RUNTIME_INSTALL)) {
+        await executeRuntimeInstall(check.fix.slice(RUNTIME_INSTALL.length), `Install ${check.label ?? check.name}`);
+      } else if (check.fix.startsWith(BUILD_TOOL_INSTALL)) {
+        await executeDoctorFix(site.domain, check.fix, `Install ${check.label ?? check.name}`, branch, instance);
       } else {
         const cmd = commands.find((c) => c.name === check.fix);
         if (!cmd) return;
         // Launched, not executed: a fix naming a confirm: true command must
         // still prompt, and runSettled waits out that prompt before re-checking.
-        launchCommand(site.domain, cmd, { branch });
+        launchCommand(site.domain, cmd, { branch, instance });
         await runSettled();
       }
       await reload();
@@ -242,6 +258,9 @@
     Boolean(check.fix) &&
     (check.fix === ENV_DUPLICATES_FIX ||
       check.fix! in DOCTOR_FIX ||
+      check.fix!.startsWith(BUILD_TOOL_INSTALL) ||
+      check.fix!.startsWith(RUNTIME_INSTALL) ||
+      check.fix!.startsWith(BUILD_TOOL_SNIPPET) ||
       commands.some((c) => c.name === check.fix));
 
   // Env drift has no automated fix; offer a pencil that jumps to the Env tab so
@@ -368,7 +387,7 @@
             <div class="min-w-0 flex-1">
               <span class="text-sm font-medium text-gray-900 dark:text-white">{checkTitle(check)}</span>
               {#if check.detail}
-                <p class="mt-0.5 text-[11px] leading-snug text-gray-500 dark:text-gray-400 break-words">{check.detail}</p>
+                <p class="mt-0.5 text-[11px] leading-snug text-gray-500 dark:text-gray-400 break-words whitespace-pre-line">{check.detail}</p>
               {/if}
             </div>
             {#if canFix(check)}

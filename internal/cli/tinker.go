@@ -18,6 +18,7 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/envpass"
 	"github.com/gabriel-sousa99/lerd/internal/execguard"
 	"github.com/gabriel-sousa99/lerd/internal/nativephp"
+	phpDet "github.com/gabriel-sousa99/lerd/internal/php"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 )
 
@@ -72,10 +73,14 @@ type TinkerResult struct {
 // env vars so the debug bridge tags `dump()` / `dd()` events with the same
 // identifiers FPM requests use (otherwise tinker dumps land under the
 // worktree's directory basename rather than the parent site).
-func RunTinker(ctx context.Context, sitePath, siteName, branch, code string) (TinkerResult, error) {
+func RunTinker(ctx context.Context, sitePath, siteName, branch, instance, code string) (TinkerResult, error) {
 	res := TinkerResult{}
 	if strings.TrimSpace(code) == "" {
 		return res, fmt.Errorf("code is empty")
+	}
+	instanceEnv, err := phpDet.InstanceEnv(sitePath, instance, "", nil)
+	if err != nil {
+		return res, err
 	}
 
 	version, err := phpVersionForDir(sitePath)
@@ -122,6 +127,9 @@ func RunTinker(ctx context.Context, sitePath, siteName, branch, code string) (Ti
 	}
 	if branch != "" {
 		envArgs = append(envArgs, "--env", "LERD_BRANCH="+branch)
+	}
+	for _, e := range instanceEnv {
+		envArgs = append(envArgs, "--env", e)
 	}
 
 	var argv []string
@@ -171,6 +179,11 @@ func RunTinker(ctx context.Context, sitePath, siteName, branch, code string) (Ti
 	res.DurationMs = time.Since(start).Milliseconds()
 	res.Stdout = cleanTinkerOutput(stdout.String())
 	res.Stderr = cleanTinkerOutput(stderr.String())
+	if _, native := nativeRuntimeVersion(sitePath); !native {
+		if w := phpDet.ImageNodeWarning(sitePath); w != "" {
+			res.Stderr = strings.TrimSuffix(w+"\n"+res.Stderr, "\n")
+		}
+	}
 
 	if exit, ok := runErr.(*exec.ExitError); ok {
 		res.ExitCode = exit.ExitCode()
@@ -201,7 +214,7 @@ func tinkerEnvArgs(sitePath, home, composerHome string) []string {
 	return []string{
 		"--env", "HOME=" + home,
 		"--env", "COMPOSER_HOME=" + composerHome,
-		"--env", "PATH=" + withContainerNode(sitePath, projectVendorBin+":"+podman.ContainerPath+":"+composerBin),
+		"--env", "PATH=" + phpDet.WithContainerNode(sitePath, projectVendorBin+":"+podman.ContainerPath+":"+composerBin),
 		"--env", "NO_COLOR=1",
 		"--env", "TERM=dumb",
 		"--env", "PSYSH_TRUST_PROJECT=1",
@@ -581,7 +594,7 @@ func tinkerCmd(ctx context.Context, sitePath, version string, argv, envArgs []st
 		return podman.CmdContext(ctx, argv...)
 	}
 	_ = ensureXdebugIni(nv)
-	_ = nativephp.WriteOverrides(nv)
+	_, _ = nativephp.WriteOverrides(nv)
 
 	phpArgs := phpArgsFromExecArgv(argv)
 	cmd := exec.CommandContext(ctx, binary, phpArgs...)

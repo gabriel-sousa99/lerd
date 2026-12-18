@@ -325,8 +325,12 @@ func RegenerateHostWorkersForSite(s config.Site) {
 	// host worker too but have no framework, so handle them directly — they
 	// are exactly the npm-on-host commands that should switch to bun.
 	if s.IsHostProxy() {
-		if proj.Proxy != nil {
-			if w, ok := hostProxyWorker(liveProxy(s, proj.Proxy)); ok {
+		// A suspended dev server stays down, as the framework workers below do.
+		if containsString(s.IdleSuspendedWorkers, hostProxyWorkerName) {
+			return
+		}
+		if proxy := config.ProjectProxy(s.Path, proj); proxy != nil {
+			if w, ok := hostProxyWorker(liveProxy(s, proxy)); ok {
 				regenerateWorkerUnit(s.Name, s.Path, "", hostProxyWorkerName, w, hostProxyWorkerUnit(s.Name))
 			}
 		}
@@ -357,7 +361,7 @@ func RegenerateHostWorkersForSite(s config.Site) {
 		if containsString(s.IdleSuspendedWorkers, w) {
 			continue
 		}
-		regenerateWorkerUnit(s.Name, s.Path, phpVersion, w, wDef, "lerd-"+w+"-"+s.Name)
+		regenerateWorkerUnit(s.Name, s.Path, phpVersion, w, wDef, config.WorkerUnit(w, s.Name, ""))
 	}
 	// A site's git worktrees run their own per-worktree host workers (e.g. Vite)
 	// under suffixed units; regenerate those too so a runtime toggle reaches a
@@ -385,7 +389,7 @@ func regenerateWorktreeHostWorkers(site *config.Site, fw *config.Framework, phpV
 			if !ok {
 				continue
 			}
-			regenerateWorkerUnit(site.Name, wt.Path, phpVersion, name, wDef, "lerd-"+name+"-"+site.Name+"-"+wtBase)
+			regenerateWorkerUnit(site.Name, wt.Path, phpVersion, name, wDef, config.WorkerUnit(name, site.Name, wtBase))
 		}
 	}
 }

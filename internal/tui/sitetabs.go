@@ -9,6 +9,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/gabriel-sousa99/lerd/internal/config"
 	lerddumps "github.com/gabriel-sousa99/lerd/internal/dumps"
 	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/serviceops"
@@ -233,16 +234,12 @@ func (m *Model) openInBrowserCmd() tea.Cmd {
 		if site == nil {
 			return nil
 		}
-		domain := site.PrimaryDomain()
-		if domain == "" {
+		if site.PrimaryDomain() == "" {
 			m.setStatus("no domain to open for "+site.Name, 3*time.Second)
 			return nil
 		}
-		scheme := "http"
-		if site.Secured {
-			scheme = "https"
-		}
-		return m.openURL(scheme + "://" + domain)
+		domain := m.siteURLDomain(site)
+		return m.openURL(config.SiteURL(domain, site.Secured))
 	}
 	return nil
 }

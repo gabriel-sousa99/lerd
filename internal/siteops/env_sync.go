@@ -29,8 +29,8 @@ func SyncEnvIfPrimaryChanged(site *config.Site, oldPrimary string) error {
 	}
 	var firstErr error
 	for _, wt := range worktrees {
-		newWTDomain := wt.Branch + "." + newPrimary
-		if err := config.SyncSiteURL(wt.Path, newWTDomain, site.Secured); err != nil && firstErr == nil {
+		newWTDomain := wt.Label + "." + newPrimary
+		if err := gitpkg.SyncWorktreeURL(site.Path, wt.Path, newWTDomain, site.Secured); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

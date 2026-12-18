@@ -1,3 +1,8 @@
+---
+title: "Dump viewer for PHP dump() and dd() calls"
+description: "Laravel dump() and dd() output that gets lost in a queue job or XHR response shows up in Lerd's dump viewer. Works for any PHP site served by PHP-FPM."
+---
+
 # Dump viewer
 
 `dump()` and `dd()` are the fastest way to inspect a value in PHP, but the output gets lost the moment it ships through Blade, a queue worker, or an XHR response. lerd's dump viewer captures every `dump()` / `dd()` call and streams it to the dashboard, the System sidebar, the TUI, and the MCP tools, so the value is always one click away even when the response itself isn't readable.
@@ -72,6 +77,8 @@ Each event is one line of JSON. A PHP worker writes its events down one connecti
 `src` is the first frame that is not code the project installed, so it points at the line a developer wrote rather than the layer that happened to run it. Anything under a directory Composer installed a package into is skipped, read from the project's own `vendor/composer/installed.php`, which covers a framework whose core lives outside `vendor/`: Drupal core installs at `web/core`, so without that the source of every query was Drupal's PDO wrapper and never the module doing the querying. A request with no project code in the stack at all, a page served entirely by framework internals, keeps the first frame it found, since there is nothing better to name.
 
 `ctx.branch` is set when the dump came from a worktree, so a request to `feat-a.acme.test` carries `branch: "feat-a"` alongside the parent `site: "acme"`. It is plumbed end-to-end via the `LERD_SITE` and `LERD_BRANCH` fastcgi params on the worktree vhost. Because every worktree shares the parent's `site`, the branch is what separates a worktree's events from the parent's: request grouping keys on it (a worktree request never merges into the parent's group), every group is labelled `[site@branch]` in the dashboard and the TUI, the CLI tail prints `site@branch` in each event header, and the search box matches the branch name. To isolate a single worktree, filter by branch: `lerd dump tail --branch feat-a`, the `branch` query param on `/api/dumps`, or the `branch` argument to the `dumps_recent` MCP tool. Parent-site requests leave the field empty and render as plain `[site]`. Inside a site's own Debug tab the site name is dropped and only `[branch]` is shown, unlinked, since you are already on that site.
+
+`ctx.instance` is set when the dump came from one [instance](../usage/instances.md) of an app, from the `LERD_INSTANCE` that nginx passes on the instance's vhost. Request grouping keys on it beside the branch, so two instances' requests on one pool worker never merge, and the search box matches it.
 
 `ctx.test` is set to `true` on every event captured inside a PHPUnit or Pest run, and omitted otherwise. The signal is PHPUnit's own `PHPUNIT_COMPOSER_INSTALL` bootstrap constant, so it holds for any framework and any test runner built on PHPUnit, and it is a separate field rather than a third `ctx.type` because a feature test that simulates a request is still meaningfully a web or CLI context. A suite fires hundreds of requests and would push every genuine dump out of the buffer, so lerd **does not record tagged events by default**: the receiver drops them before they reach the buffer. Dumping inside a failing test is still one step away: tick **Show test runs** in any lens toolbar and rerun the test. Unticking it removes the test events already buffered, and the setting is saved in the global config so it holds across restarts.
 

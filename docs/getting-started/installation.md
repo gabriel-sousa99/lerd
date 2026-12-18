@@ -46,7 +46,7 @@ The installer will:
 - Automatically run `lerd install` to complete environment setup
 
 ::: info Setup asks for sudo once, up front
-Everything `lerd install` needs root for happens in one step at the very start, before any downloading or container work: the unprivileged-port sysctl so nginx can bind 80 and 443, systemd linger so your containers survive logout, and a passwordless sudoers rule for the DNS resolver operations. It runs as `sudo lerd bootstrap --system`, the same command the apt package runs as root, so both routes apply identical settings. The mkcert CA is trusted in the system store the same way once it has been generated.
+Everything `lerd install` needs root for happens in one step at the very start, before any downloading or container work: the unprivileged-port sysctl so nginx can bind 80 and 443, systemd linger so your containers survive logout, and a passwordless sudoers rule for the DNS resolver operations. It runs as `sudo lerd bootstrap --system`, the same command the apt package runs as root, so both routes apply identical settings. With `nginx.http_port` and `nginx.https_port` both at 1024 or above in `config.yaml`, `lerd install` leaves the port sysctl alone, since Podman can publish those ports without it. The mkcert CA is trusted in the system store the same way once it has been generated.
 
 Reinstalling for an update or a test reuses what is already in place and does not ask again, and if a step cannot run through `sudo` it falls back to prompting for each one separately. Uninstalling takes the sudoers rule and the CA back out, so both last exactly as long as lerd does, including a rule a package's `lerd bootstrap --system` wrote.
 :::
@@ -60,16 +60,26 @@ On Omarchy a fresh install also turns the system tray off (`lerd tray off`) and 
 1. Check that the host ports lerd binds first (HTTP 80, HTTPS 443, DNS 5300) are free
 2. Create XDG config and data directories
 3. Create the `lerd` Podman network
-4. Download static binaries: Composer and mise
+4. Download static binaries: Composer, mise and the Laravel CLI
 5. Generate the local CA and trust it in your system and browser stores
 6. Write and start the `lerd-dns` and `lerd-nginx` Podman Quadlet containers
 7. Enable the `lerd-watcher` background service (auto-discovers new projects)
 8. Add `~/.local/share/lerd/bin` to your shell's `PATH`
 
-The downloaded tools are pinned to explicit versions, so a fresh install always gets the same Composer and mise regardless of what upstream shipped that day. The pins live in a small manifest published in the lerd repository: the binary fetches it before downloading and falls back to its embedded copy when offline, so a broken pin can be fixed for every install without waiting for a release. Downloads retry transient network and server errors with a short backoff, and a stalled transfer is cancelled and retried instead of hanging, so a momentary CDN hiccup doesn't abort the install. Already-installed tools are never touched by an upgrade; `lerd status` shows their versions and `lerd tools:update` brings them to the current pins when you want that. That includes the mise lerd installs as the Node manager when the host has none; a mise you installed yourself stays yours, and lerd never lists or replaces it.
+The downloaded tools are pinned to explicit versions, so a fresh install always gets the same Composer, mise and Laravel CLI regardless of what upstream shipped that day. The pins live in a small manifest published in the lerd repository: the binary fetches it before downloading and falls back to its embedded copy when offline, so a broken pin can be fixed for every install without waiting for a release. Downloads retry transient network and server errors with a short backoff, and a stalled transfer is cancelled and retried instead of hanging, so a momentary CDN hiccup doesn't abort the install. Already-installed tools are never touched by an upgrade; `lerd status` shows their versions and `lerd tools:update` brings them to the current pins when you want that. That includes the mise lerd installs as the Node manager when the host has none; a mise you installed yourself stays yours, and lerd never lists or replaces it.
 
 ::: info Running alongside Laravel Herd or another local stack
-If another tool is already serving sites on ports 80/443 (Laravel Herd, a system nginx/Apache) or holding the DNS port, install prints a warning naming each busy port and how to find the process. Install still continues, so stop the other stack to free the ports first, otherwise `lerd-nginx` and `lerd-dns` will fail to start. When `lerd-nginx` cannot start, install finishes the rest of its setup and then exits with an error naming the busy port, instead of reporting a complete installation; free the port and run `lerd install` again.
+If another tool is already serving sites on ports 80/443 (Laravel Herd, a system nginx/Apache) or holding the DNS port, install prints a warning naming each busy port and how to find the process.
+
+On a first install it then offers to serve your sites on high ports instead, 18080 and 18443 when they are free. Say yes and both tools run side by side, with your sites at `https://myapp.test:18443`. To choose the ports yourself, or to install from a script, pass them:
+
+```bash
+curl -fsSL https://lerd.sh/install.sh | bash -s -- --http-port 18080 --https-port 18443
+# or, with the lerd binary already there
+lerd install --http-port 18080 --https-port 18443
+```
+
+The options are for a first install. Once lerd is installed, `lerd nginx:ports` changes them, and moves your sites along. Press Enter at the question to keep 80 and 443. Install then continues, so stop the other stack to free the ports, otherwise `lerd-nginx` and `lerd-dns` will fail to start. When `lerd-nginx` cannot start, install finishes the rest of its setup and then exits with an error naming the busy port, instead of reporting a complete installation; free the port and run `lerd install` again.
 
 On macOS, Lerd also takes over `.test` by replacing `/etc/resolver/test`, so Herd's or Valet's sites stop resolving. It warns you, saves their file and puts it back on `lerd uninstall` or `lerd dns:disable`. Linking a project updates its `.env` for Lerd's services and saves the original as [`.env.before_lerd`](/features/env-setup#automatic-backup).
 :::
@@ -273,7 +283,7 @@ The same installer powers Linux and macOS. On macOS it will:
 - Check for the `podman` CLI and offer to `brew install podman` if it's missing
 - Download the latest `darwin` binary for your architecture (amd64 / arm64)
 - Install it to `~/.local/bin/lerd` and add that directory to your `PATH`
-- Ask, on a first install, whether PHP should run in containers (the default) or natively on your Mac, and switch to native after `lerd install` when you choose it (see [PHP runtime](#php-runtime))
+- Ask, on a first install, whether PHP should run natively on your Mac (the default) or in containers, and switch to native after `lerd install` when you choose it (see [PHP runtime](#php-runtime))
 - Automatically run `lerd install`, which starts Podman Machine, the local CA, DNS, and nginx
 - Put a **Lerd** app in `~/Applications` (see [Lerd in the app list](#lerd-in-the-app-list))
 
@@ -281,7 +291,7 @@ Trusting the local CA writes it into the system keychain, which needs root, so `
 
 ### PHP runtime
 
-The installer asks one more question on a first macOS install: whether PHP runs in containers inside the Podman VM, or natively on your Mac. Containers are the default. Native skips the VM's file sharing, which every file PHP reads otherwise crosses, and is markedly faster under load; it needs PHP 8.1 or newer. Choosing it runs `lerd php:runtime native` once `lerd install` has finished, the same switch the dashboard's System, Runtime card makes, so nothing else about the install changes. If the switch fails the install still completes on containers and prints the command to retry. Re-running the installer never asks again, and `lerd php:runtime` changes it any time.
+The installer asks one more question on a first macOS install: whether PHP runs natively on your Mac, or in containers inside the Podman VM. Native is the default answer. Native skips the VM's file sharing, which every file PHP reads otherwise crosses, and is markedly faster under load; it needs PHP 8.1 or newer. Choosing it runs `lerd php:runtime native` once `lerd install` has finished, the same switch the dashboard's System, Runtime card makes, and creates the Podman VM at 2 GB, since under native PHP it only runs services. If the switch fails the install still completes on containers and prints the command to retry. Choosing containers on an 8 GB Mac warns that the 2 GB VM it gets will run short once workers and services are running. An install with no terminal to answer, such as a script, and `brew install lerd` followed by `lerd install`, ask nothing and stay on containers. Re-running the installer never asks again, and `lerd php:runtime` changes it any time.
 
 ::: info Homebrew is only used for Podman
 The installer itself doesn't require Homebrew. It's used only to install the `podman` dependency when it isn't already present, so you can also install Podman by any other means beforehand.
@@ -380,4 +390,6 @@ flatpak install --user https://lerd.sh/lerd.flatpakref
 The desktop app is upstream's and this fork does not rebuild it. That is fine: it is a window around the dashboard your local `lerd-ui` already serves, so it works against this fork unchanged. Only the `lerd` binary itself needs to be the Oracle Edition.
 :::
 
-Update it with `flatpak update`. Once it is installed, `lerd dashboard` and the tray's **Open Dashboard** open the app instead of a browser tab, and clicking a native notification opens it through its `lerd://` scheme. The one-line installer also offers to set it up for you on Linux.
+Update it with `flatpak update`, or let your software centre do it. Once it is installed, `lerd dashboard` and the tray's **Open Dashboard** open the app instead of a browser tab, and clicking a native notification opens it through its `lerd://` scheme. On a fresh Linux install with Flatpak available, the one-line installer offers to install it for you.
+
+`lerd install` asks the same question when the app is missing, so an install that never went through the one-line installer, such as `brew install lerd`, is offered it too. On macOS it does the same signature check and copy the one-line installer does, and on Linux it needs Flatpak and is never asked under WSL. It asks nothing when the one-line installer already asked during the same run, on an `--unattended` install, or with no terminal to answer. A no is remembered, so `lerd install` and `lerd update` stop asking.

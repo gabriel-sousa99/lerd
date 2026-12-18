@@ -160,6 +160,10 @@ type Site struct {
 	// quiet. Each worktree idles on its own timer, independent of the main site
 	// and of the other worktrees, so its suspended set is tracked separately.
 	WorktreeIdleSuspended map[string][]string `yaml:"worktree_idle_suspended,omitempty"`
+
+	// PausedWorktreeWorkers records, per worktree unit-slug base, the workers a
+	// pause stopped there, for unpause to restart alongside PausedWorkers.
+	PausedWorktreeWorkers map[string][]string `yaml:"paused_worktree_workers,omitempty"`
 }
 
 // IsGroupMain returns true when the site owns a group's base domain: it has a
@@ -215,6 +219,16 @@ func (s *Site) IsHostProxy() bool {
 	return s.HostPort > 0
 }
 
+// WiredOverLoopback reports whether lerd env's record ties the site to the
+// service: only on 127.0.0.1, where the env cannot name the container, and
+// never once declined; a container site is matched by its env alone.
+func (s *Site) WiredOverLoopback(name string) bool {
+	if !slices.Contains(s.WiredServices, name) || slices.Contains(s.DeclinedServices, name) {
+		return false
+	}
+	return s.IsHostProxy() || s.IsNative()
+}
+
 // ServesWorkerSubdomains reports whether the site's own vhost is the FPM one,
 // the only shape that serves workers on their own subdomain.
 func (s *Site) ServesWorkerSubdomains() bool {
@@ -245,11 +259,44 @@ func IsBuiltinWorker(name string) bool {
 	return name == StripeWorkerName || name == HostProxyWorkerName
 }
 
+// WorkerUnit names the unit a site's worker runs as, lerd-<worker>-<site>, with
+// the slug of a worktree's checkout directory after it for a worktree's worker.
+func WorkerUnit(worker, site, worktree string) string {
+	unit := "lerd-" + worker + "-" + site
+	if worktree == "" {
+		return unit
+	}
+	return unit + "-" + WorktreeUnitSlug(worktree)
+}
+
+// InstanceWorkerUnit names the unit an instance's worker runs as,
+// lerd-<worker>-<site>-<instance>.
+func InstanceWorkerUnit(worker, site, instance string) string {
+	return WorkerUnit(worker, site, "") + "-" + instance
+}
+
+// WorktreeInstanceWorkerUnit names the unit an instance's worker runs as in a
+// worktree, lerd-<worker>-<site>-<instance>-<slug>, the slug last as WorkerUnit puts it.
+func WorktreeInstanceWorkerUnit(worker, site, instance, worktree string) string {
+	return InstanceWorkerUnit(worker, site, instance) + "-" + WorktreeUnitSlug(worktree)
+}
+
+// SplitInstanceWorkerUnit reads a unit name without its "lerd-" back into the
+// worker and instance InstanceWorkerUnit built it from, for one of instances.
+func SplitInstanceWorkerUnit(body, site string, instances []string) (worker, instance string, ok bool) {
+	for _, inst := range instances {
+		if w, found := strings.CutSuffix(body, "-"+site+"-"+inst); found && w != "" {
+			return w, inst, true
+		}
+	}
+	return "", "", false
+}
+
 // HostProxyWorkerUnit returns the worker unit name for a host-proxy site's dev
 // server (lerd-app-<site>). Single source of truth for the cli (which starts
 // and stops it) and siteinfo (which reports its health).
 func HostProxyWorkerUnit(siteName string) string {
-	return "lerd-" + HostProxyWorkerName + "-" + siteName
+	return WorkerUnit(HostProxyWorkerName, siteName, "")
 }
 
 // PrimaryDomain returns the first (primary) domain for the site.
@@ -319,6 +366,7 @@ type siteYAML struct {
 	GroupSharedDB         bool                `yaml:"group_shared_db,omitempty"`
 	IdleSuspendedWorkers  []string            `yaml:"idle_suspended_workers,omitempty"`
 	WorktreeIdleSuspended map[string][]string `yaml:"worktree_idle_suspended,omitempty"`
+	PausedWorktreeWorkers map[string][]string `yaml:"paused_worktree_workers,omitempty"`
 }
 
 func (s Site) toYAML() siteYAML {
@@ -368,6 +416,7 @@ func (s Site) toYAML() siteYAML {
 		GroupSharedDB:         s.GroupSharedDB,
 		IdleSuspendedWorkers:  s.IdleSuspendedWorkers,
 		WorktreeIdleSuspended: s.WorktreeIdleSuspended,
+		PausedWorktreeWorkers: s.PausedWorktreeWorkers,
 	}
 }
 
@@ -422,6 +471,7 @@ func (sy siteYAML) toSite() Site {
 		GroupSharedDB:         sy.GroupSharedDB,
 		IdleSuspendedWorkers:  sy.IdleSuspendedWorkers,
 		WorktreeIdleSuspended: sy.WorktreeIdleSuspended,
+		PausedWorktreeWorkers: sy.PausedWorktreeWorkers,
 	}
 }
 
@@ -554,12 +604,8 @@ func cloneSiteRegistry(in *SiteRegistry) *SiteRegistry {
 		if s.BrowserLogs != nil {
 			cp.BrowserLogs = s.BrowserLogs.clone()
 		}
-		if s.WorktreeIdleSuspended != nil {
-			cp.WorktreeIdleSuspended = make(map[string][]string, len(s.WorktreeIdleSuspended))
-			for k, v := range s.WorktreeIdleSuspended {
-				cp.WorktreeIdleSuspended[k] = append([]string(nil), v...)
-			}
-		}
+		cp.WorktreeIdleSuspended = cloneWorkerMap(s.WorktreeIdleSuspended)
+		cp.PausedWorktreeWorkers = cloneWorkerMap(s.PausedWorktreeWorkers)
 		if s.WorktreePublicPorts != nil {
 			cp.WorktreePublicPorts = make(map[string]int, len(s.WorktreePublicPorts))
 			for k, v := range s.WorktreePublicPorts {
@@ -627,12 +673,21 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	return nil
 }
 
-// domainForbidden are the characters a domain may never carry. The nginx set
-// (a directive ends at `;`, blocks open and close on braces, `#` comments the
-// rest of the line) plus whitespace and the separators that would make one
-// domain read as several, or as a path when it names a vhost file, plus the
-// quotes that would close a string literal in any file a domain is written into.
-const domainForbidden = "{};#\n\r\x00 \t/\\'\""
+// domainForbidden are the characters a domain may never carry: what nginx, a
+// path or a quoted string gives a meaning to, as a domain is written into files,
+// and what the shell does, as framework commands expand {{domain}} for sh -c.
+const domainForbidden = "{};#\n\r\x00 \t/\\'\"$`()|&<>"
+
+// StripDomainForbidden drops the characters AddSite refuses in a domain, for a
+// name lerd derives from a folder rather than one the user typed.
+func StripDomainForbidden(name string) string {
+	return strings.Map(func(r rune) rune {
+		if strings.ContainsRune(domainForbidden, r) {
+			return -1
+		}
+		return r
+	}, name)
+}
 
 // AddSite appends or updates a site in the registry.
 func AddSite(site Site) error {
@@ -868,10 +923,117 @@ func SetSitePaused(name string, paused bool, workers []string) error {
 		if reg.Sites[i].Name == name {
 			reg.Sites[i].Paused = paused
 			reg.Sites[i].PausedWorkers = workers
+			if !paused {
+				reg.Sites[i].PausedWorktreeWorkers = nil
+			}
+			if paused {
+				// The pause takes over workers idle-suspend put to sleep, otherwise
+				// turning idle off would wake them on a paused site.
+				takeIdleIntoPause(&reg.Sites[i])
+			}
 			return SaveSites(reg)
 		}
 	}
 	return fmt.Errorf("site %q not found", name)
+}
+
+// HandIdleWorkersToPause moves a paused site's idle sleep lists into its paused
+// workers, for lists an older lerd left behind when it paused the site. A site
+// that is not paused is left alone.
+func HandIdleWorkersToPause(name string) error {
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
+	if err != nil {
+		return err
+	}
+	for i := range reg.Sites {
+		if reg.Sites[i].Name == name {
+			if !reg.Sites[i].Paused {
+				return nil
+			}
+			takeIdleIntoPause(&reg.Sites[i])
+			return SaveSites(reg)
+		}
+	}
+	return fmt.Errorf("site %q not found", name)
+}
+
+// AddPausedWorkers adds workers to what unpause restarts on a paused site: the
+// main checkout's when wtBase is empty, else that worktree's. A site that is not
+// paused is left alone.
+func AddPausedWorkers(name, wtBase string, workers []string) error {
+	unlock, err := lockSites()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := loadSitesFresh()
+	if err != nil {
+		return err
+	}
+	for i := range reg.Sites {
+		if reg.Sites[i].Name == name {
+			if !reg.Sites[i].Paused {
+				return nil
+			}
+			if wtBase == "" {
+				addPausedWorkers(&reg.Sites[i], workers)
+			} else {
+				addPausedWorktreeWorkers(&reg.Sites[i], wtBase, workers)
+			}
+			return SaveSites(reg)
+		}
+	}
+	return fmt.Errorf("site %q not found", name)
+}
+
+func addPausedWorkers(s *Site, workers []string) {
+	s.PausedWorkers = appendMissing(s.PausedWorkers, workers)
+}
+
+func addPausedWorktreeWorkers(s *Site, wtBase string, workers []string) {
+	if len(workers) == 0 {
+		return
+	}
+	if s.PausedWorktreeWorkers == nil {
+		s.PausedWorktreeWorkers = map[string][]string{}
+	}
+	s.PausedWorktreeWorkers[wtBase] = appendMissing(s.PausedWorktreeWorkers[wtBase], workers)
+}
+
+func appendMissing(list, add []string) []string {
+	for _, w := range add {
+		if !slices.Contains(list, w) {
+			list = append(list, w)
+		}
+	}
+	return list
+}
+
+func cloneWorkerMap(m map[string][]string) map[string][]string {
+	if m == nil {
+		return nil
+	}
+	cp := make(map[string][]string, len(m))
+	for k, v := range m {
+		cp[k] = append([]string(nil), v...)
+	}
+	return cp
+}
+
+// takeIdleIntoPause moves every sleep list, the main checkout's and each
+// worktree's, into what unpause restarts.
+func takeIdleIntoPause(s *Site) {
+	addPausedWorkers(s, s.IdleSuspendedWorkers)
+	for wtBase, workers := range s.WorktreeIdleSuspended {
+		addPausedWorktreeWorkers(s, wtBase, workers)
+	}
+	s.IdleSuspendedWorkers = nil
+	s.WorktreeIdleSuspended = nil
 }
 
 // SetSitePinned atomically updates just a site's idle-suspend pin flag. Like

@@ -27,7 +27,7 @@ func TestWriteHostWorkerUnitFile_useFnmExec(t *testing.T) {
 
 	changed, err := writeWorkerUnitFile(
 		"lerd-vite-mysite", "Vite", "mysite",
-		sitePath, "8.4", "npm run dev",
+		sitePath, "", "8.4", "npm run dev",
 		"on-failure", "", "lerd-php84-fpm", "", true,
 	)
 	if err != nil {
@@ -77,6 +77,10 @@ func TestWriteHostWorkerUnitFile_useFnmExec(t *testing.T) {
 	if !strings.Contains(unit, "Wants=lerd-php84-fpm.service") {
 		t.Errorf("host worker must pull up the FPM unit at boot; got:\n%s", unit)
 	}
+	// What the worker's shims start in the container is found by this tag.
+	if !strings.Contains(unit, "Environment=LERD_WORKER=lerd-vite-mysite\n") {
+		t.Errorf("host worker must tag its processes with its unit; got:\n%s", unit)
+	}
 }
 
 // A bun project (bun.lockb present, bun installed at ~/.bun/bin) must run its
@@ -102,7 +106,7 @@ func TestWriteHostWorkerUnitFile_useBun(t *testing.T) {
 
 	if _, err := writeWorkerUnitFile(
 		"lerd-vite-bunsite", "Vite", "bunsite",
-		sitePath, "8.4", "npm run dev",
+		sitePath, "", "8.4", "npm run dev",
 		"on-failure", "", "lerd-php84-fpm", "", true,
 	); err != nil {
 		t.Fatalf("writeWorkerUnitFile (host): %v", err)
@@ -155,7 +159,7 @@ func TestWriteHostWorkerUnitFile_bunFallbackWhenNodeUnmanaged(t *testing.T) {
 
 	if _, err := writeWorkerUnitFile(
 		"lerd-vite-npmsite", "Vite", "npmsite",
-		sitePath, "8.4", "npm run dev",
+		sitePath, "", "8.4", "npm run dev",
 		"on-failure", "", "lerd-php84-fpm", "", true,
 	); err != nil {
 		t.Fatalf("writeWorkerUnitFile (host): %v", err)
@@ -203,7 +207,7 @@ func TestWriteHostWorkerUnitFile_unmanagedNodeBakesResolvedDir(t *testing.T) {
 
 	if _, err := writeWorkerUnitFile(
 		"lerd-vite-sysnode", "Vite", "sysnode",
-		sitePath, "8.4", "npm run dev",
+		sitePath, "", "8.4", "npm run dev",
 		"on-failure", "", "lerd-php84-fpm", "", true,
 	); err != nil {
 		t.Fatalf("writeWorkerUnitFile (host): %v", err)
@@ -242,7 +246,7 @@ func TestWriteHostWorkerUnitFile_rustAddsCargoBin(t *testing.T) {
 
 	if _, err := writeWorkerUnitFile(
 		"lerd-app-rusty", "App", "rusty",
-		sitePath, "", "cargo run",
+		sitePath, "", "", "cargo run",
 		"always", "", "", "", true,
 	); err != nil {
 		t.Fatalf("writeWorkerUnitFile (host): %v", err)
@@ -273,7 +277,7 @@ func TestWriteHostWorkerUnitFile_toolDirsFollowLerdShims(t *testing.T) {
 
 	if _, err := writeWorkerUnitFile(
 		"lerd-app-mixed", "App", "mixed",
-		sitePath, "", "go run .",
+		sitePath, "", "", "go run .",
 		"always", "", "", "", true,
 	); err != nil {
 		t.Fatalf("writeWorkerUnitFile (host): %v", err)
@@ -315,7 +319,7 @@ func TestWriteHostWorkerUnitFile_unmanagedNoNodeHoldsBack(t *testing.T) {
 
 	if _, err := writeWorkerUnitFile(
 		"lerd-vite-nonode", "Vite", "nonode",
-		sitePath, "8.4", "npm run dev",
+		sitePath, "", "8.4", "npm run dev",
 		"on-failure", "", "lerd-php84-fpm", "", true,
 	); err == nil {
 		t.Fatal("want an error when no Node is resolvable, got nil")
@@ -345,7 +349,7 @@ func TestWriteHostWorkerUnitFile_unmanagedNoNodeNonNodeCommandRuns(t *testing.T)
 
 	if _, err := writeWorkerUnitFile(
 		"lerd-app-gosite", "Dev Server", "gosite",
-		sitePath, "", "./server --port 8000",
+		sitePath, "", "", "./server --port 8000",
 		"always", "", "", "", true,
 	); err != nil {
 		t.Fatalf("non-Node command must still write its unit: %v", err)
@@ -371,7 +375,7 @@ func TestWriteHostWorkerUnitFile_nonNodeRunsDirectly(t *testing.T) {
 
 	if _, err := writeWorkerUnitFile(
 		"lerd-app-pysite", "Dev Server", "pysite",
-		sitePath, "", "python manage.py runserver 0.0.0.0:8000",
+		sitePath, "", "", "python manage.py runserver 0.0.0.0:8000",
 		"always", "", "", "", true,
 	); err != nil {
 		t.Fatalf("writeWorkerUnitFile (host): %v", err)
@@ -399,7 +403,7 @@ func TestWriteWorkerUnitFile_hostFalse_usesPodman(t *testing.T) {
 
 	changed, err := writeWorkerUnitFile(
 		"lerd-horizon-mysite", "Horizon", "mysite",
-		"/srv/mysite", "8.4", "php artisan horizon",
+		"/srv/mysite", "", "8.4", "php artisan horizon",
 		"always", "", "lerd-php84-fpm", "", false,
 	)
 	if err != nil {
@@ -421,6 +425,11 @@ func TestWriteWorkerUnitFile_hostFalse_usesPodman(t *testing.T) {
 	}
 	if !strings.Contains(unit, "BindsTo=lerd-php84-fpm.service") {
 		t.Error("container worker must bind to FPM unit")
+	}
+	// A host worker's stop finds what it left in the container by tag, and must
+	// not take this one, whose command may start with the same words.
+	if !strings.Contains(unit, "--env=LERD_SITE=mysite --env=LERD_WORKER=lerd-horizon-mysite ") {
+		t.Errorf("container worker must tag its exec with its unit:\n%s", unit)
 	}
 }
 
@@ -475,7 +484,7 @@ func TestWriteHostWorkerUnitFile_shellCommandPreserved(t *testing.T) {
 			os.RemoveAll(filepath.Join(tmp, "systemd"))
 			_, err := writeWorkerUnitFile(
 				"lerd-vite-shellcase", "Test", "shellcase",
-				sitePath, "8.4", c.command,
+				sitePath, "", "8.4", c.command,
 				"on-failure", "", "lerd-php84-fpm", "", true,
 			)
 			if err != nil {
@@ -518,7 +527,7 @@ func TestWriteHostWorkerUnitFile_pathLeadsWithLerdBinDir(t *testing.T) {
 
 	_, err := writeWorkerUnitFile(
 		"lerd-vite-mysite", "Vite", "mysite",
-		sitePath, "8.4", "npm run dev",
+		sitePath, "", "8.4", "npm run dev",
 		"on-failure", "", "lerd-php84-fpm", "", true,
 	)
 	if err != nil {
@@ -652,7 +661,7 @@ func TestWriteHostWorkerUnitFile_capsTheStopWait(t *testing.T) {
 
 	if _, err := writeWorkerUnitFile(
 		"lerd-vite-mysite", "Vite", "mysite",
-		t.TempDir(), "8.4", "npm run dev",
+		t.TempDir(), "", "8.4", "npm run dev",
 		"on-failure", "", "lerd-php84-fpm", "", true,
 	); err != nil {
 		t.Fatalf("writeWorkerUnitFile (host): %v", err)

@@ -36,6 +36,23 @@
 - [Diagnóstico](#diagnóstico) · [Dashboard](docs/dashboard.md) · [Comandos](#lista-de-comandos-úteis)
 
 ---
+## Built for PHP developers on Linux and macOS
+
+Lerd is built for PHP developers who want frictionless local development, on a Linux desktop, a Mac, or Windows through WSL2: automatic `.test` domains, per-project PHP versions, one-click HTTPS, zero Docker. Works with Laravel, Symfony, WordPress, Drupal, Magento, CakePHP, Statamic, Yii, and any custom PHP framework.
+
+<p align="center">
+  <strong>Frameworks</strong><br>
+  Detected when you link a project, with their workers, env wiring and health checks set up for you. Browse them in the <a href="https://github.com/lerd-env/frameworks">framework store</a>.<br><br>
+  <a href="https://github.com/lerd-env/frameworks"><img src="https://raw.githubusercontent.com/lerd-env/frameworks/main/.github/logos.svg" width="760" alt="Frameworks in the Lerd framework store"></a>
+</p>
+
+<p align="center">
+  <strong>Services</strong><br>
+  Databases, caches, search engines, mail catchers and admin dashboards, one click to install and wired into your site's env. Browse them in the <a href="https://github.com/lerd-env/services">service store</a>.<br><br>
+  <a href="https://github.com/lerd-env/services"><img src="https://raw.githubusercontent.com/lerd-env/services/main/.github/logos.svg" width="760" alt="Services in the Lerd service store"></a>
+</p>
+
+## Features
 
 ### Sites, domains and TLS
 
@@ -47,7 +64,7 @@
 
 - 🌳 **First-class git worktrees.** Auto-detected branch domains, per-worktree PHP and Node versions, a database picked from the branch's migrations when a script adds it, wildcard cert SANs and a per-branch Vite worker. New worktrees go inside the site or, with `worktree_location: sibling`, next to it, and a bare `git worktree add` from any tool is provisioned automatically, and the site header fetches, pulls, pushes and switches branches, offering the installs and migrations the move needs with the database snapshotted first. Uncommitted changes open in a diff editor that stages, commits and stashes.
 
-- 🌍 **Share a site.** On your LAN with a stable port and a QR code, or publicly through ngrok, cloudflared, Expose, Pinggy, serveo or localhost.run. Set a base domain once and every share keeps the same URL between runs, through a tunnel service or the reverse proxy you already run.
+- 🌍 **Share a site.** On your LAN with a stable port and a QR code, or publicly through ngrok, cloudflared, Expose, Pinggy, serveo, localhost.run or a tunnel service a plugin adds. Set a base domain once and every share keeps the same URL between runs, through a tunnel service or the reverse proxy you already run.
 
 - 🎨 **Dev servers on the site's own domain.** A running Vite serves its assets and its hot-reload socket under the site's `.test` hostname instead of advertising `localhost:5173`, so a shared, LAN-opened or worktree page arrives styled. Nothing in the project is edited and nothing is declared per framework.
 
@@ -86,9 +103,11 @@
 
 - 🧪 **Tinker tab.** An in-browser PHP REPL per site with project-aware autocomplete, hover and diagnostics powered by [phpantom_lsp](https://github.com/PHPantom-dev/phpantom_lsp), so your models and Builder chains resolve as you type. Works on Laravel, Symfony and any composer project.
 
+- ✅ **Run the tests.** `lerd test` runs the test runner the framework store declares for the project, such as Pest or PHPUnit, and the MCP `test` tool lets an assistant do the same.
+
 ### Interfaces
 
-- 🖥️ **Built-in Web UI.** Sites and services dashboards, live widgets, a global Cmd+K command palette, and install/remove of PHP and Node versions, in fourteen languages. Reachable from another machine behind credentials, with the actions that touch the host staying local until you grant them.
+- 🖥️ **Built-in Web UI.** Sites and services dashboards, live widgets and a Cmd+K palette, in seventeen languages and twelve themes, or your desktop's own colours on Omarchy, Noctalia, Plasma, GNOME, macOS and Windows, carried into every embedded admin dashboard. Screen reader friendly, with a streaming mode.
 
 - ✨ **Start a project from the dashboard.** The `+` in Sites scaffolds a project from the framework store or links one you already have, asks what `lerd init` asks, then runs composer and the JS build in the modal. Close the tab mid-install and it picks back up.
 
@@ -116,7 +135,11 @@
 
 - 💤 **Idle-suspend, on by default.** Activity-driven suspension of a site's workers (queue, schedule, horizon, reverb, stripe, Vite) after a configurable idle timeout, and opt-in of the services nothing is using, resumed on the next request, CLI command, MCP call or file save, with the request held rather than redirected while they wake and per-site pinning, a coffee cup marking what a pin keeps awake.
 
-- 📌 **Pinned host tools.** Composer, fnm and mkcert are pinned behind a published manifest rather than whatever `releases/latest` served that day, so an upstream release cannot break a fresh install overnight, and the System page reports each against its pin and applies the update on the card that flagged it.
+- 📶 **Nothing downloads behind your back.** Every command that can pull or rebuild an image names it and its size first, read from the registry manifest. The dashboard asks, an assistant over MCP has to come back with your answer, and `--no-pull`, `LERD_OFFLINE=1` and `lerd start --dry-run` cover a metered link.
+
+- 📌 **Pinned host tools.** Composer, mise, the Laravel CLI and wp-cli are pinned behind a published manifest rather than whatever `releases/latest` served that day, so an upstream release cannot break a fresh install, and the System page applies each update on the card that flagged it.
+
+- 👥 **One Linux machine, several users.** When another user's lerd holds the ports, install and start name that user, and `lerd multi-user enable` lets each user's lerd follow the screen, stepping aside when another desktop takes it and coming back with its own.
 
 - 🔒 **Rootless and daemonless.** Podman-native, no Docker required, dual-stack IPv4 + IPv6.
 
@@ -449,12 +472,13 @@ lerd update --rollback     # volta à versão anterior (backup automático)
 
 Faz download + substituição atômica do binário, reaplica quadlets/DNS/sysctl e,
 se a Containerfile mudou, roda `lerd php:rebuild`.
+`lerd install` offers it too when it is missing, and remembers a no. Once it's installed, `lerd dashboard` opens the app instead of the browser.
 
 ## Code signing
 
 Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
 
-Lerd's application to the program is pending and Windows artifacts are not signed yet. See the [Code signing policy](CODE_SIGNING_POLICY.md).
+The macOS `lerd` and `lerd-tray` binaries are signed with the project's Developer ID and notarized by Apple. Lerd's application to the program is pending and Windows artifacts are not signed yet. See the [Code signing policy](CODE_SIGNING_POLICY.md).
 
 ## Quick Start
 

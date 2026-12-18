@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -22,6 +21,7 @@ import (
 	phpPkg "github.com/gabriel-sousa99/lerd/internal/php"
 	"github.com/gabriel-sousa99/lerd/internal/plugins"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
+	"github.com/gabriel-sousa99/lerd/internal/portforward"
 	"github.com/gabriel-sousa99/lerd/internal/proxyops"
 	"github.com/gabriel-sousa99/lerd/internal/serviceops"
 	"github.com/gabriel-sousa99/lerd/internal/services"
@@ -435,18 +435,27 @@ func isPortConflict(c PortCheck, portList string, containerRunning func(string) 
 	return !portOwnedByMachineProxy(c.Port, portList)
 }
 
-// portOwnedByMachineProxy reports whether the listener on the given port is the
-// podman machine's gvproxy. On macOS that proxy owns every published host port
-// (lerd's containers themselves carry no -p), so a gvproxy-held port is a
-// lerd/podman forward into the VM rather than a foreign blocker. On Linux there
-// is no gvproxy, so this never matches and the check is a harmless no-op.
+// portOwnedByMachineProxy reports whether port is held by gvproxy or by a
+// `lerd port-forward` job with a plist for it (lsof also names the dashboard
+// `lerd`). Linux has neither, so it never matches.
 func portOwnedByMachineProxy(port, portList string) bool {
 	for _, line := range strings.Split(portList, "\n") {
-		if strings.HasPrefix(line, "gvproxy") && strings.Contains(line, ":"+port+" ") {
+		ours := strings.HasPrefix(line, "gvproxy") || (strings.HasPrefix(line, "lerd ") && portForwardJob(port))
+		if ours && strings.Contains(line, ":"+port+" ") {
 			return true
 		}
 	}
 	return false
+}
+
+// portForwardJob reports whether a launchd port-forward job is installed for port.
+func portForwardJob(port string) bool {
+	p, err := strconv.Atoi(port)
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(portforward.PlistPath(p))
+	return err == nil
 }
 
 // podmanContainerRunning adapts podman.ContainerRunning to the bool-only seam
@@ -519,7 +528,13 @@ func startLerd(emit func(StartEvent), skip []string) error {
 	// external podman-machine restart (which orphans gvproxy port forwards)
 	// from a stop+start the ensure itself performs. No-op on Linux.
 	preEnsureLastUp := currentMachineLastUp()
-	if err := ensurePodmanMachineRunning(); err != nil {
+	// With auto-stop on and nothing to run in it, the VM is left down and the
+	// steps below that talk to it are skipped; a container start boots it.
+	parked := machineStoppedByChoice()
+	if parked {
+		parkMachine()
+		feedback.Note("Podman Machine left stopped, no container service or site is installed and unpaused (lerd machine auto-stop)")
+	} else if err := ensurePodmanMachineRunning(); err != nil {
 		return err
 	}
 	migrateExecWorkerPlists()
@@ -557,13 +572,7 @@ func startLerd(emit func(StartEvent), skip []string) error {
 	// inside the Podman Machine VM; it may be absent after a fresh machine
 	// init or if it was pruned. All service containers use --network lerd so
 	// this must succeed before any container is started.
-	if err := podman.EnsureNetwork("lerd", containerDNS); err != nil {
-		if errors.Is(err, podman.ErrNetworkNeedsMigration) {
-			fmt.Println("  WARN: lerd network schema doesn't match host IPv6 support; run 'lerd install' to recreate")
-		} else {
-			fmt.Printf("  WARN: ensure lerd network: %v\n", err)
-		}
-	}
+	warnLerdNetwork(ensureNetworkUnlessParked(parked, containerDNS))
 
 	// Repair units and shims left pointing at a lerd binary that moved, which
 	// is what a package-manager upgrade of lerd itself does to an install.
@@ -582,6 +591,16 @@ func startLerd(emit func(StartEvent), skip []string) error {
 	// Reconcile custom services against their YAMLs (issue #678): regenerate a
 	// missing quadlet, drop an orphan quadlet with no YAML. Data dirs untouched.
 	reconcileCustomServices()
+
+	// The restore can write units that run in the VM, so a start that left it
+	// down boots it now, before images are prepared and units started.
+	if restoredUnitsNeedMachine(parked) {
+		parked = false
+		if err := ensurePodmanMachineRunning(); err != nil {
+			return err
+		}
+		warnLerdNetwork(podman.EnsureNetwork("lerd", containerDNS))
+	}
 
 	// Heal quadlets whose IPv6 publish lines the host can no longer bind. A
 	// VPN client that turns IPv6 off host-wide takes ::1 with it, and every
@@ -658,7 +677,7 @@ func startLerd(emit func(StartEvent), skip []string) error {
 	}
 
 	// Write the shared hosts file mounted into PHP containers at /etc/hosts.
-	if err := podman.WriteContainerHosts(); err != nil {
+	if err := writeContainerHostsUnlessParked(parked); err != nil {
 		fmt.Printf("  WARN: container hosts file: %v\n", err)
 	}
 
@@ -713,6 +732,7 @@ func startLerd(emit func(StartEvent), skip []string) error {
 	// rather than waiting for the next session.
 	workerUnits = append(workerUnits, lifecycle.RegisteredFrameworkWorkerUnits()...)
 	workerUnits = append(workerUnits, lifecycle.RegisteredTimerUnits()...)
+	workerUnits = append(workerUnits, lifecycle.RegisteredPluginProcessUnits()...)
 	workerUnits = collapseTimerSiblings(dedupeStrings(workerUnits))
 	// Don't resurrect workers the idle engine has gracefully suspended. Without
 	// this, a boot or a manual start after stop would start a deliberately-asleep
@@ -790,7 +810,7 @@ func startLerd(emit func(StartEvent), skip []string) error {
 	// The file was written earlier with a possibly stale address; update it
 	// so containers like Selenium resolve .test domains to the current
 	// lerd-nginx container IP.
-	if err := podman.WriteContainerHosts(); err != nil {
+	if err := writeContainerHostsUnlessParked(parked); err != nil {
 		fmt.Printf("  WARN: browser hosts file: %v\n", err)
 	}
 
@@ -804,7 +824,7 @@ func startLerd(emit func(StartEvent), skip []string) error {
 	// network. This address chains through systemd-resolved, which resolves both .test
 	// domains (via lerd-dns) and internet domains. Using 169.254.1.1 instead of the
 	// host's real upstream avoids NXDOMAIN for .test while retaining internet access.
-	if err := podman.EnsureNetworkDNS("lerd", dns.ReadContainerDNS()); err != nil {
+	if err := ensureNetworkDNSUnlessParked(parked); err != nil {
 		fmt.Printf("  WARN: network DNS: %v\n", err)
 	}
 
@@ -946,6 +966,7 @@ func startRestoredServices() {
 	workerUnits = append(workerUnits, lifecycle.RegisteredReverbUnits()...)
 	workerUnits = append(workerUnits, lifecycle.RegisteredFrameworkWorkerUnits()...)
 	workerUnits = append(workerUnits, lifecycle.RegisteredTimerUnits()...)
+	workerUnits = append(workerUnits, lifecycle.RegisteredPluginProcessUnits()...)
 	workerUnits = collapseTimerSiblings(dedupeStrings(workerUnits))
 	// Don't resurrect workers the idle engine has gracefully suspended, exactly
 	// as runStart does. Without this, `lerd install`/`update` (which re-creates
@@ -1106,21 +1127,53 @@ func restoreFrankenPHPQuadlet(s config.Site) {
 	}
 }
 
+// stopSavedWorker stops a saved worker's units, the site's and each instance's,
+// when any runs, and returns them so lerd start leaves them down.
+func stopSavedWorker(siteName, sitePath, workerName string) []string {
+	units := append([]string{config.WorkerUnit(workerName, siteName, "")}, instanceWorkerUnits(siteName, sitePath, workerName)...)
+	if slices.ContainsFunc(units, services.Mgr.IsEnabled) {
+		_ = WorkerStopForSite(siteName, sitePath, workerName)
+	}
+	return units
+}
+
 // restoreSavedWorker brings a worker saved in .lerd.yaml back on its site, or
-// stops it when its rules no longer hold there, reporting that it was ruled out.
-// .lerd.yaml keeps it either way, so it returns once the rules hold again.
-func restoreSavedWorker(siteName, sitePath, phpVersion, workerName string, w config.FrameworkWorker, enabled bool) bool {
-	if err := workerRulesBlock(sitePath, workerName, w); err != nil {
-		if enabled {
-			_ = WorkerStopForSite(siteName, sitePath, workerName)
+// stops it when its rules no longer hold there and returns its units, the site's
+// and each instance's. .lerd.yaml keeps it, so it returns once the rules hold.
+func restoreSavedWorker(siteName, sitePath, phpVersion, workerName string, w config.FrameworkWorker) (ruledOut []string) {
+	insts := workerInstances(siteName, sitePath, workerName, w)
+	if len(insts) == 0 {
+		// Every instance's workers: list leaves it out, so what still runs is
+		// stopped as lerd worker stop would.
+		return stopSavedWorker(siteName, sitePath, workerName)
+	}
+	blocked := map[string]error{}
+	for _, inst := range insts {
+		if err := workerRulesBlock(sitePath, instanceEnv(siteName, sitePath, inst), workerName, w); err != nil {
+			blocked[inst] = err
 		}
-		feedback.Warn("%s: %v", siteName, err)
-		return true
 	}
-	if !enabled {
-		restoreWorker(siteName, sitePath, phpVersion, workerName, w)
+	if len(blocked) == len(insts) {
+		units := stopSavedWorker(siteName, sitePath, workerName)
+		feedback.Warn("%s: %v", siteName, blocked[insts[0]])
+		return units
 	}
-	return false
+	// Each unit on its own, so one instance's unit, the site's from before it
+	// had instances, or one whose instance dropped the worker, stands for no other.
+	retireStrayWorkerUnits(siteName, sitePath, workerName, insts)
+	for _, inst := range insts {
+		unit, _ := instanceWorkerNames(siteName, sitePath, inst, workerName)
+		if err := blocked[inst]; err != nil {
+			if services.Mgr.IsEnabled(unit) {
+				_ = stopWorkerUnit(unit, workerName+" ("+inst+")", siteName)
+			}
+			feedback.Warn("%s, instance %s: %v", siteName, inst, err)
+			ruledOut = append(ruledOut, unit)
+		} else if !services.Mgr.IsEnabled(unit) {
+			restoreWorkerAs(siteName, sitePath, inst, phpVersion, workerName, w)
+		}
+	}
+	return ruledOut
 }
 
 // restoreSiteInfrastructure returns the saved worker units whose rules no
@@ -1222,16 +1275,23 @@ func restoreSiteInfrastructure() (ruledOut []string) {
 		// Bind to the command the user approved at link time: if .lerd.yaml's
 		// dev command drifted since (e.g. a git pull), don't silently run the
 		// new one, warn and wait for a re-link to re-approve it.
-		if s.IsHostProxy() && proj.Proxy != nil {
-			if s.HostCommand != "" && proj.Proxy.Command != s.HostCommand {
+		if proxy := config.ProjectProxy(s.Path, proj); s.IsHostProxy() && proxy != nil {
+			approved, ok := approvedDevCommand(s.HostCommand, proxy.Command, proj)
+			if approved != s.HostCommand {
+				dirty = true
+			}
+			s.HostCommand, reg.Sites[i].HostCommand = approved, approved
+			if !ok {
 				feedback.Warn("%s: dev command in .lerd.yaml changed since link; not auto-starting. Run `lerd link` to review and approve.", s.Name)
-			} else if moved := !containsString(s.IdleSuspendedWorkers, hostProxyWorkerName) && settleDevServerPort(&s, proj.Proxy); moved {
+			} else if moved := !containsString(s.IdleSuspendedWorkers, hostProxyWorkerName) && settleDevServerPort(&s, proxy); moved {
 				// reg is saved at the end of the pass, so it has to agree.
 				reg.Sites[i].HostPort, reg.Sites[i].HostPortMovedFrom = s.HostPort, s.HostPortMovedFrom
-				if w, ok := hostProxyWorker(liveProxy(s, proj.Proxy)); ok {
+				if w, ok := hostProxyWorker(liveProxy(s, proxy)); ok {
 					restoreWorker(s.Name, s.Path, "", hostProxyWorkerName, w)
 				}
-			} else if w, ok := hostProxyWorker(liveProxy(s, proj.Proxy)); ok && !services.Mgr.IsEnabled(hostProxyWorkerUnit(s.Name)) {
+			} else if w, ok := hostProxyWorker(liveProxy(s, proxy)); ok {
+				// Rewritten when it differs, as every worker's unit is, so an
+				// upgrade reaches a dev server that is already enabled.
 				restoreWorker(s.Name, s.Path, "", hostProxyWorkerName, w)
 			}
 		}
@@ -1255,7 +1315,7 @@ func restoreSiteInfrastructure() (ruledOut []string) {
 		// Restore worker units from saved worker names. The platform helper
 		// decides whether to start immediately (Linux) or just write the unit
 		// file and let phase 2 of runStart launch it (macOS).
-		for _, w := range proj.Workers {
+		for _, w := range proj.RunWorkers() {
 			// Leave a worker the idle engine suspended fully down: don't recreate,
 			// enable, or start it. Restoring it here re-enables it (so a later boot
 			// resurrects it) and feeds it to the start passes, which is how an idle
@@ -1264,8 +1324,6 @@ func restoreSiteInfrastructure() (ruledOut []string) {
 			if containsString(s.IdleSuspendedWorkers, w) {
 				continue
 			}
-			unitName := "lerd-" + w + "-" + s.Name
-			parentEnabled := services.Mgr.IsEnabled(unitName)
 			phpVersion := s.PHPVersion
 			if phpVersion == "" {
 				cfg, _ := config.LoadGlobal()
@@ -1290,9 +1348,7 @@ func restoreSiteInfrastructure() (ruledOut []string) {
 			if ok, _ := workerSupportedOnPlatform(wDef); !ok {
 				continue
 			}
-			if restoreSavedWorker(s.Name, s.Path, phpVersion, w, wDef, parentEnabled) {
-				ruledOut = append(ruledOut, unitName)
-			}
+			ruledOut = append(ruledOut, restoreSavedWorker(s.Name, s.Path, phpVersion, w, wDef)...)
 			// Per-worktree host workers: rewrite each worktree's unit so
 			// stop/start cycles don't leave them stale. The parent unit
 			// alone is not enough because PR #319 shipped per-worktree
@@ -1317,7 +1373,7 @@ func restoreSiteInfrastructure() (ruledOut []string) {
 				}
 				// Each checkout answers its own rules: a worktree can have the
 				// dependency its parent lacks.
-				if workerRulesBlock(wt.Path, w, wDef) != nil {
+				if workerRulesBlock(wt.Path, nil, w, wDef) != nil {
 					continue
 				}
 				wtPHP := config.WorktreePHPVersion(wt.Path, phpVersion)
@@ -1373,11 +1429,11 @@ func suspendedWorkerUnitSet() map[string]bool {
 	out := map[string]bool{}
 	for _, s := range reg.Sites {
 		for _, w := range s.IdleSuspendedWorkers {
-			out["lerd-"+w+"-"+s.Name] = true
+			out[config.WorkerUnit(w, s.Name, "")] = true
 		}
 		for wtBase, workers := range s.WorktreeIdleSuspended {
 			for _, w := range workers {
-				out["lerd-"+w+"-"+s.Name+"-"+wtBase] = true
+				out[config.WorkerUnit(w, s.Name, wtBase)] = true
 			}
 		}
 	}
@@ -1590,4 +1646,17 @@ func startUnit(unit string) error {
 		return nil
 	}
 	return startUnitFn(unit)
+}
+
+// approvedDevCommand returns the dev command a site may start, and whether. A
+// .lerd.yaml one must match what link approved; a definition's one follows the
+// store, which changes it for every site at once with no project file moved.
+func approvedDevCommand(approved, command string, proj *config.ProjectConfig) (string, bool) {
+	if approved == "" || command == approved {
+		return approved, true
+	}
+	if proj != nil && proj.Proxy != nil && proj.Proxy.Command != "" {
+		return approved, false
+	}
+	return command, true
 }

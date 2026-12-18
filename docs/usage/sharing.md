@@ -1,3 +1,8 @@
+---
+title: "Share a local site with ngrok or Cloudflare"
+description: "Share a local site over the internet with lerd share. It works with ngrok, Cloudflare Tunnel and Expose, and you can use your own domain."
+---
+
 # Sharing Sites
 
 `lerd share` exposes the current site via a public tunnel. Requires [ngrok](https://ngrok.com/download), [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/), or [Expose](https://expose.dev) to be installed, or an ngrok auth token so lerd can run ngrok as a container. A tool installed with Homebrew, or dropped into lerd's own `bin` directory, is found by the dashboard too, which does not inherit your shell's `PATH`.
@@ -102,7 +107,7 @@ The same tunnels can be started from the [web UI](../features/web-ui.md)'s share
 
 A shared site is marked in the sites list too: a violet globe against the row while a public tunnel is up, a teal wifi icon while it is on the LAN, both captioned with the address. A share on one of the site's worktrees counts for the row, since the list has one row per site.
 
-A `lerd share` running in a terminal shows up there as well. The CLI records the share while it runs and clears the record on the way out, so the dashboard reflects it like one of its own, labelled as started from the CLI. Stopping it from the dashboard signals that `lerd share` to exit. A share whose process is killed outright leaves its record behind; the dashboard drops it as soon as it notices the process is gone.
+A `lerd share` running in a terminal shows up there as well. The CLI records the share while it runs and clears the record on the way out, telling the dashboard each time, so the share appears as soon as it has its public URL and goes when you end it in the terminal, labelled as started from the CLI. Stopping it from the dashboard signals that `lerd share` to exit. A share whose process is killed outright leaves its record behind; the dashboard drops it as soon as it notices the process is gone.
 
 ## Sharing a worktree
 
@@ -111,6 +116,12 @@ Run `lerd share` from inside a git worktree and lerd tunnels that branch's own d
 A worktree tunnel is independent of the parent's. Both can run at once, each on its own public URL, and stopping one leaves the other alone. In the dashboard, switch to the worktree's tab and the share menu acts on that branch.
 
 Naming a site explicitly (`lerd share myapp`) always means the site itself, never one of its branches.
+
+## Sharing an instance
+
+On a site with [instances](instances.md), `lerd share -i eu` tunnels instance `eu`'s own domain, and `lerd lan:share -i eu` puts it on the LAN on a port of its own. Without `-i` both act on the main. Inside a worktree, `-i` shares the instance as that worktree serves it. In the dashboard and the TUI, pick the instance and the share menu acts on it.
+
+The main and each instance are shared apart: each has its own address, several can be up at once, and stopping one leaves the others alone. `lerd instance remove` ends that instance's shares. When an instance takes a worktree's name and the worktree moves to another address, its LAN and public shares follow, and its tunnel stops, since a running tunnel cannot change the domain it opens: start it again.
 
 ## Default tunnel tool
 

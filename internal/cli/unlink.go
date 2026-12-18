@@ -17,9 +17,10 @@ import (
 // MCP, parked-directory watcher) stops the site's workers — including a
 // host-proxy site's always-restart dev server.
 func init() {
-	siteops.RemoveProvidedEnv = dropProvidedEnv
+	siteops.RemoveProvidedEnv = dropSiteEnv
 	siteops.StopSiteWorkers = func(site *config.Site) {
 		stopWorkersByName(site, collectRunningWorkers(site))
+		removeSiteProcesses(site.Name)
 		// collectRunningWorkers only reports active units (correct for pause,
 		// which resumes them later). On unlink the site is going away, so tear
 		// the dev-server unit down unconditionally — a stopped or failed one
@@ -31,7 +32,7 @@ func init() {
 		// that collectRunningWorkers (parent-only) misses. On unlink the site is
 		// going away, so stop every worktree's workers too — a host-proxy
 		// Restart=always dev server would otherwise loop against a removed dir.
-		if wts, err := gitpkg.ServableWorktrees(site.Path, site.PrimaryDomain()); err == nil {
+		if wts, err := gitpkg.DetectWorktrees(site.Path, site.PrimaryDomain()); err == nil {
 			for _, wt := range wts {
 				StopAllWorkersForWorktree(site.Name, filepath.Base(wt.Path)) //nolint:errcheck
 			}

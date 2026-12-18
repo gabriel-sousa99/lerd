@@ -1,11 +1,10 @@
 package sitedoctor
 
 import (
+	"cmp"
 	"crypto/tls"
 	"fmt"
-	"net"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
@@ -46,11 +45,16 @@ var nginxUp = webserver.Running
 // satisfy, a pool that never came back, a fatal in the app itself. This is the
 // only check that finds out whether the site answers at all.
 func checkHTTPResponse(path string) (Check, bool) {
+	return checkHTTPResponseAt(path, "")
+}
+
+// checkHTTPResponseAt probes domain, else the site's primary one.
+func checkHTTPResponseAt(path, domain string) (Check, bool) {
 	site, err := config.FindSiteByPath(path)
 	if err != nil || site == nil {
 		return Check{}, false
 	}
-	url := siteRootURL(*site)
+	url := siteURLAt(*site, cmp.Or(domain, site.PrimaryDomain()))
 	if url == "" {
 		return Check{}, false
 	}
@@ -74,7 +78,12 @@ func checkHTTPResponse(path string) (Check, bool) {
 		}, true
 	}
 	c := Check{Name: "http response"}
+	key, port := backendSSL(*site)
 	switch {
+	case code == http.StatusBadGateway && key != "":
+		// nginx speaks TLS to the app here, and most dev servers answer in plain HTTP.
+		c.Status = StatusFail
+		c.Detail = fmt.Sprintf("%s answered 502. %s.ssl is set, so nginx connects to the app on port %d over HTTPS, while most dev servers serve plain HTTP. Unless the app serves TLS itself, remove ssl from %s in .lerd.yaml and run `lerd link`; the site's own HTTPS comes from secured.", url, key, port, key)
 	case code >= 500:
 		c.Status = StatusFail
 		c.Detail = fmt.Sprintf("%s answered %d — the app is erroring, read it with: lerd logs", url, code)
@@ -87,21 +96,27 @@ func checkHTTPResponse(path string) (Check, bool) {
 	return c, true
 }
 
+// backendSSL names the .lerd.yaml section whose ssl makes nginx proxy to the app
+// over HTTPS, with the app's port, or "" when nginx speaks plain HTTP to it.
+func backendSSL(site config.Site) (string, int) {
+	switch {
+	case site.ContainerPort > 0 && site.ContainerSSL:
+		return "container", site.ContainerPort
+	case site.HostPort > 0 && site.HostSSL:
+		return "proxy", site.HostPort
+	}
+	return "", 0
+}
+
 // siteRootURL is the address the site is served on, carrying a non-default
 // nginx port so a host that moved 80/443 is probed where it actually listens.
 func siteRootURL(site config.Site) string {
-	domain := site.PrimaryDomain()
+	return siteURLAt(site, site.PrimaryDomain())
+}
+
+func siteURLAt(site config.Site, domain string) string {
 	if domain == "" {
 		return ""
 	}
-	httpPort, httpsPort := config.NginxPorts()
-	scheme, bind, standard := "http", httpPort, 80
-	if site.Secured {
-		scheme, bind, standard = "https", httpsPort, 443
-	}
-	host := domain
-	if bind != standard {
-		host = net.JoinHostPort(domain, strconv.Itoa(bind))
-	}
-	return scheme + "://" + host
+	return config.SiteURL(domain, site.Secured)
 }

@@ -14,6 +14,7 @@ import accessMode from './fixtures/access-mode.json';
 import settings from './fixtures/settings.json';
 import phpVersions from './fixtures/php-versions.json';
 import nodeVersions from './fixtures/node-versions.json';
+import runtimes from './fixtures/runtimes.json';
 import phpInstallable from './fixtures/php-installable.json';
 import lanStatus from './fixtures/lan_status.json';
 import dumpsStatus from './fixtures/dumps_status.json';
@@ -84,6 +85,17 @@ const ROUTES: Record<string, unknown> = {
   '/api/remote-control': { enabled: false, full_access: false, username: '' },
   '/api/push/devices': [],
   '/api/machine/memory': { kills: null },
+  // A Mac with 16 GB: the slider runs from 2 GB to half of it.
+  '/api/machine/size': { current_mib: 4096, min_mib: 2048, max_mib: 8192, step_mib: 512, container_mib: 3072 },
+  '/api/idle/services-suggestion': { services: [], mem_bytes: 0 },
+  '/api/node-versions/available': ['26', '25', '24', '23', '22', '21', '20', '19'],
+  '/api/notifications': [],
+  '/api/plugin-suggestions': [],
+  '/api/runtimes': runtimes,
+  '/api/snapshots': [
+    { name: 'before-migrate', created: '2026-12-06T15:39:50Z', service: 'mysql', family: 'mysql', database: 'acme', all_databases: false, dump_file: 'dump.sql.gz', compressed: true, size_bytes: 5150, site: 'acme', git_branch: 'main' },
+    { name: 'auto-20261207-090308', created: '2026-12-07T09:03:08Z', service: 'mysql', family: 'mysql', database: 'acme', all_databases: false, dump_file: 'dump.sql.gz', compressed: true, size_bytes: 2631, site: 'acme', git_branch: 'main', auto: true, expires_at: '2026-12-14T09:03:08Z', runs_left: 7, estimated: true },
+  ],
   '/api/runs': { runs: [] },
   '/api/themes': { errors: [], themes: [] },
   '/api/notifications/target': {
@@ -373,6 +385,27 @@ function appLogEntries(): Array<Record<string, unknown>> {
   ];
 }
 
+// statsHistoryFor spreads the stats fixture over the range the way lerd-ui would
+// have recorded it, drifting a little minute to minute, with a stretch lerd was off.
+function statsHistoryFor(range: string): unknown {
+  const window = { '15m': 15, '24h': 1440, '7d': 10080 }[range] ?? 60;
+  const step = Math.max(1, Math.ceil(window / 119)) * 60_000;
+  const now = Date.now();
+  const containers = stats.containers as Array<Record<string, unknown>>;
+  const series = containers.map((c) => ({ name: c.name, kind: c.kind, site: c.site, worker: c.worker, in_vm: c.in_vm }));
+  const points = [];
+  for (let at = Math.floor((now - window * 60_000) / step) * step; at < now; at += step) {
+    const i = (at / step) % 1000;
+    if (window > 60 && i % 40 > 33) continue;
+    const rows = containers.map((c, s) => {
+      const wobble = 1 + 0.15 * Math.sin(i / 7 + s);
+      return { s, mem_bytes: Math.round((c.mem_bytes as number) * wobble), cpu_percent: (c.cpu_percent as number) * wobble };
+    });
+    points.push({ at, host_mem_bytes: stats.host_mem_bytes, rows });
+  }
+  return { range, step_ms: step, series, points };
+}
+
 // analyticsFor expands a profile into the analytics response the view expects,
 // stamping the throughput points and recent list with times relative to now.
 function analyticsFor(domain: string, range: string): unknown {
@@ -639,6 +672,13 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
   // Live (mutable) collections
   if (path === '/api/sites') return jsonResponse(sites);
   if (path === '/api/auto-snapshot') return jsonResponse(autoSnapshot);
+  if (path === '/api/auto-snapshot/database' && method === 'POST') {
+    const { service, database, on } = JSON.parse(String(init?.body || '{}'));
+    const policy = autoSnapshot as { databases?: Array<Record<string, unknown>> };
+    const rest = (policy.databases ?? []).filter((d) => d.service !== service || d.database !== database);
+    policy.databases = on ? [...rest, { service, database, covered: true, next: '2026-09-16T03:00:00Z' }] : rest;
+    return jsonResponse(autoSnapshot);
+  }
   if (path === '/api/services') return jsonResponse(services);
   if (path === '/api/services/presets') return jsonResponse(presets);
   // Marks and brand colours captured from the store the same way every other
@@ -692,6 +732,9 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
 
   // Per-site request-timing analytics — a busy profile with flagged slow routes
   // and a cold start for a couple of sites, a healthy populated one for the rest.
+  // No demo site compiles, so every build page reads as not set up.
+  if (/^\/api\/sites\/[^/]+\/build$/.test(path)) return jsonResponse({ enabled: false, state: '', built: false, lines: [] });
+  if (path === '/api/stats/history') return jsonResponse(statsHistoryFor(qs.get('range') || '1h'));
   const analyticsMatch = path.match(/^\/api\/sites\/([^/]+)\/analytics$/);
   if (analyticsMatch) {
     const domain = decodeURIComponent(analyticsMatch[1]);

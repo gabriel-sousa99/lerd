@@ -245,7 +245,7 @@ func TestPrepareWorkerStart_dropsAReplacedWorkerFromTheSleepRecord(t *testing.T)
 		t.Fatal(err)
 	}
 	horizon := config.FrameworkWorker{Command: "php artisan horizon", ConflictsWith: []string{"queue"}}
-	if _, err := prepareWorkerStart(site.Name, site.Path, site.PHPVersion, "horizon", horizon); err != nil {
+	if _, err := prepareWorkerStart(site.Name, site.Path, "", site.PHPVersion, "horizon", horizon); err != nil {
 		t.Fatal(err)
 	}
 	got, err := config.FindSite(site.Name)
@@ -254,5 +254,18 @@ func TestPrepareWorkerStart_dropsAReplacedWorkerFromTheSleepRecord(t *testing.T)
 	}
 	if !reflect.DeepEqual(got.IdleSuspendedWorkers, []string{"stripe"}) {
 		t.Errorf("sleep record = %v, want only stripe left asleep", got.IdleSuspendedWorkers)
+	}
+}
+
+// Waking brings back workers that were already running, so it is not the user
+// choosing them: recording it would undo a worker they stopped in the meantime.
+func TestResumeWorkersForIdle_recordsNoWorkerChoice(t *testing.T) {
+	u, site := installUnitTimeline(t)
+	u.active = map[string]bool{}
+
+	ResumeWorkersForIdle(site, []string{"horizon", "stripe"})
+
+	if data, err := os.ReadFile(config.LocalOverridePath(site.Path)); err == nil {
+		t.Errorf("waking wrote a worker choice:\n%s", data)
 	}
 }

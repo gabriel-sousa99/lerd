@@ -13,6 +13,7 @@
   import ToolsDetail from './system/ToolsDetail.svelte';
   import RuntimeDetail from './system/RuntimeDetail.svelte';
   import SnapshotsDetail from './system/SnapshotsDetail.svelte';
+  import LanguageRuntimeDetail from './system/LanguageRuntimeDetail.svelte';
 
   const selected = $derived($routeRest || 'lerd');
   const phpVersion = $derived(selected.startsWith('php-') ? selected.slice(4) : '');
@@ -45,6 +46,8 @@
   <SnapshotsDetail />
 {:else if selected === 'tools'}
   <ToolsDetail />
+{:else if selected.startsWith('runtimes/')}
+  <LanguageRuntimeDetail tool={selected.slice('runtimes/'.length)} />
 {:else}
   <LerdDetail />
 {/if}

@@ -1,6 +1,7 @@
 package siteinfo
 
 import (
+	"cmp"
 	"maps"
 	"os"
 	"path/filepath"
@@ -57,6 +58,17 @@ type WorkerInfo struct {
 	Unreachable bool
 }
 
+// InstanceInfo describes one instance of a site: the domain it answers on, its
+// database on a database server, and the workers it runs, each its own unit.
+type InstanceInfo struct {
+	Name   string
+	Domain string
+	// Domains is every domain it answers on, set when there is more than one.
+	Domains  []string
+	Database string
+	Workers  []WorkerInfo
+}
+
 // WorktreeInfo describes a git worktree associated with a site.
 // PHP/NodeVersion are the effective values (override or inherited);
 // the *Override flags say which it is so callers can render an "inherited" hint.
@@ -81,6 +93,12 @@ type WorktreeInfo struct {
 	// Per-worktree worker state (lerd-<wname>-<site>-<wtBase>).
 	// queue/schedule/reverb/horizon are excluded; those bind to the parent.
 	FrameworkWorkers []WorkerInfo
+	// InstanceWorkers maps each instance to the state of its worktree copy of
+	// every worker the worktree runs per instance (lerd-<w>-<site>-<inst>-<wtBase>).
+	InstanceWorkers map[string][]WorkerInfo
+	// InstancesLeftOut says the worktree serves none of the site's instances,
+	// since a unit it would run for them is another's.
+	InstancesLeftOut bool
 	// IdleSuspended names the worktree's workers the idle engine stopped, so a
 	// row can read "suspended" instead of "stopped".
 	IdleSuspended []string
@@ -154,9 +172,16 @@ type EnrichedSite struct {
 	StripeSecretEnvKey string
 	// StripeProjectName is the Stripe CLI login the listener signs in with.
 	StripeProjectName string
+	// StripeThinEvents are the thin events the listener forwards, to
+	// StripeThinPath when set and to the webhook path alone otherwise.
+	StripeThinEvents []string
+	StripeThinPath   string
 
 	// Custom framework workers
 	FrameworkWorkers []WorkerInfo
+	// PluginProcesses are the plugin processes run for the site, which the
+	// plugin starts and stops.
+	PluginProcesses []WorkerInfo
 
 	// WorkerOptions maps a worker name to the values its definition lets a
 	// project change (a tune_command placeholder each), paired with what this
@@ -182,12 +207,21 @@ type EnrichedSite struct {
 	// HasDatabase says the site points at a database, for plugin tabs shown
 	// only where there is one.
 	HasDatabase bool
+	// HasServerDatabase says that database is on a server, so it can be copied.
+	HasServerDatabase bool
 	// Databases are the ones the site points at, for plugins that open them.
 	Databases []config.DBTarget
 
 	// Git
 	Branch    string
 	Worktrees []WorktreeInfo
+
+	// Instances are the site's instances, sorted by name. instanceNames are the
+	// ones declared, whose units the worker states fold in. instanceWorkers maps
+	// a worker run once per instance to the instances whose values allow it.
+	Instances       []InstanceInfo
+	instanceNames   []string
+	instanceWorkers map[string][]config.Instance
 
 	// Domain conflicts
 	ConflictingDomains []ConflictingDomain
@@ -224,6 +258,9 @@ type EnrichedSite struct {
 
 	// LAN sharing
 	LANPort int
+	// InstanceLANPorts are the LAN ports of the site's shared instances, by
+	// config.CheckoutKey.
+	InstanceLANPorts map[string]int
 
 	// App metadata
 	HasAppLogs bool
@@ -309,13 +346,14 @@ func LoadAll(flags EnrichFlag) ([]EnrichedSite, error) {
 	// across sites cuts that proportionally and prevents the UI's 5s
 	// polling loop from piling up against the browser's per-host
 	// HTTP/1.1 connection limit.
+	declared := sync.OnceValue(declaredSiteProcesses) // one manifest read for the whole list
 	var wg sync.WaitGroup
 	wg.Add(len(visible))
 	for i := range visible {
 		i := i
 		go func() {
 			defer wg.Done()
-			result[i] = Enrich(visible[i], flags)
+			result[i] = enrich(visible[i], flags, declared)
 		}()
 	}
 	wg.Wait()
@@ -324,6 +362,10 @@ func LoadAll(flags EnrichFlag) ([]EnrichedSite, error) {
 
 // Enrich populates an EnrichedSite from a config.Site according to the given flags.
 func Enrich(s config.Site, flags EnrichFlag) EnrichedSite {
+	return enrich(s, flags, declaredSiteProcesses)
+}
+
+func enrich(s config.Site, flags EnrichFlag, declared func() []string) EnrichedSite {
 	e := EnrichedSite{
 		Name:                  s.Name,
 		Domains:               s.Domains,
@@ -407,7 +449,13 @@ func Enrich(s config.Site, flags EnrichFlag) EnrichedSite {
 	}
 
 	if flags&EnrichWorkers != 0 {
+		e.instanceNames = config.DeclaredInstanceNames(s.Path)
+		if hasFw {
+			e.instanceWorkers = workersPerInstance(s, fw)
+		}
 		e.enrichWorkers(fw, hasFw)
+		e.enrichInstances(s, fw)
+		e.PluginProcesses = sitePluginProcesses(e.Name, e.IdleSuspendedWorkers, declared())
 	}
 
 	if flags&EnrichGit != 0 {
@@ -600,6 +648,7 @@ func (e *EnrichedSite) enrichStripe() {
 	}
 	e.StripeSecretSet = true
 	e.StripeWebhookPath = config.StripeWebhookPath(e.Path)
+	e.StripeThinEvents, e.StripeThinPath = config.StripeThinSettings(e.Path)
 	status, _ := unitStatusFn("lerd-stripe-" + e.Name)
 	e.StripeRunning = status == "active"
 }
@@ -631,44 +680,56 @@ func (e *EnrichedSite) enrichWorkers(fw *config.Framework, hasFw bool) {
 		if len(wDef.ConflictsWith) == 0 {
 			continue
 		}
-		if st, _ := unitStatusFn("lerd-" + wn + "-" + e.Name); st == "active" {
+		if e.workerStatus(wn, "") == "active" {
 			for _, c := range wDef.ConflictsWith {
-				suppressed[c] = true
+				// Each instance's rules settle the conflict for its own copy.
+				if len(e.instanceWorkers[c]) == 0 {
+					suppressed[c] = true
+				}
 			}
 		}
 	}
 
+	// An app with instances offers a worker one of them runs, even where the
+	// checkout's .env rules it out.
+	offered := func(name string) bool {
+		return fw.HasWorker(name, e.Path) || len(e.instanceWorkers[name]) > 0
+	}
+
 	// Well-known workers
-	if fw.HasWorker("queue", e.Path) && !suppressed["queue"] {
+	if offered("queue") && !suppressed["queue"] {
 		e.HasQueueWorker = true
-		status, _ := unitStatusFn("lerd-queue-" + e.Name)
+		status := e.workerStatus("queue", "")
 		e.QueueRunning = status == "active" || status == "activating"
 		e.QueueFailing = status == "failed"
 	}
-	if fw.HasWorker("schedule", e.Path) && !suppressed["schedule"] {
+	if offered("schedule") && !suppressed["schedule"] {
 		e.HasScheduleWorker = true
-		status, _ := unitStatusFn("lerd-schedule-" + e.Name)
+		status := e.workerStatus("schedule", "")
 		// Timer-driven scheduler: .service is static between firings.
 		if status != "active" && status != "activating" {
-			if t, _ := unitStatusFn("lerd-schedule-" + e.Name + ".timer"); t == "active" {
+			if e.workerStatus("schedule", ".timer") == "active" {
 				status = "active"
 			}
 		}
 		e.ScheduleRunning = status == "active" || status == "activating"
 		e.ScheduleFailing = status == "failed"
 	}
-	if fw.HasWorker("reverb", e.Path) && !suppressed["reverb"] {
+	if offered("reverb") && !suppressed["reverb"] {
 		e.HasReverb = true
-		status, _ := unitStatusFn("lerd-reverb-" + e.Name)
+		status := e.workerStatus("reverb", "")
 		e.ReverbRunning = status == "active" || status == "activating"
 		e.ReverbFailing = status == "failed"
 	}
-	if fw.HasWorker("horizon", e.Path) && !suppressed["horizon"] {
+	if offered("horizon") && !suppressed["horizon"] {
 		e.HasHorizon = true
-		status, _ := unitStatusFn("lerd-horizon-" + e.Name)
+		status := e.workerStatus("horizon", "")
 		e.HorizonRunning = status == "active" || status == "activating"
 		e.HorizonFailing = status == "failed"
-		e.HasQueueWorker = false // Horizon manages queues
+		// Horizon manages queues, but an instance off Redis still runs its own.
+		if len(e.instanceWorkers["queue"]) == 0 {
+			e.HasQueueWorker = false
+		}
 	}
 
 	// The knobs each worker offers, for the surfaces that let a project change
@@ -690,15 +751,12 @@ func (e *EnrichedSite) enrichWorkers(fw *config.Framework, hasFw bool) {
 	// matches at the parent path (e.g. node_modules/vite). enrichWorktreeWorkers
 	// reports per-worktree unit state separately on each worktree row.
 	names := make([]string, 0, len(fw.Workers))
-	for n, wDef := range fw.Workers {
+	for n := range fw.Workers {
 		switch n {
 		case "queue", "schedule", "reverb", "horizon":
 			continue
 		}
-		if wDef.Check != nil && !config.MatchesRule(e.Path, *wDef.Check) {
-			continue
-		}
-		if suppressed[n] {
+		if !offered(n) || suppressed[n] {
 			continue
 		}
 		names = append(names, n)
@@ -707,11 +765,11 @@ func (e *EnrichedSite) enrichWorkers(fw *config.Framework, hasFw bool) {
 	meta := AllUnitMeta()
 	for _, wname := range names {
 		w := fw.Workers[wname]
-		unit := "lerd-" + wname + "-" + e.Name
-		serviceState, _ := unitStatusFn(unit)
+		unit := config.WorkerUnit(wname, e.Name, "")
+		serviceState := e.workerStatus(wname, "")
 		timerState := ""
 		if w.Schedule != "" {
-			timerState, _ = unitStatusFn(unit + ".timer")
+			timerState = e.workerStatus(wname, ".timer")
 		}
 		running, failing := workerLiveness(w.Schedule, serviceState, timerState)
 		label := w.Label
@@ -737,6 +795,79 @@ func (e *EnrichedSite) enrichWorkers(fw *config.Framework, hasFw bool) {
 			Unreachable: unreachable,
 		})
 	}
+}
+
+// workerStatus is the state of the main checkout's unit of a worker, suffix
+// naming its timer; each instance's copy is reported on its own instance.
+func (e *EnrichedSite) workerStatus(name, suffix string) string {
+	status, _ := unitStatusFn(config.WorkerUnit(name, e.Name, "") + suffix)
+	return status
+}
+
+// enrichInstances lists the site's instances, each with the state of its own
+// copy of every worker the site runs once per instance and its values allow.
+func (e *EnrichedSite) enrichInstances(s config.Site, fw *config.Framework) {
+	insts, _ := s.Instances()
+	runs := map[string][]string{}
+	for _, name := range slices.Sorted(maps.Keys(e.instanceWorkers)) {
+		for _, inst := range e.instanceWorkers[name] {
+			runs[inst.Name] = append(runs[inst.Name], name)
+		}
+	}
+	if len(insts) > 0 {
+		e.InstanceLANPorts = map[string]int{}
+		shares, _ := config.WorktreeLANsForSite(s.Name)
+		for _, share := range shares {
+			if _, instance := config.SplitCheckoutKey(share.Branch); instance != "" {
+				e.InstanceLANPorts[share.Branch] = share.Port
+			}
+		}
+	}
+	_, e.HasServerDatabase = config.DBTargetFor(s.Path)
+	for _, inst := range insts {
+		info := InstanceInfo{Name: inst.Name, Domain: inst.PrimaryDomain()}
+		if len(inst.Domains) > 1 {
+			info.Domains = inst.Domains
+		}
+		if e.HasServerDatabase {
+			info.Database = s.InstanceDatabase(inst)
+		} else {
+			info.Database = s.InstanceSQLiteFile(inst)
+		}
+		for _, name := range runs[inst.Name] {
+			w := fw.Workers[name]
+			unit := config.InstanceWorkerUnit(name, s.Name, inst.Name)
+			service, _ := unitStatusFn(unit)
+			timer := ""
+			if w.Schedule != "" {
+				timer, _ = unitStatusFn(unit + ".timer")
+			}
+			running, failing := workerLiveness(w.Schedule, service, timer)
+			label := cmp.Or(w.Label, name)
+			info.Workers = append(info.Workers, WorkerInfo{Name: name, Label: label, Running: running, Failing: failing})
+		}
+		e.Instances = append(e.Instances, info)
+	}
+}
+
+// workersPerInstance maps each worker the site runs once per instance to the
+// instances whose values allow it.
+func workersPerInstance(s config.Site, fw *config.Framework) map[string][]config.Instance {
+	out := map[string][]config.Instance{}
+	for name, w := range fw.Workers {
+		if on, ok := s.InstancesOfferingWorker(name, w); ok {
+			out[name] = on
+		}
+	}
+	return out
+}
+
+// RunsPerInstance reports whether the site's instances run the worker, each as
+// its own unit, so the site has no unit of its own for it.
+func (e *EnrichedSite) RunsPerInstance(worker string) bool {
+	return slices.ContainsFunc(e.Instances, func(i InstanceInfo) bool {
+		return slices.ContainsFunc(i.Workers, func(w WorkerInfo) bool { return w.Name == worker })
+	})
 }
 
 // workerLiveness maps a worker's unit states to what a UI should show. A daemon
@@ -776,7 +907,7 @@ func enrichWorktreeWorkers(siteName, wtPath string, fw *config.Framework) []Work
 	out := make([]WorkerInfo, 0, len(names))
 	for _, wname := range names {
 		w := fw.Workers[wname]
-		unit := "lerd-" + wname + "-" + siteName + "-" + wtBase
+		unit := config.WorkerUnit(wname, siteName, wtBase)
 		serviceState, _ := unitStatusFn(unit)
 		timerState := ""
 		if w.Schedule != "" {
@@ -808,9 +939,47 @@ func enrichWorktreeWorkers(siteName, wtPath string, fw *config.Framework) []Work
 	return out
 }
 
+// enrichWorktreeInstanceWorkers lists each instance's worktree copies of workers,
+// and keeps out of workers one run per instance that no instance runs there,
+// as in a left out worktree, since the worktree has no unit of its own for it.
+func enrichWorktreeInstanceWorkers(s config.Site, wtPath string, fw *config.Framework, workers []WorkerInfo, leftOut bool) ([]WorkerInfo, map[string][]WorkerInfo) {
+	out := map[string][]WorkerInfo{}
+	var kept []WorkerInfo
+	for _, wi := range workers {
+		w := fw.Workers[wi.Name]
+		insts, ok := s.WorktreeWorkerInstances(wi.Name, w)
+		if !ok {
+			kept = append(kept, wi)
+			continue
+		}
+		if leftOut || len(insts) == 0 {
+			continue
+		}
+		kept = append(kept, wi)
+		for _, inst := range insts {
+			unit := config.WorktreeInstanceWorkerUnit(wi.Name, s.Name, inst.Name, filepath.Base(wtPath))
+			service, _ := unitStatusFn(unit)
+			timer := ""
+			if w.Schedule != "" {
+				timer, _ = unitStatusFn(unit + ".timer")
+			}
+			running, failing := workerLiveness(w.Schedule, service, timer)
+			out[inst.Name] = append(out[inst.Name], WorkerInfo{Name: wi.Name, Label: wi.Label, Running: running, Failing: failing})
+		}
+	}
+	if len(out) == 0 {
+		out = nil
+	}
+	return kept, out
+}
+
 func (e *EnrichedSite) enrichGit() {
 	e.Branch = gitpkg.MainBranch(e.Path)
-	if wts, err := gitpkg.ServableWorktrees(e.Path, e.PrimaryDomain()); err == nil {
+	if wts, err := gitpkg.DetectWorktrees(e.Path, e.PrimaryDomain()); err == nil {
+		var site *config.Site
+		if len(wts) > 0 {
+			site, _ = config.FindSite(e.Name)
+		}
 		for _, wt := range wts {
 			info := WorktreeInfo{
 				Branch:      wt.Branch,
@@ -837,10 +1006,16 @@ func (e *EnrichedSite) enrichGit() {
 			if entry, ok, err := config.FindWorktreeLAN(e.Name, wt.Branch); err == nil && ok {
 				info.LANPort = entry.Port
 			}
+			if site != nil {
+				info.InstancesLeftOut = site.WorktreeInstanceClash(wt.Path).Taken()
+			}
 			if fw, ok := config.GetFrameworkForDir(e.FrameworkName, wt.Path); ok {
 				info.FrameworkVersion = frameworkVersionOf(fw)
 				info.FrameworkLabel = frameworkLabel(e.FrameworkName, wt.Path, fw, true)
 				info.FrameworkWorkers = enrichWorktreeWorkers(e.Name, wt.Path, fw)
+				if site != nil {
+					info.FrameworkWorkers, info.InstanceWorkers = enrichWorktreeInstanceWorkers(*site, wt.Path, fw, info.FrameworkWorkers, info.InstancesLeftOut)
+				}
 			} else {
 				info.FrameworkLabel = e.FrameworkLabel
 			}
@@ -881,7 +1056,7 @@ func (e *EnrichedSite) enrichServices() {
 	}
 	envStr := string(envData)
 	for _, svcName := range KnownServices() {
-		if svcSet[svcName] || !envfile.ReferencesContainer(envStr, svcName) {
+		if svcSet[svcName] || !config.EnvUsesService(envStr, svcName) {
 			continue
 		}
 		// Skip a referenced-but-uninstalled default preset so a removed service
@@ -894,7 +1069,7 @@ func (e *EnrichedSite) enrichServices() {
 	}
 	if customs, err := config.ListCustomServices(); err == nil {
 		for _, cs := range customs {
-			if !svcSet[cs.Name] && envfile.ReferencesContainer(envStr, cs.Name) {
+			if !svcSet[cs.Name] && config.EnvUsesService(envStr, cs.Name) {
 				e.Services = append(e.Services, cs.Name)
 				svcSet[cs.Name] = true
 			}
@@ -914,7 +1089,7 @@ func (e *EnrichedSite) addWiredServices(s config.Site) {
 		have[name] = true
 	}
 	for _, name := range s.WiredServices {
-		if name == "" || name == "sqlite" || have[name] || slices.Contains(s.DeclinedServices, name) {
+		if name == "" || name == "sqlite" || have[name] || !s.WiredOverLoopback(name) {
 			continue
 		}
 		// Stopped is still installed: the quadlet file is the signal, not a

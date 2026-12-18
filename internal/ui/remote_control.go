@@ -11,6 +11,7 @@ import (
 
 	lerdcli "github.com/gabriel-sousa99/lerd/internal/cli"
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	"github.com/gabriel-sousa99/lerd/internal/dashboard"
 	"github.com/gabriel-sousa99/lerd/internal/lanip"
 	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/webserver"
@@ -49,6 +50,7 @@ var loopbackOnlyRoutes = []string{
 // drop and overwrite the data the "/env" gate already protects.
 var loopbackOnlyRoutePrefixes = []string{
 	"/api/databases",
+	"/api/snapshots",
 	"/api/entities",
 	// Replaces executables on the host's PATH, so it stays with the terminal
 	// and link routes rather than behind Basic auth alone.
@@ -65,6 +67,8 @@ var loopbackOnlyRoutePrefixes = []string{
 	"/api/project",
 	// Installs code that later runs as the user.
 	"/api/plugin-manager",
+	// Starts and stops plugin code as the user, with a plugin's token.
+	"/api/plugin-processes",
 }
 
 // loopbackOnlyServiceSubactions are the per-service actions (under
@@ -87,6 +91,10 @@ var loopbackOnlySiteSubactions = []string{
 	"/editor",
 	"/git:fetch", // both talk to the remote with the host user's git credentials
 	"/git:push",
+	// An instance add runs setup and migrations, as a branch switch does, and a
+	// remove takes the instance's site and units down.
+	"/instance:add",
+	"/instance:remove",
 }
 
 // remoteFullAccessEnabled reports whether authenticated remote sessions have
@@ -242,7 +250,7 @@ func passesCSRF(r *http.Request) bool {
 	case "same-origin", "same-site", "none":
 		return true
 	case "cross-site":
-		return allowedCORSOrigins[r.Header.Get("Origin")]
+		return isDashboardOrigin(r.Header.Get("Origin"))
 	}
 	return r.Header.Get(csrfHeader) != ""
 }
@@ -411,6 +419,7 @@ func handleAccessMode(w http.ResponseWriter, r *http.Request) {
 		"local_control": hasHostActionAuthority(r),
 		"local":         isLocalControlRequest(r),
 		"lan_exposed":   lanExposed,
+		"dashboard_url": dashboard.VhostURL(),
 	})
 }
 

@@ -303,14 +303,32 @@ func DumpsIniFile() string {
 // ProvidedEnvContainerDir is where ProvidedEnvDir is mounted in FPM containers.
 const ProvidedEnvContainerDir = "/run/lerd/env"
 
+// NativeProvidedEnvDir holds the instances' values files under the native PHP
+// runtime, readable by the user alone. It is on disk, so it never holds
+// env_provider output, which stays refused there.
+func NativeProvidedEnvDir() string {
+	return filepath.Join(RunDir(), "env")
+}
+
 // ProvidedEnvFile is the provided-env file for a site, named after the site
-// because that is the LERD_SITE value nginx and the exec paths hand PHP.
-func ProvidedEnvFile(siteName string) string {
+// because that is the LERD_SITE value nginx and the exec paths hand PHP, or for
+// an instance under its ProvidedEnvKey.
+func ProvidedEnvFile(key string) string {
 	dir := ProvidedEnvDir()
 	if dir == "" {
 		return ""
 	}
-	return filepath.Join(dir, siteName+".env")
+	return filepath.Join(dir, key+".env")
+}
+
+// ProvidedEnvKey names an instance's provided env file, and with a worktree's
+// branch slug, the file of the instance in that worktree. lerd refuses an
+// instance whose key another site's name could reach, so no two keys collide.
+func ProvidedEnvKey(site, instance, branch string) string {
+	if branch != "" {
+		return site + "@" + instance + "@" + branch
+	}
+	return site + "@" + instance
 }
 
 // DevtoolsCollectorFile is the host path for the framework-neutral collector
@@ -455,6 +473,12 @@ func DevtoolsIniFile() string {
 // the catcher.
 func MailIniFile() string {
 	return filepath.Join(DataDir(), "php", "mail", "94-lerd-mail.ini")
+}
+
+// FPMPoolFile is the host path for the pool override that switches the FPM
+// containers to pm = ondemand (lerd php:ondemand). Written only while it is on.
+func FPMPoolFile() string {
+	return filepath.Join(DataDir(), "php", "pool", "zzz-lerd-ondemand.conf")
 }
 
 // DevtoolsWorkersFlagFile is the sentinel that opts worker (queue/scheduler)
@@ -643,6 +667,12 @@ func RequestStatsFile() string {
 // dashboard was open is still there when one opens.
 func NotificationsDB() string {
 	return filepath.Join(DataDir(), "notifications.db")
+}
+
+// StatsHistoryDB keeps a week of the Resources card's readings, which lerd-ui
+// samples whether or not a dashboard is open.
+func StatsHistoryDB() string {
+	return filepath.Join(DataDir(), "stats-history.db")
 }
 
 // RequestStatsDB is the durable SQLite store of individual requests the watcher

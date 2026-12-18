@@ -3,6 +3,8 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
@@ -125,9 +127,34 @@ func TestWorktreeDBName_underscoreSlug(t *testing.T) {
 		{"acme", "RELEASE-1"}:    "acme_release_1",
 	}
 	for in, want := range cases {
-		if got := WorktreeDBName(in[0], in[1]); got != want {
+		if got := config.WorktreeDBName(in[0], in[1]); got != want {
 			t.Errorf("WorktreeDBName(%q, %q) = %q, want %q", in[0], in[1], got, want)
 		}
+	}
+}
+
+// A long branch must still name a database both MySQL (64) and PostgreSQL (63)
+// accept, and two branches sharing a long prefix must not collide.
+func TestWorktreeDBName_fitsTheIdentifierLimit(t *testing.T) {
+	parent := "acme_customer_portal"
+	a := config.WorktreeDBName(parent, "feature-jira-123-implement-new-checkout-for-paypal")
+	b := config.WorktreeDBName(parent, "feature-jira-123-implement-new-checkout-for-stripe")
+	for _, name := range []string{a, b} {
+		if len(name) > 63 {
+			t.Errorf("%q is %d characters, want at most 63", name, len(name))
+		}
+		if err := config.ValidateDatabaseName(name); err != nil {
+			t.Errorf("ValidateDatabaseName(%q): %v", name, err)
+		}
+		if !strings.HasPrefix(name, parent+"_feature_jira_123") {
+			t.Errorf("%q lost its readable prefix", name)
+		}
+	}
+	if a == b {
+		t.Errorf("both branches got %q", a)
+	}
+	if a != config.WorktreeDBName(parent, "feature-jira-123-implement-new-checkout-for-paypal") {
+		t.Error("the name is not stable across calls")
 	}
 }
 
@@ -254,6 +281,10 @@ func TestSetWorktreeDBIsolated_fetchesTheFamilyPreset(t *testing.T) {
 	if len(*fetched) != 1 || created != "acme_feature" {
 		t.Fatalf("fetched %v, created %q; want the acmedb preset fetched and acme_feature created", *fetched, created)
 	}
+	// The branch comes back to this database by it once the worktree is gone.
+	if e, _, _ := config.FindWorktreeDB("acme", "feature"); e.GitBranch != "feature" {
+		t.Errorf("recorded git branch %q, want feature", e.GitBranch)
+	}
 }
 
 func TestDropWorktreeDB_fetchesTheFamilyPreset(t *testing.T) {
@@ -280,5 +311,48 @@ esac
 	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("the fetched preset did not run its drop action: %v", err)
+	}
+}
+
+// The worktree on an instance's name gets a database of its own name, never
+// the instance's, which dropping the worktree would take along.
+func TestSetWorktreeDBIsolated_keepsOffTheInstancesDatabase(t *testing.T) {
+	writeFamilyOnlyService(t)
+	sitePath, checkout := makeFakeWorktree(t, "feature")
+	for _, d := range []string{sitePath, checkout} {
+		if err := os.WriteFile(filepath.Join(d, ".env"), []byte("DB_HOST=lerd-acmedb-app\nDB_DATABASE=acme\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(sitePath, ".lerd.yaml"), []byte("instances:\n  feature: {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	site := config.Site{Name: "acme", Path: sitePath, Domains: []string{"acme.test"}}
+	if err := config.AddSite(site); err != nil {
+		t.Fatal(err)
+	}
+	var created []string
+	origCreate, origRestart := createDatabaseFn, restartWorktreeWorkersFn
+	createDatabaseFn = func(_, name string) (bool, error) { created = append(created, name); return true, nil }
+	restartWorktreeWorkersFn = func(*config.Site, string) error { return nil }
+	t.Cleanup(func() { createDatabaseFn, restartWorktreeWorkersFn = origCreate, origRestart })
+
+	if err := SetWorktreeDBIsolated(&site, "feature", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(created) == 0 || created[0] != "acme_feature_wt" || slices.Contains(created, "acme_feature") {
+		t.Errorf("created %v, want acme_feature_wt first and never the instance's acme_feature", created)
+	}
+
+	// With the instance gone the branch has its label back, and keeps its database.
+	if err := os.Remove(filepath.Join(sitePath, ".lerd.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	created = nil
+	if err := SetWorktreeDBIsolated(&site, "feature", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if entry, _, _ := config.FindWorktreeDB("acme", "feature"); entry.DBName != "acme_feature_wt" || slices.Contains(created, "acme_feature") {
+		t.Errorf("isolating again moved the worktree to %q (created %v), want its own acme_feature_wt", entry.DBName, created)
 	}
 }

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"cmp"
 	crand "crypto/rand"
 	"encoding/base64"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"charm.land/huh/v2"
 	"github.com/gabriel-sousa99/lerd/internal/config"
@@ -150,8 +152,10 @@ func applyServiceDomainEnv(updates map[string]string, domains map[string]string,
 			}
 		}
 		// The container port survives the host swap ("https://rustfs.test:9000"),
-		// and nginx serves the domain on 443; strip what the scheme now implies.
-		rewritten = stripServiceDomainPorts(rewritten, domains)
+		// while the domain is served on nginx's.
+		for _, name := range names {
+			rewritten = config.SetServiceURLPort(rewritten, domains[name])
+		}
 		if rewritten != value {
 			updates[key] = rewritten
 		}
@@ -170,31 +174,6 @@ func rewriteContainerURL(value, name, target string, served int) string {
 		}
 		return target + sub[1] + sub[3]
 	})
-}
-
-// stripServiceDomainPorts removes an explicit port left on a service domain by
-// the rewrite above. Scoped to the domains lerd itself just substituted, so a
-// port on any other host in the value is untouched.
-func stripServiceDomainPorts(value string, domains map[string]string) string {
-	for _, domain := range domains {
-		prefix := "https://" + domain + ":"
-		for {
-			i := strings.Index(value, prefix)
-			if i < 0 {
-				break
-			}
-			rest := value[i+len(prefix):]
-			j := 0
-			for j < len(rest) && rest[j] >= '0' && rest[j] <= '9' {
-				j++
-			}
-			if j == 0 {
-				break
-			}
-			value = value[:i+len("https://"+domain)] + rest[j:]
-		}
-	}
-	return value
 }
 
 // followPublishedPort points a localhost URL a preset declares at the port the
@@ -261,6 +240,37 @@ func hostProxyConnKey(k string) bool {
 // connection string (MONGO_DSN=mongodb://root:pw@lerd-mongo:27017/db).
 var lerdContainerHostRe = regexp.MustCompile(`lerd-[a-z0-9-]+(?::\d+)?`)
 
+// replaceLerdHosts rewrites each lerd container hostname in v. A token that is
+// only part of a longer name is left alone, so a domain like
+// feature-lerd-fix.acme.test keeps its branch label.
+func replaceLerdHosts(v string, repl func(string) string) string {
+	var b strings.Builder
+	last := 0
+	for _, loc := range lerdContainerHostRe.FindAllStringIndex(v, -1) {
+		if !hostEdge(v, loc[0]-1) || !hostEdge(v, loc[1]) {
+			continue
+		}
+		b.WriteString(v[last:loc[0]])
+		b.WriteString(repl(v[loc[0]:loc[1]]))
+		last = loc[1]
+	}
+	if last == 0 {
+		return v
+	}
+	b.WriteString(v[last:])
+	return b.String()
+}
+
+// hostEdge reports whether v[i] ends a hostname, which a dot, dash, underscore
+// or alphanumeric never does.
+func hostEdge(v string, i int) bool {
+	if i < 0 || i >= len(v) {
+		return true
+	}
+	c := v[i]
+	return !(c == '.' || c == '-' || c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9')
+}
+
 // applyHostProxyEnv is the pure rewrite step: every "lerd-<name>[:port]" token
 // (bare or inside a URL) becomes loopback with the service's published host
 // port, and a discrete *_PORT value with no host alongside is remapped too.
@@ -293,7 +303,7 @@ func applyHostProxyEnvWithPorts(updates, containerToHost, serviceContainerPort m
 		if !hostProxyConnKey(k) {
 			continue
 		}
-		nv := lerdContainerHostRe.ReplaceAllStringFunc(v, func(m string) string {
+		nv := replaceLerdHosts(v, func(m string) string {
 			name, port, found := strings.Cut(m, ":")
 			if !found {
 				return hostProxyLoopback + bareHostPortSuffix(k, name, updates, serviceContainerPort, hostPort)
@@ -1025,9 +1035,14 @@ func runEnv(_ *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-	if err := refreshProvidedEnv(*site, envAssumeYes); err != nil {
-		feedback.Warn("%v", err)
-	}
+	// The provider reads the env file as this run leaves it: at step 5a, or on
+	// the way out of a run that stops sooner, such as a site with no framework.
+	refreshProvider := sync.OnceFunc(func() {
+		if err := refreshProvidedEnv(*site, envAssumeYes); err != nil {
+			feedback.Warn("%v", err)
+		}
+	})
+	defer refreshProvider()
 
 	fw, err := envFramework(site, cwd)
 	if err != nil {
@@ -1112,16 +1127,26 @@ func runEnv(_ *cobra.Command, _ []string) error {
 	updates := map[string]string{}
 	dbName, domain := projectDBName(cwd), site.PrimaryDomain()
 	bucket := s3BucketName(dbName)
+	scheme := "http"
+	if site.Secured {
+		scheme = "https"
+	}
+	var projectOverrides map[string]string
 	if branch != "" {
 		dbName, domain = worktreeEnvTarget(site, branch)
 		bucket = s3BucketName(dbName)
 	} else {
 		dbName = keptDBName(cwd, dbName, envKeepForeignDB)
-	}
-
-	scheme := "http"
-	if site.Secured {
-		scheme = "https"
+		if envFormat == envfile.FormatDotenv {
+			projectOverrides = config.EnvOverrides(cwd, domain, scheme, false)
+		}
+		if skipped := config.DropDBConnectionKeys(fw, config.DBEnvBindingFor(cwd), projectOverrides); len(skipped) > 0 {
+			feedback.Warn("env_overrides sets %s, skipped in the main checkout: its database is chosen by services, lerd db:use or %s", strings.Join(skipped, ", "), envOverrideFile)
+		}
+		// An empty key would be generated over, losing whatever the working one encrypted.
+		if kg := fw.Env.KeyGeneration; kg != nil && envfile.Unquoted(projectOverrides)[kg.EnvKey] == "" && envfile.Unquoted(envMap)[kg.EnvKey] != "" {
+			delete(projectOverrides, kg.EnvKey)
+		}
 	}
 	tplCtx := siteTemplateCtx{
 		site:   dbName,
@@ -1162,6 +1187,12 @@ func runEnv(_ *cobra.Command, _ []string) error {
 	if _, statErr := os.Stat(filepath.Join(cwd, envOverrideFile)); statErr == nil {
 		_ = gitpkg.ExcludeFile(cwd, envOverrideFile)
 	}
+	// A key the personal file sets is its own, so the map's value for it is never
+	// written or read. Services are detected on the env as the map leaves it.
+	for k := range envOverrides {
+		delete(projectOverrides, k)
+	}
+	detectEnv := envfile.Unquoted(envWithUpdates(envMap, projectOverrides))
 
 	// Laravel ships .env / .env.example with DB_CONNECTION=sqlite. If the user
 	// hasn't yet picked a DB service for this project, offer to swap sqlite for
@@ -1242,6 +1273,9 @@ func runEnv(_ *cobra.Command, _ []string) error {
 		if svc := config.ExternalDBServiceFor(site.Path); svc != nil && config.ExternalDBEnvMatches(cwd, svc) {
 			lerdYAMLServices[svc.Name] = true
 		}
+		for _, name := range parentExternalRoleServices(site.Path, cwd) {
+			lerdYAMLServices[name] = true
+		}
 	}
 
 	customs, _ := config.ListCustomServices()
@@ -1249,7 +1283,7 @@ func runEnv(_ *cobra.Command, _ []string) error {
 	customFromYAML := make(map[string]bool, len(customs))
 	for _, svc := range customs {
 		fromYAML := lerdYAMLServices[svc.Name] || extServices[svc.Name]
-		if !fromYAML && (site.DeclinesService(svc.Name) || !customServiceDetected(svc, cwd, envMap)) {
+		if !fromYAML && (site.DeclinesService(svc.Name) || !customServiceDetected(svc, cwd, detectEnv)) {
 			continue
 		}
 		// A database picked in .lerd.yaml wins over the one the env still names.
@@ -1285,7 +1319,7 @@ func runEnv(_ *cobra.Command, _ []string) error {
 		for svc, def := range fw.Env.Services {
 			// A service taken off the site keeps its keys at the example values,
 			// which still match detection; only .lerd.yaml brings it back.
-			detectedFromEnv := frameworkServiceDetected(def, envMap) && !site.DeclinesService(svc)
+			detectedFromEnv := frameworkServiceDetected(def, detectEnv) && !site.DeclinesService(svc)
 			pickedFromYAML := lerdYAMLServices[svc] || extServices[svc]
 
 			if kept.writtenBy(def.Vars) {
@@ -1333,7 +1367,7 @@ func runEnv(_ *cobra.Command, _ []string) error {
 		// credentials.
 		for _, svc := range knownServices() {
 			detector, ok := serviceDetectors[svc]
-			detectedFromEnv := ok && detector(envMap) && !site.DeclinesService(svc)
+			detectedFromEnv := ok && detector(detectEnv) && !site.DeclinesService(svc)
 			pickedFromYAML := lerdYAMLServices[svc] || extServices[svc]
 
 			if !shouldApplyService(svc, detectedFromEnv, pickedFromYAML, userPickedDB, valkeyPicked) {
@@ -1462,16 +1496,18 @@ func runEnv(_ *cobra.Command, _ []string) error {
 		// through that mapping, re-pointed at its own container.
 		external := extServices[svc.Name]
 		vars := wiredVarsFor(fw, svc, role, knownEnvKeys, mapped, external, dottedEnv)
-		siteDB := dbName
+		siteDB, nameKey := dbName, ""
 		if svc.External != nil {
-			siteDB = externalSiteDB(cwd, dbName)
+			if isDB {
+				siteDB, nameKey = externalSiteDB(cwd, dbName), config.DBEnvBindingFor(cwd).NameKey
+			}
 			wiredVars, err := externalDBVars(svc, site, vars, siteDB)
 			if err != nil {
 				provisionErrs = append(provisionErrs, err)
 				continue
 			}
 			vars = wiredVars
-			if dropped := dropServerKeys(envOverrides, vars, config.DBEnvBindingFor(cwd).NameKey); len(dropped) > 0 {
+			if dropped := dropServerKeys(envOverrides, vars, nameKey); len(dropped) > 0 {
 				envInfo("  %s sets %s, ignoring them in %s\n", svc.Name, strings.Join(dropped, ", "), envOverrideFile)
 			}
 		}
@@ -1509,7 +1545,7 @@ func runEnv(_ *cobra.Command, _ []string) error {
 			if isDB && !dottedEnv && !mapped {
 				updates["DB_DATABASE"] = siteDB
 			}
-			if binding := config.DBEnvBindingFor(cwd); svc.External != nil && binding.NameKey != "" && !strings.Contains(strings.Join(vars, "\n"), "://") {
+			if binding := config.DBEnvBindingFor(cwd); isDB && svc.External != nil && binding.NameKey != "" && !strings.Contains(strings.Join(vars, "\n"), "://") {
 				updates[binding.NameKey] = siteDB
 			}
 		}
@@ -1566,10 +1602,11 @@ func runEnv(_ *cobra.Command, _ []string) error {
 
 	// 3d. Generate REVERB_ env vars if a worker with proxy config is detected and
 	// BROADCAST_CONNECTION=reverb is set.
-	if fw.HasWorker("reverb", cwd) &&
-		strings.ToLower(strings.Trim(overrideOr(envOverrides, envMap, "BROADCAST_CONNECTION"), `"'`)) == "reverb" {
+	// The values the env file holds once the map and then the personal file land.
+	declared := envfile.Unquoted(envWithUpdates(projectOverrides, envOverrides))
+	if fw.HasWorker("reverb", cwd) && strings.ToLower(overrideOr(declared, envMap, "BROADCAST_CONNECTION")) == "reverb" {
 		envApplyLine("reverb", true)
-		for k, v := range reverbEnvUpdates(envMap, domain, site.Secured, cwd) {
+		for k, v := range reverbEnvUpdates(envWithUpdates(envMap, declared), domain, site.Secured, cwd) {
 			updates[k] = v
 		}
 	}
@@ -1585,10 +1622,18 @@ func runEnv(_ *cobra.Command, _ []string) error {
 		urlKey = "APP_URL"
 	}
 	url := resolveAppURL(cwd, site)
+	declaredURL := false
 	if branch != "" {
-		url = scheme + "://" + domain
+		url = config.SiteURL(domain, site.Secured)
+		// Mirrors the watcher's EnsureWorktreeEnv: the map reaches dotenv files
+		// only, and a key it declares wins even when empty.
+		if envFormat == envfile.FormatDotenv {
+			if v, ok := config.EnvOverrides(site.Path, domain, scheme, true)[urlKey]; ok {
+				url, declaredURL = v, true
+			}
+		}
 	}
-	if url != "" && !strings.EqualFold(urlKey, "none") {
+	if (url != "" || declaredURL) && !strings.EqualFold(urlKey, "none") {
 		updates[urlKey] = url
 		envInfo("  Setting %s=%s\n", urlKey, url)
 	}
@@ -1613,7 +1658,14 @@ func runEnv(_ *cobra.Command, _ []string) error {
 		keepPickedDrivers(fw, cwd, envMap, updates)
 	}
 
-	// 4e. Apply personal .env.lerd_override values last so they win over lerd's
+	// 4e. The project's env_overrides win over lerd's computed values, as they
+	// do in a worktree, which resolves its own from them on its watcher pass.
+	if len(projectOverrides) > 0 {
+		envInfo("  Applying %d value(s) from env_overrides in .lerd.yaml\n", len(projectOverrides))
+		maps.Copy(updates, projectOverrides)
+	}
+
+	// 4f. Apply personal .env.lerd_override values last so they win over lerd's
 	// defaults and every computed value (DB_DATABASE, APP_URL, reverb, …).
 	if len(envOverrides) > 0 {
 		envInfo("  Applying %d override(s) from %s\n", len(envOverrides), envOverrideFile)
@@ -1629,15 +1681,8 @@ func runEnv(_ *cobra.Command, _ []string) error {
 	// Where it lands follows the doctor's own resolution rules.
 	if sqliteWired {
 		if rel, ok := sitedoctor.SQLiteFileFromValues(updates, fw); ok {
-			if target, create := sitedoctor.SQLiteCreationTarget(cwd, fw, filepath.FromSlash(rel)); create {
-				if err := os.MkdirAll(filepath.Dir(target), 0o755); err == nil {
-					if f, err := os.Create(target); err == nil {
-						_ = f.Close()
-						if shown, relErr := filepath.Rel(cwd, target); relErr == nil {
-							envInfo("  Created %s\n", shown)
-						}
-					}
-				}
+			if made, _ := createSQLiteFile(cwd, fw, rel); made != "" {
+				envInfo("  Created %s\n", made)
 			}
 		}
 	}
@@ -1667,6 +1712,13 @@ func runEnv(_ *cobra.Command, _ []string) error {
 		}
 	}
 
+	// 5a. The instances' databases and the provider follow the env file as
+	//     written, before anything below boots the app, so both see this run's values.
+	if config.ExternalDBServiceFor(cwd) == nil {
+		provisionErrs = append(provisionErrs, createInstanceDatabases(cwd)...)
+	}
+	refreshProvider()
+
 	// 5b. A framework caches the container definitions it builds from this
 	//     configuration, so one built against the old database outlives the
 	//     rewrite and answers every request with an error about something it can
@@ -1688,7 +1740,7 @@ func runEnv(_ *cobra.Command, _ []string) error {
 	}
 
 	// 6. Generate application key if the framework defines key generation and the key is missing.
-	if kg := fw.Env.KeyGeneration; kg != nil && strings.TrimSpace(overrideOr(envOverrides, envMap, kg.EnvKey)) == "" {
+	if kg := fw.Env.KeyGeneration; kg != nil && overrideOr(declared, envMap, kg.EnvKey) == "" {
 		if kg.Command != "" {
 			if _, statErr := os.Stat(filepath.Join(cwd, "vendor")); statErr == nil {
 				envInfo("  Generating %s...\n", kg.EnvKey)
@@ -1714,7 +1766,7 @@ func runEnv(_ *cobra.Command, _ []string) error {
 	// sites a sweep can reach, so whatever this run moved in the parent has to
 	// be carried into them from here.
 	if branch == "" {
-		alignWorktreeEnvs(site, fw, envPath, envRelPath, envFormat, envMap, envOverrides, kept, envKeepForeignDB)
+		alignWorktreeEnvs(site, fw, envPath, envRelPath, envFormat, envMap, declared, kept, envKeepForeignDB)
 	}
 
 	// The connection a JetBrains project points at is rebuilt from the same
@@ -1754,7 +1806,28 @@ func missingExternalService(cwd string) string {
 	return ""
 }
 
-// externalDBVars points a picked service's env vars at the server it stands for.
+// parentExternalRoleServices names the parent's external redis, search or mail
+// servers a worktree follows, for each role its own .lerd.yaml leaves unpicked.
+func parentExternalRoleServices(parentDir, worktreeDir string) []string {
+	proj, err := config.LoadProjectConfig(parentDir)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, entry := range proj.Services {
+		svc, err := config.LoadCustomService(entry.Name)
+		if err != nil || svc.External == nil || config.ExternalDBFamily(svc.Family) != "" {
+			continue
+		}
+		if picked := config.ExternalServiceFilling(worktreeDir, cmp.Or(config.EnvRoleOf(svc), config.FamilyOf(svc))); picked != nil {
+			names = append(names, picked.Name)
+		}
+	}
+	return names
+}
+
+// externalDBVars points a picked service's env vars at the server it stands for;
+// {{site}} names the database only on a database server.
 // A site whose PHP runs on the machine reaches that server over loopback.
 func externalDBVars(svc *config.CustomService, site *config.Site, vars []string, siteDB string) ([]string, error) {
 	password, err := os.ReadFile(config.ExternalDBPasswordFile(svc.Name))
@@ -1767,7 +1840,10 @@ func externalDBVars(svc *config.CustomService, site *config.Site, vars []string,
 	}
 	named := make([]string, 0, len(vars))
 	for _, kv := range vars {
-		named = append(named, strings.ReplaceAll(kv, "{{site}}", siteDB))
+		if config.ExternalDBFamily(svc.Family) != "" {
+			kv = strings.ReplaceAll(kv, "{{site}}", siteDB)
+		}
+		named = append(named, kv)
 	}
 	return config.ExternalDBVars(named, *svc.External, host, string(password)), nil
 }
@@ -1861,11 +1937,12 @@ func worktreeEnvTarget(site *config.Site, branch string) (dbName, domain string)
 	if e, ok := config.WorktreeDBInUse(site.Name, branch); ok {
 		dbName = e.DBName
 	}
-	return dbName, branch + "." + site.PrimaryDomain()
+	return dbName, siteops.WorktreeDomainOr(site, branch)
 }
 
-// carriedToWorktrees is the parent's env values, less the keys its
-// .env.lerd_override sets: an override is personal to the checkout it sits in.
+// carriedToWorktrees is the parent's env values, less the keys its overrides
+// set: .env.lerd_override is personal to the checkout it sits in, and each
+// worktree resolves env_overrides for its own domain.
 func carriedToWorktrees(vals, overrides map[string]string) map[string]string {
 	carried := maps.Clone(vals)
 	for k := range overrides {
@@ -1954,12 +2031,79 @@ func CloneDatabase(svc, src, dst string) error { return serviceops.CloneDatabase
 // DropDatabase delegates to serviceops.DropDatabase for cli-package callers.
 func DropDatabase(svc, name string) (bool, error) { return serviceops.DropDatabase(svc, name) }
 
+// createSQLiteFile makes the empty SQLite file rel names in the checkout at dir,
+// unless the app already has one there, and returns its path from dir.
+func createSQLiteFile(dir string, fw *config.Framework, rel string) (made string, err error) {
+	target, create := sitedoctor.SQLiteCreationTarget(dir, fw, filepath.FromSlash(rel))
+	if !create {
+		return "", nil
+	}
+	if made, err := makeEmptyFile(target); err != nil || !made {
+		return "", err
+	}
+	return filepath.Rel(dir, target)
+}
+
+// makeEmptyFile creates file and its directory, and reports whether it did. One
+// the watcher or the app made meanwhile may hold data by now, so it is kept.
+func makeEmptyFile(file string) (bool, error) {
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		return false, err
+	}
+	f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if errors.Is(err, os.ErrExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, f.Close()
+}
+
 // envWithUpdates is env as it reads once updates are written.
 func envWithUpdates(env, updates map[string]string) map[string]string {
 	out := make(map[string]string, len(env)+len(updates))
 	maps.Copy(out, env)
 	maps.Copy(out, updates)
 	return out
+}
+
+// createInstanceDatabases creates the databases the instances of the site
+// checked out at cwd use on its database server, beside the site's own. A
+// server that did not start was reported when the site's own was created.
+func createInstanceDatabases(cwd string) []error {
+	var errs []error
+	if site, err := config.FindSiteByPath(cwd); err == nil {
+		errs = createInstanceSQLiteFiles(site, cwd)
+	}
+	for _, t := range config.InstanceDBTargets(cwd) {
+		if ensureServiceRunning(t.Service) != nil {
+			continue
+		}
+		created, err := createDatabase(t.Service, t.Database)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("database %q: %w", t.Database, err))
+		} else if created {
+			envInfo("  Created database %q\n", t.Database)
+		} else {
+			envInfo("  Database %q already exists\n", t.Database)
+		}
+	}
+	return errs
+}
+
+// createInstanceSQLiteFiles makes the file of each of the site's instances on
+// SQLite in the checkout at dir, so one whose setup runs no migration still
+// opens a database.
+func createInstanceSQLiteFiles(site *config.Site, dir string) []error {
+	fw, _ := config.GetFrameworkForDir(site.Framework, site.Path)
+	var errs []error
+	for _, file := range instanceSQLiteFilesIn(site, dir) {
+		if _, err := createSQLiteFile(dir, fw, file); err != nil {
+			errs = append(errs, fmt.Errorf("database file %s: %w", file, err))
+		}
+	}
+	return errs
 }
 
 // provisionWiredService starts a service the site's env now points at and
@@ -2133,11 +2277,7 @@ func siteURL(path string) string {
 	}
 	for _, s := range reg.Sites {
 		if config.SamePath(s.Path, path) {
-			scheme := "http"
-			if s.Secured {
-				scheme = "https"
-			}
-			return scheme + "://" + s.PrimaryDomain()
+			return config.SiteURL(s.PrimaryDomain(), s.Secured)
 		}
 	}
 	return ""
@@ -2401,11 +2541,10 @@ func reverbEnvUpdates(envMap map[string]string, domain string, secured bool, sit
 
 	// VITE_ vars — browser-side (Echo → nginx → Reverb).
 	// Use the site's domain and external port so the browser can connect via nginx.
-	externalPort := "80"
+	externalPort := strconv.Itoa(config.PublicPort(secured))
 	externalScheme := "http"
 	if secured {
 		externalScheme = "https"
-		externalPort = "443"
 	}
 	appKey := envMap["REVERB_APP_KEY"]
 	if v, ok := updates["REVERB_APP_KEY"]; ok {

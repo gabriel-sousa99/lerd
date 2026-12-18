@@ -1,7 +1,6 @@
 import { writable, derived } from 'svelte/store';
 import { apiFetch, decodeJSONResult, sharedJson } from '$lib/api';
 import { wsMessage } from '$lib/ws';
-import { version } from './version';
 
 export interface PHPStatus {
   version: string;
@@ -53,6 +52,8 @@ export interface StatusResponse {
   // Managed host binaries against their pinned versions, plus the Node manager
   // lerd drives when the user installed it (external: shown, never updated).
   tools?: ToolStatus[];
+  // Auto-stop holds the Podman VM down, so nothing that needs it is offered.
+  machine_stopped_by_choice?: boolean;
 }
 
 export interface ToolStatus {
@@ -86,6 +87,7 @@ const empty: StatusResponse = {
 
 export const status = writable<StatusResponse>(empty);
 export const statusLoaded = writable<boolean>(false);
+export const machineStoppedByChoice = derived(status, ($s) => $s.machine_stopped_by_choice === true);
 
 export async function loadStatus() {
   try {
@@ -154,11 +156,12 @@ export const coreDown = derived([status, statusLoaded], ([$s, $loaded]): string[
 
 export type LerdStatusColor = 'green' | 'yellow' | 'red' | 'gray';
 
-export const lerdStatusColor = derived([status, statusLoaded, version], ([$s, $loaded, $v]): LerdStatusColor => {
+// Health only: an available update is shown by its own tag, not as a fault.
+export const lerdStatusColor = derived([status, statusLoaded], ([$s, $loaded]): LerdStatusColor => {
   if (!$loaded) return 'gray';
   const dns = dnsState($s);
   if (dns === 'down' || !$s.nginx.running || !$s.watcher_running) return 'red';
-  if (dns === 'degraded' || $v.hasUpdate) return 'yellow';
+  if (dns === 'degraded') return 'yellow';
   return 'green';
 });
 

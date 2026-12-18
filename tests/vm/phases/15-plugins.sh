@@ -11,10 +11,16 @@ PDIR=$HOME/.local/share/lerd/plugins
 DATA=$HOME/.local/share/lerd/plugin-data
 UI=http://127.0.0.1:7073
 CATPORT=18765
+SHARE_BINARY=$HOME/.local/bin/lerd-vmshare-test
 
 # A run left half way leaves plugins, a service and a catalog server behind.
 cleanup() {
-	for p in vmplug vmcopy vmbroken vmsvc vmcat vmnew vmsched vmterm vmshare; do lerd plugin remove "$p" </dev/null >/dev/null 2>&1; done
+	for p in vmplug vmcopy vmbroken vmsvc vmcat vmnew vmsched vmterm vmshare vmmail vmproc vmsite; do lerd plugin remove "$p" </dev/null >/dev/null 2>&1; done
+	rm -f "$SHARE_BINARY"
+	if [ -d "$PROJECTS/vmsitegone" ]; then
+		(cd "$PROJECTS/vmsitegone" && lerd unlink </dev/null >/dev/null 2>&1)
+		rm -rf "${PROJECTS:?}/vmsitegone"
+	fi
 	lerd service remove vmplugcache </dev/null >/dev/null 2>&1
 	pkill -f "http.server $CATPORT" 2>/dev/null
 	if [ -f "$HOME/.config/systemd/user/lerd-ui.service.d/vm-catalog.conf" ]; then
@@ -137,6 +143,8 @@ lerd plugin remove vmbroken </dev/null >/dev/null 2>&1
 check_out "15.15 [partial] a failing endpoint answers 500" '^500$' \
 	curl -s -o /dev/null -w '%{http_code}' "$UI/api/plugins/vmplug/greet"
 check "15.15 it is recorded as the plugin's last failure" manager "p.get('failure', {}).get('what') == 'greet'"
+check_out "15.28 the plugin MCP tool's failures shows it" 'what.*greet' mcp_call plugin '{"action":"failures","name":"vmplug"}'
+check_out "15.28 and refuses a path for a name" 'not a plugin name' mcp_call plugin '{"action":"failures","name":"../config"}'
 
 # A service the plugin ships, on a redis image the guest already has when it can.
 img=$(podman images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -m1 '^docker.io/library/redis:')
@@ -195,9 +203,9 @@ touch -d '2 days ago' "$HOME"/.local/share/lerd/plugin-catalog-*.json
 systemctl --user daemon-reload && systemctl --user restart lerd-ui
 wait_for 30 curl -fsS "$UI/api/sites" >/dev/null
 printf '{"require":{"vmlane/suggested":"*"}}\n' >"$SITE_DIR/composer.json"
-check_out "15.22 a catalog plugin suggested for a package the site requires is offered" '"vmcat"' curl -fsS "$UI/api/plugin-suggestions?site=$name"
+check_out "15.18 a catalog plugin suggested for a package the site requires is offered" '"vmcat"' curl -fsS "$UI/api/plugin-suggestions?site=$name"
 rm -f "$SITE_DIR/composer.json"
-check_not "15.22 and not once the project stops requiring it" '"vmcat"' curl -fsS "$UI/api/plugin-suggestions?site=$name"
+check_not "15.18 and not once the project stops requiring it" '"vmcat"' curl -fsS "$UI/api/plugin-suggestions?site=$name"
 rm -f "$dropin"
 systemctl --user daemon-reload && systemctl --user restart lerd-ui
 wait_for 30 curl -fsS "$UI/api/sites" >/dev/null
@@ -210,22 +218,22 @@ write_plugin "$W/vmsched" $'api_version: 1\nname: vmsched\nschedules:\n  - {name
 	bin/tick $'#!/bin/sh\necho "$LERD_SCHEDULE $LERD_SURFACE" >>"$LERD_PLUGIN_DATA/ticks"\necho ticked\n'
 ticks=$DATA/vmsched/ticks
 rm -f "$ticks" "$DATA/vmsched/schedule.log"
-check "15.20 [partial] a plugin with a schedule installs" lerd plugin install "$W/vmsched"
-check_out "15.20 its schedule waits for an answer" 'Waiting for your answer' lerd plugin schedule vmsched
+check "15.21 [partial] a plugin with a schedule installs" lerd plugin install "$W/vmsched"
+check_out "15.21 its schedule waits for an answer" 'Waiting for your answer' lerd plugin schedule vmsched
 sleep 75
-check "15.20 nothing runs before it is allowed" test ! -e "$ticks"
-check "15.20 [partial] lerd plugin schedule on allows it" lerd plugin schedule vmsched on
-check "15.20 it runs with its name and the schedule surface" wait_for 150 grep -qx 'tick schedule' "$ticks"
-check "15.20 its output lands in schedule.log" wait_for 10 grep -q ticked "$DATA/vmsched/schedule.log"
-check "15.20 it runs again once its interval has passed" wait_for 150 bash -c "[ \$(wc -l <'$ticks') -ge 2 ]"
-check_out "15.20 lerd plugin schedule reports it allowed" 'Allowed' lerd plugin schedule vmsched
-check "15.20 [partial] off stops it" lerd plugin schedule vmsched off
+check "15.21 nothing runs before it is allowed" test ! -e "$ticks"
+check "15.21 [partial] lerd plugin schedule on allows it" lerd plugin schedule vmsched on
+check "15.21 it runs with its name and the schedule surface" wait_for 150 grep -qx 'tick schedule' "$ticks"
+check "15.21 its output lands in schedule.log" wait_for 10 grep -q ticked "$DATA/vmsched/schedule.log"
+check "15.21 it runs again once its interval has passed" wait_for 150 bash -c "[ \$(wc -l <'$ticks') -ge 2 ]"
+check_out "15.21 lerd plugin schedule reports it allowed" 'Allowed' lerd plugin schedule vmsched
+check "15.21 [partial] off stops it" lerd plugin schedule vmsched off
 before=$(wc -l <"$ticks")
 sleep 130
-check "15.20 nothing runs after off" test "$(wc -l <"$ticks")" -le "$((before + 1))"
+check "15.21 nothing runs after off" test "$(wc -l <"$ticks")" -le "$((before + 1))"
 lerd plugin remove vmsched </dev/null >/dev/null 2>&1
-check "15.20 [partial] it installs again" lerd plugin install "$W/vmsched"
-check_out "15.20 removing the plugin forgot the answer" 'Waiting for your answer' lerd plugin schedule vmsched
+check "15.21 [partial] it installs again" lerd plugin install "$W/vmsched"
+check_out "15.21 removing the plugin forgot the answer" 'Waiting for your answer' lerd plugin schedule vmsched
 lerd plugin remove vmsched </dev/null >/dev/null 2>&1
 
 # A terminal endpoint: keystrokes typed over the websocket reach the shell in
@@ -259,50 +267,185 @@ s.sendall(bytes([0x81, 0x80 | len(bye), 1, 2, 3, 4]) + bytes(b ^ (1, 2, 3, 4)[i 
 s.close()
 PY
 }
-check "15.21 [partial] a plugin with a terminal installs" lerd plugin install "$W/vmterm"
-check_out "15.21 keystrokes over its websocket reach the shell" 'sum-42' term_roundtrip "$name"
-check_out "15.21 the shell runs in the site's folder" "$SITE_DIR" term_roundtrip "$name"
-check "15.21 closing the terminal stops the shell" wait_for 10 bash -c "! kill -0 \$(cat '$DATA/vmterm/pid') 2>/dev/null"
-check_out "15.21 a plain GET lists the site's terminals, none once closed" '^\[\]$' curl -fsS "$UI/api/plugins/vmterm/sh?site=$name"
+check "15.22 [partial] a plugin with a terminal installs" lerd plugin install "$W/vmterm"
+check_out "15.22 keystrokes over its websocket reach the shell" 'sum-42' term_roundtrip "$name"
+check_out "15.22 the shell runs in the site's folder" "$SITE_DIR" term_roundtrip "$name"
+check "15.22 closing the terminal stops the shell" wait_for 10 bash -c "! kill -0 \$(cat '$DATA/vmterm/pid') 2>/dev/null"
+check_out "15.22 a plain GET lists the site's terminals, none once closed" '^\[\]$' curl -fsS "$UI/api/plugins/vmterm/sh?site=$name"
 lerd plugin remove vmterm </dev/null >/dev/null 2>&1
 
 # A share tool: it fetches the site through the proxy lerd hands it, announces
 # a URL, and keeps a child running that stopping the share has to take down.
-write_plugin "$W/vmshare" $'api_version: 1\nname: vmshare\nrequires: [curl]\nshare_tools:\n  - name: tunnel\n    label: VM Share\n    run: bin/share\n    options:\n      - {key: region, label: Region, type: text}\n      - {key: token, label: Token, type: secret}\n' \
-	bin/share $'#!/bin/sh\necho "$LERD_OPTION_REGION $LERD_OPTION_TOKEN" >"$LERD_PLUGIN_DATA/options"\ncurl -fsS -o "$LERD_PLUGIN_DATA/page" "http://127.0.0.1:$LERD_PORT/"\nsleep 300 &\necho $! >"$LERD_PLUGIN_DATA/pid"\necho "{\\"lerd_url\\":\\"https://$LERD_SITE.vmshare.example\\"}"\nwait\n'
-check "15.22 [partial] a plugin with a share tool installs" lerd plugin install "$W/vmshare"
-check_out "15.22 the share menu lists it by its plugin name" '"name":"vmshare:tunnel"' curl -fsS "$UI/api/share-tools"
-check "15.22 [partial] lerd share:option stores a setting" lerd share:option vmshare:tunnel region eu-vm
-check_out "15.22 [partial] the dashboard saves a secret setting" '"ok": ?true' \
+write_plugin "$W/vmshare" $'api_version: 1\nname: vmshare\nrequires: [curl]\nshare_tools:\n  - name: tunnel\n    label: VM Share\n    run: bin/share\n    binary: lerd-vmshare-test\n    install_url: https://vmshare.example/install\n    options:\n      - {key: region, label: Region, type: text}\n      - {key: token, label: Token, type: secret}\n' \
+	bin/share $'#!/bin/sh\necho "$LERD_OPTION_REGION $LERD_OPTION_TOKEN" >"$LERD_PLUGIN_DATA/options"\nlerd-vmshare-test -fsS -o "$LERD_PLUGIN_DATA/page" "http://127.0.0.1:$LERD_PORT/" || exit $?\nsleep 300 &\necho $! >"$LERD_PLUGIN_DATA/pid"\necho "{\\"lerd_url\\":\\"https://$LERD_SITE.vmshare.example\\"}"\nwait\n'
+check "15.23 [partial] a plugin with a share tool installs" lerd plugin install "$W/vmshare"
+check_out "15.23 the share menu lists the unavailable tool with its install hint" \
+	'"name":"vmshare:tunnel"[^}]*"binary":"lerd-vmshare-test","installed":false,"install_url":"https://vmshare\.example/install"' \
+	curl -fsS "$UI/api/share-tools"
+missing_share_tool='vmshare:tunnel requires.*lerd-vmshare-test.*https://vmshare\.example/install'
+check_out "15.23 the dashboard rejects starting a share without the binary" "\"error\":\"$missing_share_tool" \
+	curl -s -X POST -H "X-Lerd-CSRF: 1" "$UI/api/sites/$host/tunnel:start?tool=vmshare:tunnel"
+check_out "15.23 the CLI rejects starting a share without the binary" "$missing_share_tool" \
+	lerd share --tool vmshare:tunnel "$name"
+check_out "15.23 the CLI rejects setting the unavailable tool as the default" "$missing_share_tool" \
+	lerd share:tool vmshare:tunnel
+mkdir -p "$(dirname "$SHARE_BINARY")"
+printf '#!/bin/sh\nexec curl "$@"\n' >"$SHARE_BINARY"
+chmod +x "$SHARE_BINARY"
+check_out "15.23 the share menu enables the tool once the binary is installed" \
+	'"name":"vmshare:tunnel"[^}]*"binary":"lerd-vmshare-test","installed":true' curl -fsS "$UI/api/share-tools"
+check "15.23 [partial] lerd share:option stores a setting" lerd share:option vmshare:tunnel region eu-vm
+check_out "15.23 [partial] the dashboard saves a secret setting" '"ok": ?true' \
 	curl -s -X POST -H "X-Lerd-CSRF: 1" -d '{"tool":"vmshare:tunnel","options":{"token":"vm-s3cret"}}' "$UI/api/share-tools"
-check_out "15.22 the share menu shows the setting and marks the secret set" '"key":"region"[^}]*"value":"eu-vm","set":true},\{"key":"token"[^}]*"set":true' curl -fsS "$UI/api/share-tools"
-check_not "15.22 the secret never leaves through the API" 'vm-s3cret' curl -fsS "$UI/api/share-tools"
-check_out "15.22 lerd share:option shows the secret only as set" 'token +\(set\)' lerd share:option vmshare:tunnel
-check_out "15.22 [partial] starting it from the dashboard answers ok" '"ok": ?true' curl -s -X POST -H "X-Lerd-CSRF: 1" "$UI/api/sites/$host/tunnel:start?tool=vmshare:tunnel"
-check_out "15.22 the site reports the URL the plugin announced" "\"tunnel_url\":\"https://$name\\.vmshare\\.example\"" curl -fsS "$UI/api/sites"
-check_out "15.22 the proxy it was handed serves the site" 'plugins</body>' cat "$DATA/vmshare/page"
-check_out "15.22 it gets its settings as LERD_OPTION_ variables" '^eu-vm vm-s3cret$' cat "$DATA/vmshare/options"
-check_out "15.22 [partial] stopping it answers ok" '"ok": ?true' curl -s -X POST -H "X-Lerd-CSRF: 1" "$UI/api/sites/$host/tunnel:stop"
-check "15.22 stopping it stops what the plugin started" wait_for 10 bash -c "test -s '$DATA/vmshare/pid' && ! kill -0 \$(cat '$DATA/vmshare/pid') 2>/dev/null"
-check "15.22 [partial] lerd share:tool takes it as the default" lerd share:tool vmshare:tunnel
-check_out "15.22 lerd share:tool reports it" '^vmshare:tunnel$' lerd share:tool
+check_out "15.23 the share menu shows the setting and marks the secret set" '"key":"region"[^}]*"value":"eu-vm","set":true},\{"key":"token"[^}]*"set":true' curl -fsS "$UI/api/share-tools"
+check_not "15.23 the secret never leaves through the API" 'vm-s3cret' curl -fsS "$UI/api/share-tools"
+check_out "15.23 lerd share:option shows the secret only as set" 'token +\(set\)' lerd share:option vmshare:tunnel
+check_out "15.23 [partial] starting it from the dashboard answers ok" '"ok": ?true' curl -s -X POST -H "X-Lerd-CSRF: 1" "$UI/api/sites/$host/tunnel:start?tool=vmshare:tunnel"
+check_out "15.23 the site reports the URL the plugin announced" "\"tunnel_url\":\"https://$name\\.vmshare\\.example\"" curl -fsS "$UI/api/sites"
+check_out "15.23 the proxy it was handed serves the site" 'plugins</body>' cat "$DATA/vmshare/page"
+check_out "15.23 it gets its settings as LERD_OPTION_ variables" '^eu-vm vm-s3cret$' cat "$DATA/vmshare/options"
+check_out "15.23 [partial] stopping it answers ok" '"ok": ?true' curl -s -X POST -H "X-Lerd-CSRF: 1" "$UI/api/sites/$host/tunnel:stop"
+check "15.23 stopping it stops what the plugin started" wait_for 10 bash -c "test -s '$DATA/vmshare/pid' && ! kill -0 \$(cat '$DATA/vmshare/pid') 2>/dev/null"
+check "15.23 [partial] lerd share:tool takes it as the default" lerd share:tool vmshare:tunnel
+check_out "15.23 lerd share:tool reports it" '^vmshare:tunnel$' lerd share:tool
 lerd share:tool auto </dev/null >/dev/null 2>&1
 # The same tool from a terminal: the dashboard shows it as a CLI share, and
 # stopping it there takes down the plugin's child as well.
 rm -f "$DATA/vmshare/pid"
 setsid lerd share --tool vmshare:tunnel "$name" </dev/null >"$W/cli-share.log" 2>&1 &
 cli_share=$!
-check "15.22 lerd share --tool shows on the dashboard as a CLI share" wait_for 30 bash -c "curl -fsS '$UI/api/sites' | grep -q '\"tunnel_url\":\"https://$name\\.vmshare\\.example\",\"tunnel_tool\":\"vmshare:tunnel\",\"tunnel_external\":true'"
-check_out "15.22 [partial] stopping the CLI share from the dashboard answers ok" '"ok": ?true' curl -s -X POST -H "X-Lerd-CSRF: 1" "$UI/api/sites/$host/tunnel:stop"
-check "15.22 the CLI share ends" wait_for 10 bash -c "! kill -0 $cli_share 2>/dev/null"
-check "15.22 and what the plugin started ends with it" wait_for 10 bash -c "test -s '$DATA/vmshare/pid' && ! kill -0 \$(cat '$DATA/vmshare/pid') 2>/dev/null"
+check "15.23 lerd share --tool shows on the dashboard as a CLI share" wait_for 30 bash -c "curl -fsS '$UI/api/sites' | grep -q '\"tunnel_url\":\"https://$name\\.vmshare\\.example\",\"tunnel_tool\":\"vmshare:tunnel\",\"tunnel_external\":true'"
+check_out "15.23 [partial] stopping the CLI share from the dashboard answers ok" '"ok": ?true' curl -s -X POST -H "X-Lerd-CSRF: 1" "$UI/api/sites/$host/tunnel:stop"
+check "15.23 the CLI share ends" wait_for 10 bash -c "! kill -0 $cli_share 2>/dev/null"
+check "15.23 and what the plugin started ends with it" wait_for 10 bash -c "test -s '$DATA/vmshare/pid' && ! kill -0 \$(cat '$DATA/vmshare/pid') 2>/dev/null"
+# Ended in the terminal instead: the dashboard has to drop it without a dashboard action.
+cli_seen="curl -fsS '$UI/api/sites' | grep -q '\"tunnel_url\":\"https://$name\\.vmshare\\.example\",\"tunnel_tool\":\"vmshare:tunnel\",\"tunnel_external\":true'"
+setsid lerd share --tool vmshare:tunnel "$name" </dev/null >"$W/cli-share.log" 2>&1 &
+cli_share=$!
+check "15.23 a CLI share shows on the dashboard within seconds" wait_for 5 bash -c "$cli_seen"
+kill -TERM "$cli_share" 2>/dev/null
+# Gone means the dashboard answered without it, not that it failed to answer.
+cli_gone="s=\$(curl -fsS '$UI/api/sites') && ! grep -q '\"tunnel_url\":\"https://$name\\.vmshare\\.example\"' <<<\"\$s\""
+check "15.23 ending it in the terminal clears it from the dashboard" wait_for 5 bash -c "$cli_gone"
 lerd plugin remove vmshare </dev/null >/dev/null 2>&1
 
-check "15.18 [partial] lerd plugin remove takes the plugin away" lerd plugin remove vmplug
-check "15.18 its data folder is kept" test -s "$DATA/vmplug/events.log"
+write_plugin "$W/vmmail" 'api_version: 1
+name: vmmail
+notifications: true
+provides:
+  mail_notification: bin/mail
+' bin/mail '#!/bin/sh
+echo "$1 $LERD_MAIL" >>"$LERD_PLUGIN_DATA/mails"
+'
+rm -f "$DATA/vmmail/mails"
+check "15.24 [partial] a plugin providing mail_notification installs" lerd plugin install "$W/vmmail"
+lerd service start mailpit </dev/null >/dev/null 2>&1
+mailpit_at() { podman port lerd-mailpit "$1/tcp" 2>/dev/null | grep -m1 -o '[0-9]*$'; }
+wait_for 30 curl -fsS "http://127.0.0.1:$(mailpit_at 8025)/api/v1/info"
+send_mail() {
+	# python, not curl: silverblue's curl is built without smtp.
+	python3 -I -c 'import smtplib, sys
+smtplib.SMTP("127.0.0.1", int(sys.argv[1])).sendmail("vm@example.test", ["vm@example.test"],
+    "From: vm@example.test\r\nTo: vm@example.test\r\nSubject: %s\r\n\r\nhi\r\n" % sys.argv[2])' "$(mailpit_at 1025)" "$1"
+}
+# Subjects carry the run's pid, since the bell keeps what earlier runs sent.
+bell_has="curl -fsS '$UI/api/notifications' | grep -q"
+check "15.24 [partial] Mailpit takes a mail" send_mail "vmmail-before-$$"
+check "15.24 lerd announces it while the plugin is not allowed to" wait_for 10 bash -c "$bell_has vmmail-before-$$"
+check "15.24 and the plugin is not run" test ! -e "$DATA/vmmail/mails"
+check "15.24 [partial] the plugin is allowed to notify" lerd plugin notifications vmmail on
+# Mailpit reports one mail a second.
+sleep 2
+check "15.24 [partial] Mailpit takes another" send_mail "vmmail-after-$$"
+check "15.24 the plugin is run for it" wait_for 10 test -s "$DATA/vmmail/mails"
+check_out "15.24 once, with that mail's id" "^1 send vmmail-after-$$\$" bash -c "
+	read -r action id <'$DATA/vmmail/mails'
+	echo \$(wc -l <'$DATA/vmmail/mails') \$action \$(curl -fsS http://127.0.0.1:$(mailpit_at 8025)/api/v1/message/\$id | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"Subject\"])')"
+check "15.24 and lerd leaves it to the plugin" bash -c "bell=\$(curl -fsS '$UI/api/notifications') && ! grep -q vmmail-after-$$ <<<\"\$bell\""
+lerd plugin remove vmmail </dev/null >/dev/null 2>&1
+
+# A long-lived process: nothing runs until the plugin starts it, lerd keeps it
+# running, and stopping or removing the plugin takes it down with its unit.
+write_plugin "$W/vmproc" $'api_version: 1\nname: vmproc\nrequires: [curl]\ncommands:\n  - {name: api, run: bin/api}\nprocesses:\n  - {name: server, run: bin/server}\n' \
+	bin/server $'#!/bin/sh\necho "$LERD_PROCESS $LERD_SURFACE $(pwd)" >"$LERD_PLUGIN_DATA/env"\necho $$ >"$LERD_PLUGIN_DATA/pid"\nexec sleep 600\n' \
+	bin/api $'#!/bin/sh\nexec curl -fsS -X "$1" -H "X-Lerd-Plugin-Token: $LERD_API_TOKEN" "$LERD_API_URL/api/plugin-processes$2"\n'
+check "15.27 [partial] a plugin with a process installs" lerd plugin install "$W/vmproc"
+check "15.27 nothing runs before it is started" test ! -e "$DATA/vmproc/pid"
+check_out "15.27 a start the user has not allowed is refused" 'lerd plugin process on vmproc' lerd plugin process start vmproc server
+check "15.27 [partial] lerd plugin process on allows it" lerd plugin process on vmproc
+check "15.27 [partial] the plugin starts it through the API with its token" lerd vmproc:api POST /server/start
+# readlink: on bazzite /home links to /var/home, and pwd prints the resolved path.
+check "15.27 it runs in the plugin's folder with its name" wait_for 15 grep -qx "server process $(readlink -f "$PDIR")/vmproc" "$DATA/vmproc/env"
+check_out "15.27 lerd plugin process status shows it active" 'server +active' lerd plugin process status vmproc
+check_out "15.27 lerd status lists it" 'vmproc/server' lerd status
+check_out "15.27 the dashboard's services list carries it for the Workers card" '"plugin_process":"vmproc/server"' curl -fsS "$UI/api/services"
+check_out "15.27 the API lists it" '"name":"server","state":"active"' lerd vmproc:api GET ""
+first=$(cat "$DATA/vmproc/pid")
+kill -9 "$first" 2>/dev/null
+check "15.27 lerd starts it again when it dies" wait_for 20 bash -c "test \"\$(cat '$DATA/vmproc/pid')\" != '$first' && kill -0 \$(cat '$DATA/vmproc/pid')"
+check "15.27 [partial] lerd plugin process stop stops it" lerd plugin process stop vmproc server
+check "15.27 the process ends" wait_for 15 bash -c "! kill -0 \$(cat '$DATA/vmproc/pid') 2>/dev/null"
+check_out "15.27 its unit is gone" 'server +inactive' lerd plugin process status vmproc
+check "15.27 [partial] lerd plugin process start starts it again" lerd plugin process start vmproc server
+check "15.27 [partial] lerd plugin process off takes the allowance back" lerd plugin process off vmproc
+check "15.27 and stops it" wait_for 15 bash -c "! kill -0 \$(cat '$DATA/vmproc/pid') 2>/dev/null"
+check "15.27 [partial] allowed and started once more" bash -c "lerd plugin process on vmproc && lerd plugin process start vmproc server"
+check "15.27 [partial] removing the plugin" lerd plugin remove vmproc
+check "15.27 stops its process" wait_for 15 bash -c "! kill -0 \$(cat '$DATA/vmproc/pid') 2>/dev/null"
+
+# A site process: one unit per site the plugin starts it for, which pauses,
+# sleeps and unlinks with that site.
+write_plugin "$W/vmsite" $'api_version: 1\nname: vmsite\nprocesses:\n  - {name: tunnel, run: bin/tunnel, site: true}\n  - {name: hub, run: bin/tunnel}\n' \
+	bin/tunnel $'#!/bin/sh\nk=${LERD_SITE:-hub}\necho "$LERD_SITE $LERD_DOMAIN" >"$LERD_PLUGIN_DATA/env-$k"\necho $$ >"$LERD_PLUGIN_DATA/pid-$k"\nexec sleep 600\n'
+siteproc_up() { kill -0 "$(cat "$DATA/vmsite/pid-$1" 2>/dev/null)" 2>/dev/null; }
+siteproc_down() { ! siteproc_up "$1"; }
+check "15.29 [partial] a plugin with a site process installs" lerd plugin install "$W/vmsite"
+check "15.29 [partial] allowed to run in the background" lerd plugin process on vmsite
+check_out "15.29 a start without a site is refused" 'runs for a site' lerd plugin process start vmsite tunnel
+check "15.29 [partial] started for the site" lerd plugin process start vmsite tunnel --site "$name"
+check "15.29 it gets its site" wait_for 15 grep -qx "$name $host" "$DATA/vmsite/env-$name"
+check_out "15.29 lerd plugin process status names the site" "tunnel +$name +active" lerd plugin process status vmsite
+check_out "15.29 lerd status lists it" "vmsite/tunnel@$name" lerd status
+check_out "15.29 the site's Workers card lists it" '"label":"vmsite/tunnel"' curl -fsS "$UI/api/sites"
+toggle() { curl -s -X POST -H "X-Lerd-CSRF: 1" "$UI/api/sites/$host/worker:plugin-vmsite-tunnel:$1"; }
+check_out "15.29 [partial] its switch on the card stops it" '"ok": ?true' toggle stop
+check "15.29 the switch's stop ends it" wait_for 15 siteproc_down "$name"
+check_out "15.29 [partial] and its switch starts it again" '"ok": ?true' toggle start
+check "15.29 the switch's start runs it" wait_for 15 siteproc_up "$name"
+check "15.29 [partial] lerd pause" lerd pause "$name"
+check "15.29 pausing the site stops it" wait_for 15 siteproc_down "$name"
+check_out "15.29 and removes its unit" 'tunnel +inactive' lerd plugin process status vmsite
+check_out "15.29 a start for the paused site is refused" 'paused' lerd plugin process start vmsite tunnel --site "$name"
+check "15.29 [partial] lerd unpause" lerd unpause "$name"
+check "15.29 unpausing brings it back" wait_for 15 siteproc_up "$name"
+check "15.29 [partial] a process that belongs to no site is started" lerd plugin process start vmsite hub
+check "15.29 [partial] lerd idle on with a 1m timeout, services sleeping too" bash -c "lerd idle on && lerd idle timeout 1m && lerd idle services on"
+check "15.29 it sleeps with its idle site" wait_for 150 siteproc_down "$name"
+check "15.29 the one that belongs to no site sleeps once every site is idle" wait_for 150 siteproc_down hub
+curl -ks -o /dev/null "http://$host/"
+check "15.29 a request to the site wakes it" wait_for 60 siteproc_up "$name"
+check "15.29 and wakes the one that belongs to no site" wait_for 60 siteproc_up hub
+check "15.29 the one that belongs to no site sleeps again" wait_for 150 siteproc_down hub
+check "15.29 [partial] lerd idle off" bash -c "lerd idle services off; lerd idle off"
+check "15.29 turning idle off wakes it" wait_for 60 siteproc_up hub
+gone=$PROJECTS/vmsitegone
+mkdir -p "$gone" && echo '<?php echo 1;' >"$gone/index.php"
+check "15.29 [partial] a second site is linked" bash -c "cd '$gone' && lerd link"
+gname=$(site_name "$gone")
+check "15.29 [partial] started for the second site too" lerd plugin process start vmsite tunnel --site "$gname"
+check "15.29 it runs beside the first" wait_for 15 siteproc_up "$gname"
+check "15.29 [partial] the second site is unlinked" bash -c "cd '$gone' && lerd unlink </dev/null"
+check "15.29 unlinking stops its process" wait_for 15 siteproc_down "$gname"
+check "15.29 and leaves the first site's running" siteproc_up "$name"
+rm -rf "${gone:?}"
+check "15.29 [partial] removing the plugin" lerd plugin remove vmsite
+check "15.29 stops the site's process" wait_for 15 siteproc_down "$name"
+
+check "15.19 [partial] lerd plugin remove takes the plugin away" lerd plugin remove vmplug
+check "15.19 its data folder is kept" test -s "$DATA/vmplug/events.log"
 check "15.6 [partial] lerd mcp:eject runs once the plugin is gone" lerd mcp:eject --path "$SITE_DIR"
 check "15.6 the removed plugin's skill is taken away" test ! -e "$SITE_DIR/.claude/skills/lerd-vmplug/SKILL.md"
 
-check "15.19 lerd plugin search against plugins.lerd.sh answers" lerd plugin search
-expect_200 "15.19" "http://$host/"
+check "15.20 lerd plugin search against plugins.lerd.sh answers" lerd plugin search
+expect_200 "15.20" "http://$host/"
 cleanup

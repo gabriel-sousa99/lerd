@@ -159,6 +159,7 @@ func RunPHPVersionCaptureEnv(cwd, version string, args []string, extraEnv []stri
 	podman.EnsurePathMounted(cwd, version)
 	if !infoOnly {
 		ensureContainerBindings(cwd)
+		warnImageNode(cwd)
 	}
 
 	// PHP runs the first non-option operand as its script. When that script is an
@@ -207,11 +208,15 @@ func RunPHPVersionCaptureEnv(cwd, version string, args []string, extraEnv []stri
 		execFlags = append(execFlags, "-t")
 	}
 
+	instEnv, err := shimInstanceEnv(cwd, args)
+	if err != nil {
+		return 0, err
+	}
 	cmdArgs := append(execFlags, "-w", cwd)
 	cmdArgs = append(cmdArgs, containerExecEnvArgs(cwd)...)
 	// extraEnv is applied last so an explicit caller like `lerd profile run`
 	// wins over the shared environment.
-	for _, e := range extraEnv {
+	for _, e := range append(instEnv, extraEnv...) {
 		cmdArgs = append(cmdArgs, "--env", e)
 	}
 	cmdArgs = append(cmdArgs, container, "php")
@@ -327,4 +332,14 @@ func spxPassthroughEnv(environ []string) []string {
 		out = append(out, "SPX_REPORT=full")
 	}
 	return out
+}
+
+// shimInstanceEnv carries the caller's LERD_INSTANCE into the container, as the
+// native runtime's host exec already does, so `LERD_INSTANCE=eu php artisan …`
+// runs as eu. Unset is the main, and where there are no instances it means nothing.
+func shimInstanceEnv(cwd string, args []string) ([]string, error) {
+	if i := phpScriptArgIndex(args); i >= 0 {
+		args = args[i:]
+	}
+	return phpDet.InstanceEnv(cwd, "", os.Getenv("LERD_INSTANCE"), args)
 }

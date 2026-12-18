@@ -100,6 +100,9 @@ type idleEngine struct {
 	// activity keys that keep each one awake, refreshed every tick.
 	sleeping map[string]bool
 	svcKeys  map[string][]string
+	// procsAsleep says plugin processes that belong to no site are asleep, so a
+	// request wakes them without reading the disk.
+	procsAsleep bool
 	// svcMu runs one service suspend or wake at a time, so a site's workers
 	// resume only after the services they need are up.
 	svcMu sync.Mutex
@@ -142,6 +145,7 @@ func newIdleEngine(t *idle.Tracker) *idleEngine {
 	for _, name := range config.IdleSuspendedServices() {
 		e.sleeping[name] = true
 	}
+	e.procsAsleep = len(config.IdleSuspendedPluginProcesses()) > 0
 	// Seed from persisted state so a lerd-ui restart remembers which sites and
 	// worktrees are suspended and resumes them on the next request rather than
 	// leaving their workers stopped with no memory.
@@ -295,6 +299,7 @@ func (e *idleEngine) tick() {
 		e.tickWorktrees(&s, enabled, timeout, now)
 	}
 	e.tickServices(enabled && cfg.IdleSuspend.Services, timeout, now)
+	e.tickPluginProcesses(enabled && cfg.IdleSuspend.Services, timeout, now, reg.Sites)
 }
 
 // tickWorktrees evaluates each of the site's worktrees for suspend/resume, read
@@ -399,6 +404,7 @@ func (e *idleEngine) OnActivity(key string) {
 		return
 	}
 	e.wakeServicesAsync(e.sleepingFor(key))
+	e.wakePluginProcessesAsync()
 	e.mu.Lock()
 	suspended := e.suspended[key]
 	e.mu.Unlock()
@@ -456,7 +462,7 @@ func (e *idleEngine) anyInFlight() bool {
 // non-empty idle-suspended worker list on disk. A read error returns true so the
 // drain keeps retrying rather than giving up and stranding a worker.
 func persistedIdleSuspendExists() bool {
-	if len(config.IdleSuspendedServices()) > 0 {
+	if len(config.IdleSuspendedServices()) > 0 || len(config.IdleSuspendedPluginProcesses()) > 0 {
 		return true
 	}
 	reg, err := config.LoadSites()
@@ -533,6 +539,12 @@ func (e *idleEngine) ResumeAllSuspended() {
 		publishSitesChanged()
 	}
 	e.wakeServicesNow(e.sleepingNames())
+	if asleep := asleepGlobalProcesses(); len(asleep) > 0 {
+		wakeGlobalProcesses(asleep)
+		e.mu.Lock()
+		e.procsAsleep = len(asleepGlobalProcesses()) > 0
+		e.mu.Unlock()
+	}
 }
 
 // worktreePathForBase resolves a worktree's checkout dir from its unit-slug base
@@ -603,6 +615,9 @@ func (e *idleEngine) resume(siteName string) {
 		if err != nil {
 			return
 		}
+		if e.handOverToPause(siteName, site) {
+			return
+		}
 		e.wakeServicesNow(e.sleepingFor(siteName)) // workers need their services up
 		workers := site.IdleSuspendedWorkers
 		resumeWorkers(site, workers)
@@ -668,6 +683,9 @@ func (e *idleEngine) resumeWorktree(siteName, wtBase, wtPath string) {
 		if err != nil {
 			return
 		}
+		if e.handOverToPause(key, site) {
+			return
+		}
 		e.wakeServicesNow(e.sleepingFor(key))
 		var workers []string
 		if site.WorktreeIdleSuspended != nil {
@@ -683,6 +701,22 @@ func (e *idleEngine) resumeWorktree(siteName, wtBase, wtPath string) {
 		fmt.Printf("[idle] resumed %s (worktree %s): %v\n", siteName, wtBase, workers)
 		publishSitesChanged()
 	})
+}
+
+// handOverToPause keeps a paused site asleep: its sleep lists, left by a lerd
+// that predates the pause taking them over, move into its paused workers so
+// unpause restarts them. Reports whether the site was paused.
+func (e *idleEngine) handOverToPause(key string, site *config.Site) bool {
+	if !site.Paused {
+		return false
+	}
+	if err := config.HandIdleWorkersToPause(site.Name); err != nil {
+		fmt.Printf("[WARN] idle hand-over to pause %s: %v\n", site.Name, err)
+	}
+	e.mu.Lock()
+	e.suspended[key] = false
+	e.mu.Unlock()
+	return true
 }
 
 func (e *idleEngine) clearInFlight(siteName string) {

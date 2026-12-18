@@ -1,4 +1,4 @@
-import { render, screen, fireEvent } from '@testing-library/svelte';
+import { render, screen, fireEvent, within } from '@testing-library/svelte';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import PhpPage from './PhpPage.svelte';
 
@@ -35,8 +35,22 @@ describe('PhpPage', () => {
 
     await fireEvent.click(screen.getByRole('button', { name: 'Update all' }));
 
-    expect(screen.getByText('PHP 8.4')).toBeInTheDocument();
-    expect(screen.queryByText('PHP 8.3')).toBeNull();
+    const dialog = within(screen.getByRole('dialog'));
+    expect(dialog.getByText('PHP 8.4')).toBeInTheDocument();
+    expect(dialog.queryByText('PHP 8.3')).toBeNull();
+  });
+
+  it('checks every version for updates from the header', async () => {
+    const calls: string[] = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      calls.push((init?.method ?? 'GET') + ' ' + url);
+      return new Response('{"ok":true}', { status: 200 });
+    }) as unknown as typeof fetch;
+    render(PhpPage);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Check for updates' }));
+
+    expect(calls.some((c) => c.startsWith('POST ') && c.endsWith('/api/php-versions/check-updates'))).toBe(true);
   });
 
   it('leaves Update all to the viewer with control', () => {
@@ -44,16 +58,28 @@ describe('PhpPage', () => {
     status.update((s) => ({ ...s, php_fpms: [{ version: '8.4', running: true, update_available: true }] as never }));
     render(PhpPage);
     expect(screen.queryByRole('button', { name: 'Update all' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Check for updates' })).toBeNull();
   });
 
-  // The page heads like every other system page: one title and its action in
-  // the strip, the versions under it on the page.
-  it('heads the page with the title and the install action, versions below', () => {
+  // Every runtime page lists its versions as rows and installs from the last
+  // one, so the header carries only the title.
+  it('installs from the last row of the version list, not the header', () => {
     const { container } = render(PhpPage);
     const header = container.querySelector('.page-header')!;
     expect(header.textContent).toContain('PHP');
-    expect(header.contains(screen.getByRole('button', { name: /install php/i }))).toBe(true);
-    expect(header.contains(screen.getByText('8.4'))).toBe(false);
+    const install = screen.getByRole('button', { name: /install php/i });
+    expect(header.contains(install)).toBe(false);
+    expect(screen.getByRole('button', { name: /PHP 8\.4/ }).compareDocumentPosition(install) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  // The controls act on one version, so they ride on the row that is picked.
+  // Xdebug is per version, so every row carries its own toggle, not just the picked one.
+  it('puts Xdebug on every version row', () => {
+    render(PhpPage, { props: { initialVersion: '8.4' } });
+    const xdebug = screen.getAllByText('Xdebug');
+    expect(xdebug).toHaveLength(2);
+    const row = screen.getByRole('button', { name: /PHP 8\.3/ }).parentElement!;
+    expect(xdebug.some((x) => row.contains(x))).toBe(true);
   });
 
   // A notification opens #system/php-8.4 on a fresh page, before the list has
@@ -70,5 +96,32 @@ describe('PhpPage', () => {
     phpVersionsLoaded.set(true);
     await Promise.resolve();
     expect(location.hash).toBe('#system/php-8.4');
+  });
+});
+
+describe('PhpPage default version', () => {
+  beforeEach(() => {
+    phpVersions.set(['8.4', '8.3']);
+    phpVersionsLoaded.set(true);
+    status.update((s) => ({ ...s, php_fpms: [], php_default: '8.4' }));
+    accessMode.set({ localControl: true, local: true, lanExposed: false, checked: true });
+  });
+
+  // Picked on the row, the way Node's default is, not from a menu.
+  it('saves the default as soon as a version is picked', async () => {
+    const calls: string[] = [];
+    globalThis.fetch = (async (url: string) => {
+      calls.push(String(url));
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch;
+    render(PhpPage);
+    await fireEvent.click(screen.getByRole('radio', { name: 'PHP 8.3' }));
+    expect(calls.some((u) => u.includes('8.3') && u.includes('set-default'))).toBe(true);
+  });
+
+  it('marks the current default as picked', () => {
+    render(PhpPage);
+    expect(screen.getByRole('radio', { name: 'PHP 8.4' }).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByRole('radio', { name: 'PHP 8.3' }).getAttribute('aria-checked')).toBe('false');
   });
 });

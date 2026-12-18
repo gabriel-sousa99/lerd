@@ -82,31 +82,33 @@ func ToolActions() map[string][]string {
 // action dispatcher (dispatchWorktree) and is routed directly in handleToolCall.
 var groupDispatch = map[string]map[string]handlerFn{
 	"site": {
-		"list":           func(a map[string]any) (any, *rpcError) { return execSites() },
-		"link":           execSiteLink,
-		"unlink":         execSiteUnlink,
-		"domain_add":     execSiteDomainAdd,
-		"domain_remove":  execSiteDomainRemove,
-		"group_assign":   execSiteGroupAssign,
-		"group_unassign": execSiteGroupUnassign,
-		"group_label":    execSiteGroupLabel,
-		"group_db":       execSiteGroupDB,
-		"group_list":     execSiteGroupList,
-		"tls_enable":     execSecure,
-		"tls_disable":    execUnsecure,
-		"tls_renew":      execRenew,
-		"php":            execSitePHP,
-		"node":           execSiteNode,
-		"pause":          execSitePause,
-		"unpause":        execSiteUnpause,
-		"restart":        execSiteRestart,
-		"rebuild":        execSiteRebuild,
-		"runtime":        execSiteRuntime,
-		"nginx_read":     execSiteNginxRead,
-		"nginx_write":    execSiteNginxWrite,
-		"nginx_reset":    execSiteNginxReset,
-		"park":           execPark,
-		"unpark":         execUnpark,
+		"list":            func(a map[string]any) (any, *rpcError) { return execSites() },
+		"link":            execSiteLink,
+		"unlink":          execSiteUnlink,
+		"domain_add":      execSiteDomainAdd,
+		"domain_remove":   execSiteDomainRemove,
+		"instance_add":    execInstanceAdd,
+		"instance_remove": execInstanceRemove,
+		"group_assign":    execSiteGroupAssign,
+		"group_unassign":  execSiteGroupUnassign,
+		"group_label":     execSiteGroupLabel,
+		"group_db":        execSiteGroupDB,
+		"group_list":      execSiteGroupList,
+		"tls_enable":      execSecure,
+		"tls_disable":     execUnsecure,
+		"tls_renew":       execRenew,
+		"php":             execSitePHP,
+		"node":            execSiteNode,
+		"pause":           execSitePause,
+		"unpause":         execSiteUnpause,
+		"restart":         execSiteRestart,
+		"rebuild":         execSiteRebuild,
+		"runtime":         execSiteRuntime,
+		"nginx_read":      execSiteNginxRead,
+		"nginx_write":     execSiteNginxWrite,
+		"nginx_reset":     execSiteNginxReset,
+		"park":            execPark,
+		"unpark":          execUnpark,
 	},
 	"service": {
 		"start":               execServiceStart,
@@ -134,6 +136,7 @@ var groupDispatch = map[string]map[string]handlerFn{
 		"check_updates":       execServiceCheckUpdates,
 		"entities":            execServiceEntities,
 		"entity_action":       execServiceEntityAction,
+		"use":                 execServiceUse,
 	},
 	"db": {
 		"list":            execDBList,
@@ -145,6 +148,7 @@ var groupDispatch = map[string]map[string]handlerFn{
 		"snapshot":        execDBSnapshot,
 		"snapshots":       execDBSnapshots,
 		"restore":         execDBRestore,
+		"restore_status":  execDBRestoreStatus,
 		"snapshot_delete": execDBSnapshotDelete,
 		"snapshot_keep":   execDBSnapshotKeep,
 		"auto":            execDBAuto,
@@ -172,6 +176,12 @@ var groupDispatch = map[string]map[string]handlerFn{
 		"ini_read":       execPHPIniRead,
 		"ini_write":      execPHPIniWrite,
 		"ini_reset":      execPHPIniReset,
+		"lang_list":      execLangList,
+		"lang_install":   execLangInstall,
+		"lang_use":       execLangUse,
+		"updates":        execRuntimeUpdates,
+		"update":         execRuntimeUpdate,
+		"trust_host_ca":  execTrustHostCA,
 	},
 	"worker": {
 		"start":  execWorkerStart,
@@ -185,16 +195,16 @@ var groupDispatch = map[string]map[string]handlerFn{
 		// the group action into the selector it expects.
 		"mode_get": func(a map[string]any) (any, *rpcError) { a["action"] = "get"; return execWorkersMode(a) },
 		"mode_set": func(a map[string]any) (any, *rpcError) { a["action"] = "set"; return execWorkersMode(a) },
-		// queue_start/queue_stop are the queue worker's own spelling of
-		// start/stop, kept because assistants reach for them by name.
-		"queue_start":    func(a map[string]any) (any, *rpcError) { a["worker"] = "queue"; return execWorkerStart(a) },
-		"queue_stop":     func(a map[string]any) (any, *rpcError) { a["worker"] = "queue"; return execWorkerStop(a) },
-		"horizon_start":  execHorizonStart,
-		"horizon_stop":   execHorizonStop,
-		"reverb_start":   execReverbStart,
-		"reverb_stop":    execReverbStop,
-		"schedule_start": execScheduleStart,
-		"schedule_stop":  execScheduleStop,
+		// The framework workers' own spellings of start/stop, kept because
+		// assistants reach for them by name; each is worker start or stop.
+		"queue_start":    namedWorker("queue", execWorkerStart),
+		"queue_stop":     namedWorker("queue", execWorkerStop),
+		"horizon_start":  namedWorker("horizon", execWorkerStart),
+		"horizon_stop":   namedWorker("horizon", execWorkerStop),
+		"reverb_start":   namedWorker("reverb", execWorkerStart),
+		"reverb_stop":    namedWorker("reverb", execWorkerStop),
+		"schedule_start": namedWorker("schedule", execWorkerStart),
+		"schedule_stop":  namedWorker("schedule", execWorkerStop),
 		"stripe_start":   execStripeListen,
 		"stripe_stop":    execStripeListenStop,
 		"stripe_config":  execStripeConfig,
@@ -266,10 +276,11 @@ var groupDispatch = map[string]map[string]handlerFn{
 		"move":   execWorkspaceMove,
 	},
 	"plugin": {
-		"guide":   execPluginGuide,
-		"new":     execPluginNew,
-		"list":    execPluginList,
-		"install": execPluginInstall,
+		"guide":    execPluginGuide,
+		"new":      execPluginNew,
+		"list":     execPluginList,
+		"install":  execPluginInstall,
+		"failures": execPluginFailures,
 	},
 }
 
@@ -340,25 +351,27 @@ func sortedActions(m map[string]handlerFn) []string {
 func siteTool() mcpTool {
 	return mcpTool{
 		Name:        "site",
-		Description: "Manage sites. action: list (discover sites — CALL FIRST), link, unlink, domain_add, domain_remove, group_assign, group_unassign, group_label, group_db, group_list, tls_enable, tls_disable, tls_renew, php, node, pause, unpause, restart, rebuild, runtime, nginx_read, nginx_write, nginx_reset, park, unpark.",
+		Description: "Manage sites. action: list (discover sites — CALL FIRST), link, unlink, domain_add, domain_remove, instance_add (the checkout served again with its own domain, .env values and db), instance_remove (keeps its dbs), group_assign, group_unassign, group_label, group_db, group_list, tls_enable, tls_disable, tls_renew, php, node, pause, unpause, restart, rebuild, runtime, nginx_read, nginx_write, nginx_reset, park, unpark.",
 		InputSchema: mcpSchema{
 			Type: "object",
 			Properties: map[string]mcpProp{
-				"action":   {Type: "string", Enum: []string{"list", "link", "unlink", "domain_add", "domain_remove", "group_assign", "group_unassign", "group_label", "group_db", "group_list", "tls_enable", "tls_disable", "tls_renew", "php", "node", "pause", "unpause", "restart", "rebuild", "runtime", "nginx_read", "nginx_write", "nginx_reset", "park", "unpark"}},
-				"path":     {Type: "string", Description: "Targets the site by directory (link, unlink, domain_*, group_* [the secondary], park, unpark). Defaults to cwd."},
-				"site":     {Type: "string", Description: "Targets the site by name from action=list (php, node, tls_*, pause, unpause, restart, rebuild, runtime, nginx_*). group_* use path, not site."},
-				"name":     {Type: "string", Description: "link: site name without .test TLD."},
-				"domain":   {Type: "string", Description: "domain_add/remove: domain without .test TLD."},
-				"main":     {Type: "string", Description: "group_assign: main site name/domain."},
-				"label":    {Type: "string", Description: "group_assign/group_label: subdomain label."},
-				"share_db": {Type: "boolean", Description: "group_assign: share the main's DB."},
-				"db":       {Type: "string", Enum: []string{"share", "separate"}, Description: "group_db."},
-				"version":  {Type: "string", Description: "php/node: target version."},
-				"branch":   {Type: "string", Description: "Optional worktree branch (php/node/nginx_*)."},
-				"content":  {Type: "string", Description: "nginx_write: full nginx config."},
-				"scope":    {Type: "string", Enum: []string{"server", "location"}, Description: "nginx_*: server (default) or location. Only a location override can change fastcgi_param or proxy_set_header."},
-				"runtime":  {Type: "string", Enum: []string{"fpm", "frankenphp"}, Description: "runtime: target runtime."},
-				"worker":   {Type: "boolean", Description: "runtime: frankenphp worker mode."},
+				"action":      {Type: "string", Enum: []string{"list", "link", "unlink", "domain_add", "domain_remove", "instance_add", "instance_remove", "group_assign", "group_unassign", "group_label", "group_db", "group_list", "tls_enable", "tls_disable", "tls_renew", "php", "node", "pause", "unpause", "restart", "rebuild", "runtime", "nginx_read", "nginx_write", "nginx_reset", "park", "unpark"}},
+				"path":        {Type: "string", Description: "Targets the site by directory (link, unlink, domain_*, group_* [the secondary], park, unpark). Defaults to cwd."},
+				"site":        {Type: "string", Description: "Targets the site by name from action=list (php, node, tls_*, pause, unpause, restart, rebuild, runtime, nginx_*). group_* use path, not site."},
+				"name":        {Type: "string", Description: "link: site name without .test TLD. instance_*: instance name."},
+				"domain":      {Type: "string", Description: "domain_add/remove: domain without .test TLD. instance_add: default <name>.<site domain>."},
+				"instance_db": {Type: "string", Enum: []string{"empty", "clone-main"}, Description: "instance_add: empty (default, migrated) or a copy of the main's."},
+				"env":         {Type: "array", Items: stringItems, Description: `instance_add: ["KEY=VALUE", ...].`},
+				"main":        {Type: "string", Description: "group_assign: main site name/domain."},
+				"label":       {Type: "string", Description: "group_assign/group_label: subdomain label."},
+				"share_db":    {Type: "boolean", Description: "group_assign: share the main's DB."},
+				"db":          {Type: "string", Enum: []string{"share", "separate"}, Description: "group_db."},
+				"version":     {Type: "string", Description: "php/node: target version."},
+				"branch":      {Type: "string", Description: "Optional worktree branch (php/node/nginx_*)."},
+				"content":     {Type: "string", Description: "nginx_write: full nginx config."},
+				"scope":       {Type: "string", Enum: []string{"server", "location"}, Description: "nginx_*: server (default) or location. Only a location override can change fastcgi_param or proxy_set_header."},
+				"runtime":     {Type: "string", Enum: []string{"fpm", "frankenphp"}, Description: "runtime: target runtime."},
+				"worker":      {Type: "boolean", Description: "runtime: frankenphp worker mode."},
 			},
 			Required: []string{"action"},
 		},
@@ -368,11 +381,11 @@ func siteTool() mcpTool {
 func serviceTool() mcpTool {
 	return mcpTool{
 		Name:        "service",
-		Description: "Manage services (built-in + custom). action: start, stop, restart, pin, unpin, update, rollback, migrate, remove, reinstall, add, expose, port, env, config_read, config_write, config_restore, config_reset, config_list_backups, preset_list, preset_search, preset_install, check_updates, entities, entity_action. entities lists what a service holds beyond databases (buckets, etc.) with the actions each kind supports; databases have their own tool. preset_search browses the store (name=filter). update=pull; migrate=dump+restore; reinstall reset_data wipes data; remove remove_data renames data aside. An action that would pull discloses the image size and fetches nothing until confirm: true. Both snapshot the DBs first, restorable with db restore all_databases.",
+		Description: "Manage services (built-in + custom). action: start, stop, restart, pin, unpin, update, rollback, migrate, remove, reinstall, add, expose, port, env, config_read, config_write, config_restore, config_reset, config_list_backups, preset_list, preset_search, preset_install, check_updates, entities, entity_action, use. use points the project at a server the user added with lerd service external. entities lists what a service holds beyond databases (buckets, etc.) with the actions each kind supports; databases have their own tool. preset_search browses the store (name=filter). update=pull; migrate=dump+restore; reinstall reset_data wipes data; remove remove_data renames data aside. An action that would pull discloses the image size and fetches nothing until confirm: true. Both snapshot the DBs first, restorable with db restore all_databases.",
 		InputSchema: mcpSchema{
 			Type: "object",
 			Properties: map[string]mcpProp{
-				"action":         {Type: "string", Enum: []string{"start", "stop", "restart", "pin", "unpin", "update", "rollback", "migrate", "remove", "reinstall", "add", "expose", "port", "env", "config_read", "config_write", "config_restore", "config_reset", "config_list_backups", "preset_list", "preset_search", "preset_install", "check_updates", "entities", "entity_action"}},
+				"action":         {Type: "string", Enum: []string{"start", "stop", "restart", "pin", "unpin", "update", "rollback", "migrate", "remove", "reinstall", "add", "expose", "port", "env", "config_read", "config_write", "config_restore", "config_reset", "config_list_backups", "preset_list", "preset_search", "preset_install", "check_updates", "entities", "entity_action", "use"}},
 				"name":           {Type: "string", Description: "Service name/slug."},
 				"tag":            {Type: "string", Description: "update/migrate: image tag."},
 				"remove_data":    {Type: "boolean", Description: "remove: rename data dir aside."},
@@ -388,6 +401,7 @@ func serviceTool() mcpTool {
 				"depends_on":     {Type: "array", Items: stringItems, Description: `add: services to start first, e.g. ["mysql"].`},
 				"init":           {Type: "boolean", Description: "add: pass --init (mysql, mariadb)."},
 				"port":           {Type: "string", Description: `expose: "host:container".`},
+				"path":           {Type: "string", Description: "use: project root. Defaults to cwd."},
 				"remove":         {Type: "boolean", Description: "expose: remove the mapping."},
 				"published_port": {Type: "integer", Description: "port: new host port (0=default)."},
 				"container_port": {Type: "integer", Description: "port: a mapping's container port."},
@@ -409,11 +423,11 @@ func serviceTool() mcpTool {
 func dbTool() mcpTool {
 	return mcpTool{
 		Name:        "db",
-		Description: "Database operations. action: list (an engine's databases), set (pick sqlite/mysql/postgres/alternate), move (same-family services), create, export, import, snapshot, snapshots, restore (destructive), snapshot_delete, snapshot_keep, auto, auto_set, extension_list, extension_add. auto reads the scheduled-snapshot policy and what it covers; auto_set writes it (selection opt-out covers every site, opt-in none), or one site's opt-in with site+mode. snapshot_keep exempts a snapshot from retention, which only drops automatic ones. extension_* are postgres-only; an import already creates what a dump reaches for, so use these to inspect or to add one up front.",
+		Description: "Database operations. action: list (an engine's databases), set (pick sqlite/mysql/postgres/alternate), move (same-family services), create, export, import, snapshot, snapshots, restore (destructive; repeat to rejoin one), restore_status, snapshot_delete, snapshot_keep, auto, auto_set, extension_list, extension_add. auto reads the snapshot schedule and what it covers; auto_set writes it (selection opt-out covers every site, opt-in none), or opts in a site (site+mode), siteless db (+service+database). snapshot_keep exempts a snapshot from retention, which only drops automatic ones. extension_* are postgres-only; an import already creates what a dump reaches for, so use these to inspect or to add one up front.",
 		InputSchema: mcpSchema{
 			Type: "object",
 			Properties: map[string]mcpProp{
-				"action":        {Type: "string", Enum: []string{"list", "set", "move", "create", "export", "import", "snapshot", "snapshots", "restore", "snapshot_delete", "snapshot_keep", "auto", "auto_set", "extension_list", "extension_add"}},
+				"action":        {Type: "string", Enum: []string{"list", "set", "move", "create", "export", "import", "snapshot", "snapshots", "restore", "restore_status", "snapshot_delete", "snapshot_keep", "auto", "auto_set", "extension_list", "extension_add"}},
 				"path":          {Type: "string", Description: "Project root. Defaults to cwd."},
 				"database":      {Type: "string", Description: "set: db engine. Others: db name (default DB_DATABASE)."},
 				"from":          {Type: "string", Description: "move: source service."},
@@ -426,6 +440,7 @@ func dbTool() mcpTool {
 				"output":        {Type: "string", Description: "export: output file (default <database>.sql)."},
 				"name":          {Type: "string", Description: "snapshot ops: snapshot name. create: db name."},
 				"service":       {Type: "string", Description: "list/snapshot: service override."},
+				"instance":      {Type: "string", Description: "Instance whose db to use."},
 				"all_databases": {Type: "boolean", Description: "snapshot ops: whole service."},
 				"kept":          {Type: "boolean", Description: "snapshot_keep: false returns it to retention."},
 				"enabled":       {Type: "boolean", Description: "auto_set: schedule on/off."},
@@ -434,7 +449,7 @@ func dbTool() mcpTool {
 				"keep_for":      {Type: "string", Description: "auto_set: max age (168h)."},
 				"selection":     {Type: "string", Description: "auto_set: opt-out or opt-in."},
 				"site":          {Type: "string", Description: "auto_set: set this site's override, not the policy."},
-				"mode":          {Type: "string", Description: "auto_set with site: on, off, default."},
+				"mode":          {Type: "string", Description: "auto_set: on, off, default."},
 			},
 			Required: []string{"action"},
 		},
@@ -460,12 +475,12 @@ func envTool() mcpTool {
 func runtimeTool() mcpTool {
 	return mcpTool{
 		Name:        "runtime",
-		Description: "PHP/Node runtimes. action: versions, node_install, node_uninstall, node_manager, php_list, ext_list, ext_add, ext_remove, ports_list, ports_add, ports_remove, ini_read, ini_write, ini_reset. php_list flags base_update when a newer base image is published. ext_add/remove apply to EVERY PHP version and rebuild one version's image now (slow; a missing base image is disclosed for confirm: true); others rebuild on next use. ports_* publish host ports on a version's shell container; a busy port shifts to the next free one. ini_* edit php.ini: per-version (version=8.4) or shared (shared=true), where a per-version key wins; prefer shared.",
+		Description: "PHP/Node runtimes. action: versions, node_install, node_uninstall, node_manager, php_list, ext_list, ext_add, ext_remove, ports_list, ports_add, ports_remove, ini_read, ini_write, ini_reset, lang_list, lang_install, lang_use, updates, update, trust_host_ca. lang_*: other runtimes frameworks need (go, rust), via mise. php_list flags base_update when a newer base image is published. trust_host_ca mode on fixes curl error 60 to hosts signed by a company CA; rebuilds every PHP image (slow). ext_add/remove apply to EVERY PHP version and rebuild one version's image now (slow; a missing base image is disclosed for confirm: true); others rebuild on next use. updates reports PHP, Node, host tool and nginx updates; update applies one (target), slow for php. ext_add/remove apply to EVERY PHP version and rebuild one version's image now (slow; a missing base image is disclosed for confirm: true); others rebuild on next use. ports_* publish host ports on a version's shell container; a busy port shifts to the next free one. ini_* edit php.ini: per-version (version=8.4) or shared (shared=true), where a per-version key wins; prefer shared.",
 		InputSchema: mcpSchema{
 			Type: "object",
 			Properties: map[string]mcpProp{
-				"action":    {Type: "string", Enum: []string{"versions", "node_install", "node_uninstall", "node_manager", "php_list", "ext_list", "ext_add", "ext_remove", "ports_list", "ports_add", "ports_remove", "ini_read", "ini_write", "ini_reset"}},
-				"version":   {Type: "string", Description: "node_*: version/alias (20, lts). ports_*: PHP version. ext_*: which version to rebuild/report on now (the set applies to all). ini_*: PHP version (or shared=true)."},
+				"action":    {Type: "string", Enum: []string{"versions", "node_install", "node_uninstall", "node_manager", "php_list", "ext_list", "ext_add", "ext_remove", "ports_list", "ports_add", "ports_remove", "ini_read", "ini_write", "ini_reset", "lang_list", "lang_install", "lang_use", "updates", "update", "trust_host_ca"}},
+				"version":   {Type: "string", Description: "node_*: version/alias (20, lts). lang_*: version, or default. ports_*: PHP version. ext_*: which version to rebuild/report on now (the set applies to all). ini_*: PHP version (or shared=true)."},
 				"extension": {Type: "string", Description: "ext_add/ext_remove: extension name (imagick, redis, swoole)."},
 				"apk_deps":  {Type: "string", Description: "ext_add: extra Alpine build packages, space-separated."},
 				"host":      {Type: "integer", Description: "ports_add/remove: host port."},
@@ -473,7 +488,11 @@ func runtimeTool() mcpTool {
 				"shared":    {Type: "boolean", Description: "ini_*: target the shared file (all versions)."},
 				"manager":   {Type: "string", Enum: lerdNode.Selectable(), Description: "node_manager: target; omit to report the current one."},
 				"content":   {Type: "string", Description: "ini_write: full php.ini contents."},
-				"confirm":   {Type: "boolean", Description: "ext_add: proceed with the disclosed base image download."},
+				"confirm":   {Type: "boolean", Description: "ext_add/lang_install/lang_use/update/trust_host_ca: proceed with what the reply disclosed."},
+				"name":      {Type: "string", Description: "lang_*: runtime, e.g. go."},
+				"site":      {Type: "string", Description: "lang_use: pin for this site."},
+				"target":    {Type: "string", Enum: []string{"php", "node", "nginx", "tools"}, Description: "update: what to update; php/node take version (omit for all)."},
+				"mode":      {Type: "string", Enum: []string{"on", "off"}, Description: "trust_host_ca: omit to report."},
 			},
 			Required: []string{"action"},
 		},
@@ -483,7 +502,7 @@ func runtimeTool() mcpTool {
 func workerTool() mcpTool {
 	return mcpTool{
 		Name:        "worker",
-		Description: "Manage workers. action: list (CALL FIRST), start, stop, add, remove, health, heal, mode_get, mode_set. Framework workers: queue_*, horizon_*, reverb_*, schedule_*, stripe_* (start/stop/config). Use horizon_* instead of queue_* when laravel/horizon is installed. list reports each worker's tunable options; start takes them back.",
+		Description: "Manage workers. action: list (CALL FIRST), start, stop, add, remove, health, heal, mode_get, mode_set. Framework workers: queue_*, horizon_*, reverb_*, schedule_*, stripe_* (start/stop/config). Each is start/stop of that worker, as its framework definition allows. list reports each worker's tunable options; start takes them back.",
 		InputSchema: mcpSchema{
 			Type: "object",
 			Properties: map[string]mcpProp{
@@ -491,6 +510,8 @@ func workerTool() mcpTool {
 				"site":               {Type: "string", Description: "Site name (from site list)."},
 				"worker":             {Type: "string", Description: "start/stop: worker name (e.g. messenger, vite)."},
 				"branch":             {Type: "string", Description: "Optional worktree branch (its own unit)."},
+				"instance":           {Type: "string", Description: "start/stop: one instance's copy."},
+				"main":               {Type: "boolean", Description: "start/stop: the app's own copy only, not its instances'."},
 				"name":               {Type: "string", Description: "add/remove: worker slug."},
 				"command":            {Type: "string", Description: "add: command run in the FPM container."},
 				"label":              {Type: "string", Description: "add: human-readable label."},
@@ -509,6 +530,8 @@ func workerTool() mcpTool {
 				"webhook_path":       {Type: "string", Description: "stripe_*: forward path, default /stripe/webhook."},
 				"secret_env_key":     {Type: "string", Description: "stripe_config: .env key of the secret."},
 				"project_name":       {Type: "string", Description: "stripe_config: CLI login."},
+				"thin_events":        {Type: "array", Items: stringItems, Description: "stripe_config: sent instead of snapshot events; [] clears."},
+				"thin_path":          {Type: "string", Description: "stripe_config: own route, keeps snapshot events."},
 			},
 			Required: []string{"action"},
 		},
@@ -518,13 +541,14 @@ func workerTool() mcpTool {
 func execTool() mcpTool {
 	return mcpTool{
 		Name:        "exec",
-		Description: "Run tooling in the PHP container (tests: use test). action: artisan (Laravel), console (other frameworks), composer, vendor_bins (list vendor/bin), vendor_run (pint, phpstan…), commands_list, commands_run, command_add, command_remove.",
+		Description: "Run tooling in the PHP container (tests: use test). artisan is Laravel's console, console any other framework's; vendor_bins lists vendor/bin for vendor_run (pint, phpstan…).",
 		InputSchema: mcpSchema{
 			Type: "object",
 			Properties: map[string]mcpProp{
 				"action":         {Type: "string", Enum: []string{"artisan", "console", "composer", "vendor_bins", "vendor_run", "commands_list", "commands_run", "command_add", "command_remove"}},
 				"path":           {Type: "string", Description: "Project root. Defaults to cwd."},
 				"args":           {Type: "array", Items: stringItems, Description: `artisan/console/composer: argv, e.g. ["migrate"].`},
+				"instance":       {Type: "string", Description: "artisan/console/commands_run: instance to run as."},
 				"bin":            {Type: "string", Description: "vendor_run: binary name."},
 				"site":           {Type: "string", Description: "commands_*/command_*: site name."},
 				"name":           {Type: "string", Description: "commands_run/command_*: command name."},
@@ -590,6 +614,7 @@ func diagTool() mcpTool {
 				"site":            {Type: "string", Description: "dumps/analyze_queries/route_timing/optimize_route/site_doctor/profiler_report/browser_*: site (name or domain)."},
 				"args":            {Type: "array", Items: stringItems, Description: `profiler_report: argv to run under php and profile, e.g. ["artisan","app:import"].`},
 				"branch":          {Type: "string", Description: "dumps_recent/route_timing/optimize_route: worktree branch filter."},
+				"instance":        {Type: "string", Description: "site_doctor/route_timing/optimize_route: default main."},
 				"ctx":             {Type: "string", Enum: []string{"fpm", "cli"}, Description: "dumps_recent: context filter."},
 				"kind":            {Type: "string", Enum: []string{"dump", "query", "job", "view", "mail", "cache", "event", "http", "log", "exception", "message"}, Description: "dumps_recent: event kind."},
 				"since":           {Type: "string", Description: "dumps_recent: time filter."},
@@ -609,5 +634,14 @@ func diagTool() mcpTool {
 			},
 			Required: []string{"action"},
 		},
+	}
+}
+
+// namedWorker runs a worker start or stop for the worker the action names, so
+// it takes worker start's path: the store's rules, unit, checks and instance.
+func namedWorker(worker string, exec func(map[string]any) (any, *rpcError)) func(map[string]any) (any, *rpcError) {
+	return func(a map[string]any) (any, *rpcError) {
+		a["worker"] = worker
+		return exec(a)
 	}
 }

@@ -7,6 +7,9 @@
 # shellcheck shell=bash
 
 export PATH="$HOME/.local/bin:$PATH"
+# A non-interactive ssh session can arrive with no locale (fresh Omarchy does),
+# and then grep counts lerd's ✓ as three characters and patterns miss.
+[ -n "${LANG:-}${LC_ALL:-}" ] || export LANG=C.UTF-8
 PASSES=0
 FAILS=0
 SKIPS=0
@@ -169,8 +172,43 @@ need_shop() {
 	need_lerd
 	[ -d "$SHOP_DIR" ] && return
 	echo "--- setup: creating shop"
-	(mkdir -p "$PROJECTS" && cd "$PROJECTS" && lerd new shop --framework=symfony) </dev/null >/dev/null 2>&1 || {
+	(mkdir -p "$PROJECTS" && cd "$PROJECTS" && lerd new shop --framework=symfony && cd shop && lerd setup --all --skip-open) </dev/null >/dev/null 2>&1 || {
 		_fail "setup: create shop"
+		exit 1
+	}
+}
+
+# need_demo_mysql: demo on MySQL, created and migrated, as phase 5 leaves it.
+# A fresh Laravel defaults to SQLite, and phases 6, 7, 8 and 11 need a server.
+need_demo_mysql() {
+	need_demo
+	grep -q '^DB_CONNECTION=mysql' "$DEMO_DIR/.env" && return
+	echo "--- setup: moving demo to mysql"
+	(cd "$DEMO_DIR" && lerd service start mysql && wait_for 60 podman exec lerd-mysql mysql -h127.0.0.1 -uroot -plerd -e 'SELECT 1' &&
+		sed -i 's/^DB_CONNECTION=.*/DB_CONNECTION=mysql/' .env && lerd env &&
+		lerd db:create "$(grep '^DB_DATABASE=' .env | cut -d= -f2)" && lerd artisan migrate --force) </dev/null >/dev/null 2>&1 || {
+		_fail "setup: move demo to mysql"
+		exit 1
+	}
+	# A running worker keeps the database it booted with, so restart what runs.
+	systemctl --user try-restart "lerd-*-$(site_name "$DEMO_DIR").service" 2>/dev/null
+}
+
+# write_ccapp <dir>: a non-PHP project served from its own Containerfile.
+write_ccapp() {
+	mkdir -p "$1/site"
+	echo 'vm custom container' >"$1/site/index.html"
+	printf 'FROM docker.io/library/busybox:latest\nCOPY site /srv\nCMD ["httpd", "-f", "-p", "8000", "-h", "/srv"]\n' >"$1/Containerfile.lerd"
+	printf 'container:\n  port: 8000\n' >"$1/.lerd.yaml"
+}
+# need_ccapp: the custom container site phase 8 creates, linked.
+need_ccapp() {
+	need_lerd
+	[ -d "$PROJECTS/ccapp" ] && return
+	echo "--- setup: creating ccapp"
+	write_ccapp "$PROJECTS/ccapp"
+	(cd "$PROJECTS/ccapp" && lerd link) </dev/null >/dev/null 2>&1 || {
+		_fail "setup: link ccapp"
 		exit 1
 	}
 }
@@ -236,6 +274,32 @@ while time.time() < end:
             break
 os.kill(pid, 9)
 sys.exit("pty_answers: no prompt matched: " + seen[-300:])
+PY
+}
+
+# pty_defaults <secs> <cmd...>: runs a command on a terminal and accepts every
+# question's default, pressing Enter whenever the output goes quiet.
+pty_defaults() {
+	python3 - "$@" <<'PY'
+import fcntl, os, pty, select, struct, sys, termios, time
+secs = float(sys.argv[1]); pid, fd = pty.fork()
+if pid == 0:
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    os.environ["TERM"] = "xterm-256color"
+    os.execvp(sys.argv[2], sys.argv[2:])
+end = time.time() + secs
+while time.time() < end:
+    r, _, _ = select.select([fd], [], [], 3)
+    if not r:
+        os.write(fd, b"\r")
+        continue
+    try: data = os.read(fd, 65536)
+    except OSError: data = b""
+    if not data:
+        sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+    sys.stdout.write(data.decode(errors="replace")); sys.stdout.flush()
+os.kill(pid, 9)
+sys.exit("pty_defaults: still running after %ds" % secs)
 PY
 }
 
@@ -347,10 +411,29 @@ hub_limited() {
 # mcp_call <tool> <json-arguments>: one tools/call to lerd's MCP server over
 # stdio, from the current directory; prints the response.
 mcp_call() {
-	printf '%s\n%s\n' \
-		'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"lerd-vm","version":"1"}}}' \
-		"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" |
-		timeout 900 lerd mcp 2>/dev/null | grep '"id":2'
+	# stdin stays open until the reply: lerd mcp cancels a running call when it closes.
+	timeout 900 python3 - "$1" "$2" <<'PY'
+import json, subprocess, sys
+p = subprocess.Popen(["lerd", "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+def send(o):
+    p.stdin.write(json.dumps(o) + "\n"); p.stdin.flush()
+send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "lerd-vm", "version": "1"}}})
+send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": sys.argv[1], "arguments": json.loads(sys.argv[2])}})
+for line in p.stdout:
+    if '"id":2' in line:
+        print(line, end="")
+        break
+p.stdin.close(); p.wait()
+PY
+}
+
+# mcp_ok <tool> <json-arguments>: mcp_call that fails unless the reply is a
+# tool result without isError, so a crash or timeout does not pass.
+mcp_ok() {
+	local out
+	out=$(mcp_call "$@")
+	echo "$out"
+	grep -q '"result"' <<<"$out" && ! grep -q '"isError":true' <<<"$out"
 }
 
 _summary() { echo "SUMMARY $PHASE: $PASSES pass, $FAILS fail, $SKIPS skip, $TODOS todo"; }

@@ -1,5 +1,5 @@
 ---
-title: Host-Proxy Sites
+title: "Put a local dev server on a .test domain"
 description: Run any dev server on the host with nginx reverse-proxying the domain to it
 ---
 
@@ -43,13 +43,13 @@ Lerd starts the dev server, generates the proxy vhost, and serves the domain. Op
 
 ## Configuration
 
-The `proxy` section in `.lerd.yaml` is mutually exclusive with `container:` (a site is one or the other, and `lerd site:doctor` rejects setting both).
+The `proxy` section in `.lerd.yaml` is mutually exclusive with `container:` (a site is one or the other, and `lerd site:doctor` rejects setting both). For a framework whose definition declares its dev server, the section is optional: it overrides only the fields it sets, and the definition supplies the rest, the `port` included.
 
 | Field | Required | Default | Description |
 |-------|----------|---------|-------------|
 | `command` | no | | Dev command lerd supervises, e.g. `npm run start:dev`, `python manage.py runserver`, `bin/rails server`. Empty means proxy-only: you run the server yourself and lerd only wires the proxy. |
-| `port` | yes | | Port the dev server listens on. lerd injects this and proxies to it. |
-| `ssl` | no | `false` | Set to `true` if the dev server serves HTTPS on its port (nginx proxies via `https://` with `proxy_ssl_verify off`). |
+| `port` | yes, unless the framework declares it | | Port the dev server listens on. lerd injects this and proxies to it. |
+| `ssl` | no | `false` | Set to `true` only if the dev server itself serves HTTPS on its port (nginx proxies via `https://` with `proxy_ssl_verify off`). On a dev server that answers plain HTTP it makes every request a 502; the site's own HTTPS comes from `secured`. |
 | `port_env_key` | no | `PORT` | Environment variable the port is injected as. Most servers read `PORT`; set this if yours uses a different name. |
 | `host_env_key` | no | `HOST` | Environment variable the bind address is injected as. Most servers read `HOST`; set this if yours uses a different name, e.g. `HOSTNAME` for a Next.js standalone server. |
 | `inject_host` | no | `true` | Whether lerd injects the bind-address env (see [Binding](#binding)). Set `false` to opt out entirely, for a server that reads `HOST` for something else or manages its own bind. The port injection is unaffected. |
@@ -117,6 +117,8 @@ The dev server is the site's main process, not a togglable worker. Its health dr
 
 If it dies it is restarted automatically (`Restart=always`), and lerd's worker-heal pass recovers it if it ever gets stuck, while leaving paused sites alone. Because pause already stops it, there is deliberately no separate start/stop toggle for the dev server in the dashboard.
 
+A server that compiles before it answers (Rust, Go, Java, .NET) shows a Compiling, Rebuilding or Build failed page while its port is down, when its framework declares a build step. A site waking from idle-suspend starts on what it built unless a watched file changed while it slept, and a server whose own watcher restarts it can keep its socket through the restart. See [Servers that compile first](framework-definitions.md#servers-that-compile-first).
+
 For a proxy-only site, which has no command for lerd to run, there is no unit to reflect, so the running indicator instead follows the proxied port: it is green while the dev server you start yourself is listening on it, and grey otherwise.
 
 The dashboard shows a **Proxy** badge with the port (mirroring the container badge custom-container sites get), and the dev server's journal is available under a read-only **Dev Server** logs tab. The site header carries a reload button that restarts the dev server, the same thing `lerd restart` does; proxy-only sites, which have no command for lerd to run, do not get it. From the CLI:
@@ -145,7 +147,7 @@ Note that this gate is about consent, not sandboxing: a dev server you approve r
 
 ## Env
 
-A host-proxy app runs on the host, off the podman bridge, so it can't resolve container DNS names like `lerd-postgres`. `lerd env` rewrites service connections accordingly: any `lerd-<name>` host, whether bare (`DB_HOST=lerd-postgres`) or embedded in a URL (`MONGO_DSN=...@lerd-mongo:27017/db`), becomes `127.0.0.1`, and the port is remapped from the container port to the service's published host port (so mariadb's `3306` becomes `3411` while redis stays `6379`).
+A host-proxy app runs on the host, off the podman bridge, so it can't resolve container DNS names like `lerd-postgres`. `lerd env` rewrites service connections accordingly: any `lerd-<name>` host, whether bare (`DB_HOST=lerd-postgres`) or embedded in a URL (`MONGO_DSN=...@lerd-mongo:27017/db`), becomes `127.0.0.1`, and the port is remapped from the container port to the service's published host port (so mariadb's `3306` becomes `3411` while redis stays `6379`). Only a whole hostname is rewritten, so a domain that merely contains `lerd-`, such as a worktree's `APP_URL=https://feature-lerd-fix.acme.test`, keeps its value.
 
 ```bash
 lerd env
@@ -186,6 +188,8 @@ Start your server however you like; nginx proxies the domain to it.
 ## Worktrees
 
 [Git worktrees](../features/git-worktrees.md) of a host-proxy site each run their own dev server from the worktree checkout, mirroring the parent's command on their own auto-assigned port, behind the worktree domain (`branch.site.test`) using the parent's wildcard certificate for HTTPS. Add one from the dashboard's worktree modal or with `git worktree add`; lerd detects it and wires the per-worktree dev server automatically. The modal omits the assets build step for host-proxy sites since the dev server runs continuously.
+
+Starting a dev-server worker such as Vite in a worktree leaves its domain proxied to the worktree's own dev server, never served as a PHP site.
 
 A worktree keeps its port for good: lerd writes it to the worktree's `.env` under `PORT` (or `port_env_key`), or, for a project that keeps its environment elsewhere, such as a secrets manager, records it on the parent site. Each worktree's port stays reserved, so worktrees started together never share one.
 

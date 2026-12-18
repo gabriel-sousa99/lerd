@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -60,7 +61,7 @@ func ApplyUpdates(path string, updates map[string]string) error {
 			k, _, _ := strings.Cut(line, "=")
 			k = strings.TrimSpace(k)
 			if newVal, ok := updates[k]; ok {
-				line = k + "=" + newVal
+				line = k + "=" + dotenvValue(newVal)
 				applied[k] = true
 			}
 		}
@@ -97,13 +98,13 @@ func ApplyUpdates(path string, updates map[string]string) error {
 			}
 			ck, _, _ := strings.Cut(trimmed, "=")
 			if strings.TrimSpace(ck) == k {
-				lines[i] = k + "=" + v
+				lines[i] = k + "=" + dotenvValue(v)
 				found = true
 				break
 			}
 		}
 		if !found {
-			lines = append(lines, k+"="+v)
+			lines = append(lines, k+"="+dotenvValue(v))
 		}
 	}
 
@@ -117,6 +118,28 @@ func ApplyUpdates(path string, updates map[string]string) error {
 		return nil
 	}
 	return writeFile(path, []byte(out), info.Mode().Perm())
+}
+
+// dotenvValue double-quotes a bare value holding whitespace or '#', which dotenv
+// would otherwise cut short (a password "p#w" reaching Laravel as "p").
+func dotenvValue(v string) string {
+	if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+		return v
+	}
+	if !strings.ContainsAny(v, " \t#") {
+		return v
+	}
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(v) + `"`
+}
+
+// dotenvRead is the value a raw right-hand side holds: a double-quoted one loses
+// the escapes dotenvValue added, so a value carried between files stays the same.
+func dotenvRead(raw string) string {
+	v := strings.TrimSpace(raw)
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		return strings.NewReplacer(`\\`, `\`, `\"`, `"`).Replace(v[1 : len(v)-1])
+	}
+	return strings.Trim(v, `"'`)
 }
 
 // validateEnvKey rejects keys that would corrupt .env structure if written
@@ -161,10 +184,20 @@ func ReadKey(path, key string) string {
 		}
 		k, v, ok := strings.Cut(line, "=")
 		if ok && strings.TrimSpace(k) == key {
-			return strings.Trim(strings.TrimSpace(v), `"'`)
+			return dotenvRead(v)
 		}
 	}
 	return ""
+}
+
+// Unquoted is values as ReadValues would read them back from a dotenv file:
+// trimmed and unquoted. Callers compare layered-on values through it, never write.
+func Unquoted(values map[string]string) map[string]string {
+	out := make(map[string]string, len(values))
+	for k, v := range values {
+		out[k] = strings.Trim(strings.TrimSpace(v), `"'`)
+	}
+	return out
 }
 
 // ReadValues reads path once and returns all non-comment key/value pairs, with
@@ -192,7 +225,7 @@ func ReadValues(path string) map[string]string {
 		}
 		if k = strings.TrimSpace(k); k != "" {
 			if _, seen := out[k]; !seen {
-				out[k] = strings.Trim(strings.TrimSpace(v), `"'`)
+				out[k] = dotenvRead(v)
 			}
 		}
 	}
@@ -379,15 +412,10 @@ var DomainScopedKeys = []string{
 	"REVERB_PORT",
 }
 
-// SyncPrimaryDomain updates the framework's URL key and VITE_REVERB_HOST/SCHEME/PORT
-// in the project's env file to reflect the current primary domain and TLS state.
-// envFile and urlKey are the framework's, resolved by config.URLTargetFor.
-// Only keys that already exist in the .env are touched.
-// Silently does nothing if no .env exists.
-func SyncPrimaryDomain(projectPath, envFile, urlKey, domain string, secured bool) error {
-	if urlKey == "" {
-		return nil
-	}
+// SyncPrimaryDomain rewrites the app's URL and Vite/Reverb keys for its domain and
+// TLS state, with nginx's port for that scheme. Only keys already in the file are
+// touched, less any .env.lerd_override sets; a missing file is a no-op.
+func SyncPrimaryDomain(projectPath, envFile, urlKey, domain string, secured bool, port int) error {
 	if envFile == "" {
 		envFile = ".env"
 	}
@@ -405,13 +433,14 @@ func SyncPrimaryDomain(projectPath, envFile, urlKey, domain string, secured bool
 		present[k] = true
 	}
 
-	scheme := "http"
-	port := "80"
+	scheme, standard := "http", 80
 	if secured {
-		scheme = "https"
-		port = "443"
+		scheme, standard = "https", 443
 	}
 	url := scheme + "://" + domain
+	if port != standard {
+		url += ":" + strconv.Itoa(port)
+	}
 
 	// Each domain-scoped key gets a derived value from (scheme, domain, port).
 	// Reverb keys mirror the broadcaster host/port pair; SANCTUM_STATEFUL_DOMAINS
@@ -426,10 +455,10 @@ func SyncPrimaryDomain(projectPath, envFile, urlKey, domain string, secured bool
 		"SANCTUM_STATEFUL_DOMAINS": domain,
 		"VITE_REVERB_HOST":         domain,
 		"VITE_REVERB_SCHEME":       scheme,
-		"VITE_REVERB_PORT":         port,
+		"VITE_REVERB_PORT":         strconv.Itoa(port),
 		"REVERB_HOST":              domain,
 		"REVERB_SCHEME":            scheme,
-		"REVERB_PORT":              port,
+		"REVERB_PORT":              strconv.Itoa(port),
 	}
 
 	updates := map[string]string{}
@@ -437,9 +466,14 @@ func SyncPrimaryDomain(projectPath, envFile, urlKey, domain string, secured bool
 		updates[urlKey] = url
 	}
 	for _, k := range DomainScopedKeys {
-		if present[k] {
+		if present[k] && (urlKey != "" || k != "APP_URL") {
 			updates[k] = derived[k]
 		}
+	}
+	// The checkout's personal override file wins here as it does in lerd env.
+	personal, _ := ReadOverride(projectPath)
+	for k := range personal {
+		delete(updates, k)
 	}
 
 	if len(updates) == 0 {

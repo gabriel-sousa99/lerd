@@ -7,6 +7,7 @@ package stats
 import (
 	"bufio"
 	"context"
+	"math"
 	"runtime"
 	"sort"
 	"strconv"
@@ -28,6 +29,18 @@ type ContainerStat struct {
 	MemPercent float64 `json:"mem_percent"`
 	// Orphaned marks a service container with no installed service behind it.
 	Orphaned bool `json:"orphaned,omitempty"`
+	// Kind is what the row is (KindService, KindWorker…) and Site the site it
+	// belongs to, empty for one shared by every site.
+	Kind string `json:"kind,omitempty"`
+	Site string `json:"site,omitempty"`
+	// Worker and Worktree name a worker row's worker and the worktree it runs
+	// for, empty on the site's own checkout, and Instance the instance it runs as.
+	Worker   string `json:"worker,omitempty"`
+	Worktree string `json:"worktree,omitempty"`
+	Instance string `json:"instance,omitempty"`
+	// InVM marks a container running in the Podman VM, measured against the VM,
+	// so the dashboard can split the VM's memory apart from the host's.
+	InVM bool `json:"in_vm,omitempty"`
 }
 
 // Snapshot is the aggregated view returned by Read. Totals are summed
@@ -37,8 +50,17 @@ type Snapshot struct {
 	TotalCPUPercent float64         `json:"total_cpu_percent"`
 	TotalMemBytes   int64           `json:"total_mem_bytes"`
 	HostMemBytes    int64           `json:"host_mem_bytes"`
-	UpdatedAt       time.Time       `json:"updated_at"`
-	Available       bool            `json:"available"`
+	// Where containers run in a VM (macOS), what they hold of its memory, which
+	// is their limit rather than HostMemBytes. Both are zero elsewhere.
+	VMUsedBytes int64 `json:"vm_used_bytes,omitempty"`
+	VMMemBytes  int64 `json:"vm_mem_bytes,omitempty"`
+	// HostUsedBytes is what lerd holds of the host once the VM's own footprint
+	// is known: its processes plus the VM, which already holds the containers.
+	HostUsedBytes int64 `json:"host_used_bytes,omitempty"`
+	// VM is what the Podman machine was given, on macOS.
+	VM        *VMInfo   `json:"vm,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Available bool      `json:"available"`
 }
 
 // readerFn (containers, via podman) and hostReaderFn (lerd's own host-side
@@ -46,6 +68,20 @@ type Snapshot struct {
 // need a live podman or systemd.
 var readerFn = readPodmanStats
 var hostReaderFn = readHostProcesses
+
+// hostOnlyReaderFn is the host reader without its podman read, for ReadHost.
+var hostOnlyReaderFn = readHostOnly
+
+// hostReadMu keeps Read and ReadHost from reading the host at once: on Linux each
+// read measures CPU against the counters the previous one left behind.
+var hostReadMu sync.Mutex
+
+func readHostLocked(fn func() ([]ContainerStat, error)) []ContainerStat {
+	hostReadMu.Lock()
+	defer hostReadMu.Unlock()
+	rows, _ := fn()
+	return rows
+}
 
 // numCPU reports the host core count used to normalize the per-core CPU sum into a
 // host fraction. A function var so tests can pin it and assert deterministically
@@ -62,27 +98,62 @@ const CacheTTL = 30 * time.Second
 // Read returns a fresh snapshot. Callers that need caching go through Cached,
 // which shares one refresh between lerd-ui and the TUI.
 func Read() Snapshot {
-	out := Snapshot{
-		Containers: []ContainerStat{},
-		UpdatedAt:  time.Now(),
-	}
-
+	at := time.Now()
 	// The host reader measures containers and lerd's own processes in one cheap
 	// pass. Streaming `podman stats` per refresh cost more CPU than it measured,
 	// so it is only the fallback, and on macOS the source for container rows.
-	rows, _ := hostReaderFn()
+	rows := readHostLocked(hostReaderFn)
 	if len(rows) == 0 {
 		rows, _ = readerFn()
+	}
+	return summarise(at, rows, vmReaderFn())
+}
+
+// ReadHost is Read limited to the host reader's own pass and the VM's own row,
+// with no podman stats stream, for a caller that reads on a timer with nobody
+// watching. On macOS that leaves out the containers, which the VM's row holds.
+func ReadHost() Snapshot {
+	at := time.Now()
+	return summarise(at, readHostLocked(hostOnlyReaderFn), vmTrackedReaderFn())
+}
+
+// summarise tags the rows, makes their CPU a share of the host and adds up the totals.
+func summarise(at time.Time, rows []ContainerStat, vm *vmReading) Snapshot {
+	out := Snapshot{
+		Containers: []ContainerStat{},
+		UpdatedAt:  at,
+	}
+	if vm != nil {
+		out.VM = &vm.info
+		if vm.row != nil {
+			r := *vm.row
+			r.Kind = KindVM
+			rows = append(rows, r)
+		}
 	}
 	if len(rows) == 0 {
 		return out
 	}
 	out.Available = true
 	out.Containers = rows
+	rc := rowContextFn()
+	for i := range out.Containers {
+		c := &out.Containers[i]
+		if c.Kind != "" {
+			continue
+		}
+		c.Kind, c.Site = classify(c.Name, rc)
+		if c.Kind == KindWorker && c.Site != "" {
+			c.Worker, c.Worktree, c.Instance = workerParts(c.Name, c.Site, rc)
+		}
+		c.Orphaned = c.Kind == KindOrphaned
+	}
 	// Both sources report CPU per core. The list reads as a share of the whole
 	// host instead, so a row pegging one core of a 32-thread box is 3%, not 100%,
 	// and the rows add up to the headline rather than to something larger than it.
 	cores := float64(numCPU())
+	var hostUsed int64
+	var hostCPU float64
 	for i := range out.Containers {
 		if cores > 1 {
 			out.Containers[i].CPUPercent /= cores
@@ -90,15 +161,24 @@ func Read() Snapshot {
 		r := out.Containers[i]
 		out.TotalCPUPercent += r.CPUPercent
 		out.TotalMemBytes += r.MemBytes
-		if r.MemLimit > out.HostMemBytes {
-			out.HostMemBytes = r.MemLimit
+		if r.InVM {
+			out.VMUsedBytes += r.MemBytes
+			out.VMMemBytes = max(out.VMMemBytes, r.MemLimit)
+		} else {
+			out.HostMemBytes = max(out.HostMemBytes, r.MemLimit)
+			hostUsed += r.MemBytes
+			hostCPU += r.CPUPercent
 		}
 	}
-	// Rank by combined load — each container's share of the total CPU plus its
-	// share of the total memory — so the top-N the dashboard shows reflects both
-	// headline numbers. Sorting by memory alone hid the containers actually
-	// driving CPU (a busy php-fpm uses little RAM), making the CPU total look
-	// unexplained against the listed consumers. Memory breaks ties.
+	// The VM's own row already carries what its containers use, of both memory
+	// and CPU, so the totals count it in their place.
+	if vm != nil && vm.row != nil {
+		out.HostUsedBytes, out.TotalMemBytes = hostUsed, hostUsed
+		out.TotalCPUPercent = hostCPU
+	}
+	// /api/stats hands plugins and widgets its rows by combined load, each row's
+	// share of total CPU plus its share of total memory, so a busy php-fpm holding
+	// little memory still ranks near the top. Memory breaks ties.
 	score := func(c ContainerStat) float64 {
 		var s float64
 		if out.TotalCPUPercent > 0 {
@@ -317,6 +397,7 @@ func parseStatLine(line string) (ContainerStat, bool) {
 		MemBytes:   used,
 		MemLimit:   limit,
 		MemPercent: memPerc,
+		InVM:       containersInVM,
 	}, true
 }
 
@@ -344,21 +425,17 @@ func parseSize(s string) int64 {
 	if err != nil {
 		return 0
 	}
+	// podman prints decimal units (kB, MB, GB); the iB forms are binary.
 	unit := strings.ToLower(strings.TrimSpace(s[splitAt:]))
-	mult := float64(1)
-	switch unit {
-	case "", "b":
-		mult = 1
-	case "k", "kb", "kib":
-		mult = 1024
-	case "m", "mb", "mib":
-		mult = 1024 * 1024
-	case "g", "gb", "gib":
-		mult = 1024 * 1024 * 1024
-	case "t", "tb", "tib":
-		mult = 1024 * 1024 * 1024 * 1024
+	base, unit := 1000.0, strings.TrimSuffix(unit, "b")
+	if strings.HasSuffix(unit, "i") {
+		base, unit = 1024, strings.TrimSuffix(unit, "i")
 	}
-	return int64(num * mult)
+	exp, ok := map[string]float64{"": 0, "k": 1, "m": 2, "g": 3, "t": 4}[unit]
+	if !ok {
+		return 0
+	}
+	return int64(math.Round(num * math.Pow(base, exp)))
 }
 
 // FormatBytes turns a byte count into a short human string ("128MB",

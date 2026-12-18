@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -22,7 +23,6 @@ import (
 	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
-	"github.com/gabriel-sousa99/lerd/internal/envfile"
 	"github.com/gabriel-sousa99/lerd/internal/nativephp"
 	"github.com/gabriel-sousa99/lerd/internal/platform"
 	"github.com/gabriel-sousa99/lerd/internal/plugins"
@@ -57,46 +57,45 @@ type VhostProxy struct {
 	OnHost bool
 }
 
-func detectSiteProxies(site config.Site) []VhostProxy {
+// detectSiteProxies lists the proxies of a vhost, the site's own or, with inst
+// set, an instance's, which proxies a per-instance worker to that instance's
+// port and leaves out one the instance does not run.
+func detectSiteProxies(site config.Site, inst *config.Instance) []VhostProxy {
 	fw, fwOK := config.GetFrameworkForDir(site.Framework, site.Path)
 	if !fwOK {
 		return nil
 	}
 	var out []VhostProxy
-	for _, np := range fw.DetectProxies(site.Path) {
+	for _, np := range fw.Proxies() {
 		paths := proxyPaths(np.Proxy)
 		if len(paths) == 0 {
 			continue
 		}
+		at, runs := proxyInstance(site, fw, np, inst)
+		if !runs {
+			continue
+		}
 		out = append(out, VhostProxy{
 			Paths:  paths,
-			Port:   proxyPort(site, np),
+			Port:   site.WorkerProxyPort(np, at),
 			OnHost: np.Proxy.OnHost(),
 		})
 	}
 	return out
 }
 
-// proxyPort is the port this worker's server listens on: the one lerd pinned
-// for it, the one the site's .env names, or the definition's default.
-func proxyPort(site config.Site, np config.NamedProxy) int {
-	if np.Proxy.PinnedPort() {
-		if p := site.WorkerPorts[np.Worker]; p > 0 {
-			return p
-		}
+// proxyInstance names the instance whose worker serves np on inst's vhost: inst
+// for a worker run per instance, none for one run once. runs is false when the
+// worker's rules fail where it runs, in .env or in inst's values.
+func proxyInstance(site config.Site, fw *config.Framework, np config.NamedProxy, inst *config.Instance) (at *config.Instance, runs bool) {
+	if inst == nil {
+		return nil, fw.HasWorker(np.Worker, site.Path)
 	}
-	port := np.Proxy.DefaultPort
-	if port == 0 {
-		port = 8080
+	insts, perInstance := site.InstancesRunningWorker(np.Worker, fw.Workers[np.Worker])
+	if !perInstance {
+		return nil, fw.HasWorker(np.Worker, site.Path)
 	}
-	if np.Proxy.PortEnvKey != "" {
-		if v := envfile.ReadKey(filepath.Join(site.Path, ".env"), np.Proxy.PortEnvKey); v != "" {
-			if p, err := strconv.Atoi(v); err == nil && p > 0 {
-				port = p
-			}
-		}
-	}
-	return port
+	return inst, slices.ContainsFunc(insts, func(i config.Instance) bool { return i.Name == inst.Name })
 }
 
 // proxyPaths normalises and escapes the declared paths.
@@ -195,6 +194,9 @@ type VhostData struct {
 	// with stable identifiers instead of guessing from DOCUMENT_ROOT.
 	LerdSite   string
 	LerdBranch string
+	// LerdInstance names the instance a vhost serves, so the prepend loads
+	// that instance's values and the app can tell its instances apart.
+	LerdInstance string
 	// Profiling arms the SPX profiler for the site: when true the .php
 	// location injects SPX_ENABLED=1 into HTTP_COOKIE so every request is
 	// profiled. SPX_KEY is injected regardless (gated by the $spx_key map)
@@ -208,6 +210,14 @@ type VhostData struct {
 	// fastcgi_*_timeout / proxy_*_timeout directives. Resolved per site by
 	// resolveRequestTimeout (project .lerd.yaml, then global config, then 60s).
 	RequestTimeout int
+	// BuildPage is where nginx asks lerd-ui for the build page of a compiled
+	// dev server, and BuildPath the quoted checkout it reports on. Empty
+	// leaves nginx's own 502 in place.
+	BuildPage string
+	BuildPath string
+	// ConnectTimeout, when set, is the proxy connect timeout of a compiled dev
+	// server, whose requests wait through a rebuild.
+	ConnectTimeout int
 	// FrameworkNginx is the framework definition's nginx block, already
 	// placeholder-expanded and indented. Rendered ahead of the generic
 	// locations so a framework can claim paths they would otherwise swallow.
@@ -224,7 +234,9 @@ type VhostData struct {
 // publishes something other than 443. The plain-HTTP vhost redirects to it, and
 // without the port that redirect lands on 443, where a host that moved its ports
 // has nothing listening (#1544).
-func (d VhostData) HTTPSRedirectHost() string {
+func (d VhostData) HTTPSRedirectHost() string { return httpsRedirectHost() }
+
+func httpsRedirectHost() string {
 	if _, httpsPort := config.NginxPorts(); httpsPort != 443 {
 		return "$host:" + strconv.Itoa(httpsPort)
 	}
@@ -353,6 +365,7 @@ func (d VhostData) validate() error {
 		"upstream host":    d.UpstreamHost,
 		"site":             d.LerdSite,
 		"branch":           d.LerdBranch,
+		"instance":         d.LerdInstance,
 	} {
 		if i := strings.IndexAny(v, nginxValueForbidden); i >= 0 {
 			return fmt.Errorf("nginx %s %q contains %q, which would end the directive it lands in", name, v, string(v[i]))
@@ -545,7 +558,7 @@ func profilerEnabled() bool {
 // pageInjectConf renders one </head> injection for browser logs and the site's
 // page plugins (nginx rewrites it once), plus the locations handing them to
 // lerd-ui with the site in headers nginx sets. Empty leaves the page alone.
-func pageInjectConf(siteName, branch string) string {
+func pageInjectConf(siteName, branch, instance string) string {
 	site, err := config.FindSite(siteName)
 	if err != nil || site == nil {
 		return ""
@@ -555,7 +568,8 @@ func pageInjectConf(siteName, branch string) string {
         proxy_http_version 1.1;
         proxy_set_header X-Lerd-Site "%s";
         proxy_set_header X-Lerd-Branch "%s";
-        proxy_set_header X-Lerd-Host $host;`, siteName, branch)
+        proxy_set_header X-Lerd-Instance "%s";
+        proxy_set_header X-Lerd-Host $host;`, siteName, branch, instance)
 
 	if cfg, err := config.LoadGlobal(); err == nil && cfg.IsDumpsEnabled() && config.BrowserLogsFor(*site).Enabled {
 		path := config.BrowserLogsPath
@@ -643,6 +657,12 @@ func writeSiteConf(name string, rendered []byte) error {
 // with ssl set, HTTPS. Both are the same document root, upstream and framework
 // snippet; only the template and the certificate differ.
 func renderFPMVhost(site config.Site, phpVersion string, ssl bool) ([]byte, error) {
+	return renderFPMVhostAs(site, phpVersion, ssl, nil)
+}
+
+// renderFPMVhostAs is renderFPMVhost for one instance of the site when inst is
+// set: the instance's domains and name, under the site's certificate.
+func renderFPMVhostAs(site config.Site, phpVersion string, ssl bool, inst *config.Instance) ([]byte, error) {
 	name := "vhost.conf.tmpl"
 	if ssl {
 		name = "vhost-ssl.conf.tmpl"
@@ -657,7 +677,7 @@ func renderFPMVhost(site config.Site, phpVersion string, ssl bool) ([]byte, erro
 	}
 
 	publicDir := resolvePublicDir(site)
-	proxies := detectSiteProxies(site)
+	proxies := detectSiteProxies(site, inst)
 	devBase, devPort := detectSiteDevServer(site)
 	fpmContainer, fpmPort := fpmUpstream(&site, phpVersion)
 	frameworkNginx, frameworkFastCGI := resolveFrameworkNginx(site, publicDir, fpmContainer)
@@ -681,7 +701,12 @@ func renderFPMVhost(site config.Site, phpVersion string, ssl bool) ([]byte, erro
 		FrameworkFastCGI: frameworkFastCGI,
 		FrontController:  resolveFrontController(site),
 	}
-	data.PageInjectConf = pageInjectConf(site.Name, "")
+	if inst != nil {
+		data.Domain = inst.PrimaryDomain()
+		data.ServerNames = serverNamesWithWildcards(inst.Domains)
+		data.LerdInstance = inst.Name
+	}
+	data.PageInjectConf = pageInjectConf(site.Name, "", data.LerdInstance)
 	if ssl {
 		data.CertDomain = site.PrimaryDomain()
 	}
@@ -690,27 +715,27 @@ func renderFPMVhost(site config.Site, phpVersion string, ssl bool) ([]byte, erro
 
 // GenerateVhost renders the HTTP vhost template and writes it to conf.d.
 func GenerateVhost(site config.Site, phpVersion string) error {
-	rendered, err := renderFPMVhost(site, phpVersion, false)
+	rendered, err := renderServedFPMVhost(site, phpVersion, false)
 	if err != nil {
 		return err
 	}
 	if err := writeSiteConf(site.PrimaryDomain()+".conf", keepWaking(site, rendered)); err != nil {
 		return err
 	}
-	syncWorkerSubdomainVhosts(site, phpVersion, false)
+	syncSubVhosts(site, phpVersion, false)
 	return nil
 }
 
 // GenerateSSLVhost renders the SSL vhost template and writes it to conf.d.
 func GenerateSSLVhost(site config.Site, phpVersion string) error {
-	rendered, err := renderFPMVhost(site, phpVersion, true)
+	rendered, err := renderServedFPMVhost(site, phpVersion, true)
 	if err != nil {
 		return err
 	}
 	if err := writeSiteConf(site.PrimaryDomain()+"-ssl.conf", keepWaking(site, rendered)); err != nil {
 		return err
 	}
-	syncWorkerSubdomainVhosts(site, phpVersion, true)
+	syncSubVhosts(site, phpVersion, true)
 	return nil
 }
 
@@ -725,7 +750,7 @@ func keepWaking(site config.Site, rendered []byte) []byte {
 	if !siteWaitsOnSleepingService(site.Name) {
 		return rendered
 	}
-	return []byte(landingVhostConf(site, config.PausedDir(), "waking.html"))
+	return []byte(landingVhostConf(withInstanceDomains(site), config.PausedDir(), "waking.html"))
 }
 
 // InstallSSLVhost moves the -ssl.conf every Generate*SSLVhost writes onto the
@@ -773,7 +798,7 @@ func renderContainerVhost(site config.Site, container string, port int, backendS
 		DevServerPort:   devPort,
 		RequestTimeout:  resolveRequestTimeout(site.Path, site.PHPVersion),
 	}
-	data.PageInjectConf = pageInjectConf(site.Name, "")
+	data.PageInjectConf = pageInjectConf(site.Name, "", "")
 	if ssl {
 		data.CertDomain = site.PrimaryDomain()
 	}
@@ -783,7 +808,7 @@ func renderContainerVhost(site config.Site, container string, port int, backendS
 // writeNonFPMConf writes the vhost of a site not served by FPM, which drops any
 // worker subdomain vhost it had as an FPM site: only that shape serves them.
 func writeNonFPMConf(site config.Site, name string, rendered []byte) error {
-	removeWorkerSubdomainVhosts(site.PrimaryDomain())
+	removeSubVhosts(site.PrimaryDomain())
 	return writeSiteConf(name, rendered)
 }
 
@@ -885,11 +910,48 @@ func renderHostProxyVhost(site config.Site, tmplName string, ssl bool) ([]byte, 
 		BackendSSL:     site.HostSSL,
 		RequestTimeout: resolveRequestTimeout(site.Path, ""),
 	}
-	data.PageInjectConf = pageInjectConf(site.Name, "")
+	data.PageInjectConf = pageInjectConf(site.Name, "", "")
+	data.BuildPage, data.BuildPath = buildPage(site.Path)
+	compiledTimeouts(&data, site.Framework, site.Path)
+	// Its workers run on the host too, so a worker's server and Vite are
+	// routed on the site's domain the way a PHP site's are.
+	data.Proxies = detectSiteProxies(site, nil)
+	data.DevServerBase, data.DevServerPort = detectSiteDevServer(site)
 	if ssl {
 		data.CertDomain = site.PrimaryDomain()
 	}
 	return renderVhost(tmpl, data)
+}
+
+// compiledTimeouts gives a server on a socket lerd holds time for a short
+// rebuild: its port accepts throughout, so a request waits instead of failing.
+// A server that binds for itself refuses at once and gains nothing from it.
+func compiledTimeouts(data *VhostData, framework, path string) {
+	fw, ok := config.GetFrameworkForDirLocal(framework, path)
+	if !ok || fw == nil {
+		return
+	}
+	if inherit, _ := fw.DevServer.InheritsSocket(path); !inherit {
+		return
+	}
+	data.RequestTimeout = max(data.RequestTimeout, 120)
+	// nginx caps a connect timeout near 75 seconds.
+	data.ConnectTimeout = 75
+}
+
+// BuildPagePath is the lerd-ui endpoint a compiled dev server's vhost asks for
+// its build page while the server's port does not answer.
+const BuildPagePath = "/_lerd/build"
+
+// buildPage returns the lerd-ui upstream and quoted checkout every host-proxy
+// vhost hands its 502 and 504 to; lerd-ui reads the definition per request.
+// A path nginx would read a variable out of keeps nginx's own 502.
+func buildPage(path string) (upstream, quotedPath string) {
+	if strings.ContainsAny(path, "$\n\r") {
+		return "", ""
+	}
+	// A named location may not give proxy_pass a URI; the rewrite sets it.
+	return lerdUIUpstream(), nginxQuote(path)
 }
 
 // GenerateWorktreeVhostFor picks GenerateWorktreeSSLVhost or GenerateWorktreeVhost
@@ -1002,13 +1064,19 @@ func writeWorktreeVhost(tmplName, domain, path, phpVersion, certDomain, siteName
 		FrameworkFastCGI: frameworkFastCGI,
 		FrontController:  resolveFrontController(worktreeSite(domain, path, siteName)),
 	}
-	data.PageInjectConf = pageInjectConf(siteName, branch)
+	data.PageInjectConf = pageInjectConf(siteName, branch, "")
 
 	rendered, err := renderVhost(tmpl, data)
 	if err != nil {
 		return err
 	}
-
+	if parent, _ := config.FindSite(siteName); parent != nil {
+		// A worktree whose units would be another's serves no instance.
+		if insts := servedInstances(*parent); len(insts) > 0 && !parent.WorktreeInstanceClash(path).Taken() {
+			return writeWorktreeInstanceVhosts(tmpl, data, rendered, *parent, insts)
+		}
+	}
+	removeInstanceVhosts(domain)
 	return writeConfD(domain, rendered)
 }
 
@@ -1025,6 +1093,11 @@ func GenerateWorktreeHostProxyVhostFor(domain, path, parentDomain string, upstre
 		UpstreamPort:   upstreamPort,
 		BackendSSL:     backendSSL,
 		RequestTimeout: resolveRequestTimeout(path, ""),
+	}
+	data.BuildPage, data.BuildPath = buildPage(path)
+	if parent, err := config.FindSiteByDomain(parentDomain); err == nil && parent != nil {
+		compiledTimeouts(&data, parent.Framework, path)
+		data.DevServerBase, data.DevServerPort = detectWorktreeDevServer(parent.Name, path)
 	}
 	tmplName := "vhost-hostproxy.conf.tmpl"
 	if secured {
@@ -1059,7 +1132,12 @@ func GenerateWorktreeHostProxyVhostFor(domain, path, parentDomain string, upstre
 // landing pages. Secured sites get an 80->443 redirect plus a TLS server block;
 // plain sites a single 80 server.
 func landingVhostConf(site config.Site, pausedDir, htmlFile string) string {
-	serverNames := serverNamesWithWildcards(site.Domains)
+	return landingVhostConfFor(serverNamesWithWildcards(site.Domains), site.PrimaryDomain(), site.Secured, pausedDir, htmlFile)
+}
+
+// landingVhostConfFor is landingVhostConf for server names under a certificate
+// of another domain's, as a worktree serves under its parent's.
+func landingVhostConfFor(serverNames, certDomain string, secured bool, pausedDir, htmlFile string) string {
 	location := fmt.Sprintf(`    location / {
         try_files /%s =503;
         default_type text/html;
@@ -1067,12 +1145,12 @@ func landingVhostConf(site config.Site, pausedDir, htmlFile string) string {
 	if htmlFile == "waking.html" {
 		location = wakeHoldLocations()
 	}
-	if site.Secured {
+	if secured {
 		return fmt.Sprintf(`server {
     listen 80;
     listen [::]:80;
     server_name %s;
-    return 302 https://$host$request_uri;
+    return 302 https://%s$request_uri;
 }
 
 server {
@@ -1084,7 +1162,7 @@ server {
     root %s;
 %s
 }
-`, serverNames, serverNames, site.PrimaryDomain(), site.PrimaryDomain(), nginxQuote(pausedDir), location)
+`, serverNames, httpsRedirectHost(), serverNames, certDomain, certDomain, nginxQuote(pausedDir), location)
 	}
 	return fmt.Sprintf(`server {
     listen 80;
@@ -1145,7 +1223,7 @@ func writeLandingVhost(site config.Site, htmlFile string) error {
 	if err := os.MkdirAll(config.NginxConfD(), 0755); err != nil {
 		return err
 	}
-	conf := landingVhostConf(site, config.PausedDir(), htmlFile)
+	conf := landingVhostConf(withInstanceDomains(site), config.PausedDir(), htmlFile)
 	confPath := filepath.Join(config.NginxConfD(), site.PrimaryDomain()+".conf")
 	config.GuardRealWrite(confPath)
 	if err := writeConf(confPath, []byte(conf)); err != nil {
@@ -1154,7 +1232,7 @@ func writeLandingVhost(site config.Site, htmlFile string) error {
 	if site.Secured {
 		_ = os.Remove(filepath.Join(config.NginxConfD(), site.PrimaryDomain()+"-ssl.conf"))
 	}
-	removeWorkerSubdomainVhosts(site.PrimaryDomain())
+	removeSubVhosts(site.PrimaryDomain())
 	return nil
 }
 
@@ -1182,6 +1260,7 @@ func GeneratePausedWorktreeVhost(domain, certDomain, pausedDir string, secured b
 	if err := os.MkdirAll(config.NginxConfD(), 0755); err != nil {
 		return err
 	}
+	names := strings.Join(append([]string{domain}, pausedWorktreeInstanceHosts(domain, certDomain)...), " ")
 
 	var conf string
 	if secured {
@@ -1189,7 +1268,7 @@ func GeneratePausedWorktreeVhost(domain, certDomain, pausedDir string, secured b
     listen 80;
     listen [::]:80;
     server_name %s;
-    return 302 https://$host$request_uri;
+    return 302 https://%s$request_uri;
 }
 
 server {
@@ -1204,7 +1283,7 @@ server {
         default_type text/html;
     }
 }
-`, domain, domain, certDomain, certDomain, nginxQuote(pausedDir))
+`, names, httpsRedirectHost(), names, certDomain, certDomain, nginxQuote(pausedDir))
 	} else {
 		conf = fmt.Sprintf(`server {
     listen 80;
@@ -1216,7 +1295,7 @@ server {
         default_type text/html;
     }
 }
-`, domain, nginxQuote(pausedDir))
+`, names, nginxQuote(pausedDir))
 	}
 
 	confPath := filepath.Join(config.NginxConfD(), domain+".conf")
@@ -1233,7 +1312,7 @@ func RemoveVhost(domain string) error {
 			return err
 		}
 	}
-	removeWorkerSubdomainVhosts(domain)
+	removeSubVhosts(domain)
 	return nil
 }
 
@@ -1250,6 +1329,8 @@ type proxyVhostData struct {
 	CORS       bool
 	CORSOrigin string
 }
+
+func (proxyVhostData) HTTPSRedirectHost() string { return httpsRedirectHost() }
 
 // tldLabel is what a TLD may look like before it is interpolated into the CORS
 // origin regex. It comes from user config, and a value that was never a TLD
@@ -1945,20 +2026,23 @@ const StatusPageFrameCSS = `    *, *::before, *::after { box-sizing: border-box;
     }
 `
 
+// statusLogoSVG is the Lerd mark for dark surfaces, a copy of the dashboard's
+// icons/icon-dark.svg kept beside the pages that inline it.
+//
+//go:embed status-logo.svg
+var statusLogoSVG string
+
+// StatusPageLogo is the mark at the top of lerd's status pages. It is inline
+// because those pages are served on the site's domain, away from lerd-ui.
+var StatusPageLogo = `<div class="logo">` + strings.TrimSpace(statusLogoSVG) + `</div>`
+
 // StatusPageTextCSS styles the logo, heading, host line and copy in the card.
 const StatusPageTextCSS = `    .logo {
       width: 48px;
       height: 48px;
       margin: 0 auto 1.25rem;
-      background: #FF2D20;
-      border-radius: 12px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-weight: 700;
-      font-size: 1.2rem;
-      color: #fff;
     }
+    .logo svg { display: block; width: 100%; height: 100%; }
     h1 { font-size: 1.2rem; font-weight: 600; margin: 0 0 0.5rem; }
     .host {
       font-size: 0.85rem;
@@ -1992,7 +2076,7 @@ const StatusPageButtonCSS = `    .actions { display: flex; gap: 0.5rem; }
     }
 `
 
-const errorPageHTML = `<!DOCTYPE html>
+var errorPageHTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -2015,7 +2099,7 @@ const errorPageHTML = `<!DOCTYPE html>
 </head>
 <body>
   <div class="card">
-    <div class="logo">L</div>
+    ` + StatusPageLogo + `
     <h1>Site Not Found</h1>
     <p class="host" id="host"></p>
     <p>This domain is not linked to any site. Run <code>lerd link</code> in your project directory to register it.</p>
@@ -2102,7 +2186,7 @@ func renderLerdVhost() (string, error) {
     server_name lerd.localhost;
 
     proxy_http_version 1.1;
-    proxy_set_header Host $host;
+    proxy_set_header Host $http_host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
@@ -2162,7 +2246,7 @@ func renderLerdVhost() (string, error) {
     server_name lerd.localhost;
 
     proxy_http_version 1.1;
-    proxy_set_header Host $host;
+    proxy_set_header Host $http_host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
@@ -2271,6 +2355,16 @@ func dashboardMountLocations(pass string) string {
 
 // EnsureNginxConfig copies the base nginx.conf to the data dir if it is missing.
 func EnsureNginxConfig() error {
+	if err := writeNginxConfig(); err != nil {
+		return err
+	}
+	if OnHost() {
+		return RewriteNativeUpstreams()
+	}
+	return nil
+}
+
+func writeNginxConfig() error {
 	nginxDir := config.NginxDir()
 	if err := os.MkdirAll(nginxDir, 0755); err != nil {
 		return err
@@ -2338,7 +2432,7 @@ const forwardedConf = `# Generated by lerd. Declares variables used by per-site 
 # Edit user overrides in ~/.local/share/lerd/nginx/custom.d/ instead.
 map $http_x_forwarded_host $real_forwarded_host {
     default $http_x_forwarded_host;
-    ""      $host;
+    ""      $host$lerd_port_suffix;
 }
 
 map $http_x_forwarded_proto $real_forwarded_proto {
@@ -2362,10 +2456,8 @@ func EnsureForwardedConf() error {
 	if err != nil {
 		return err
 	}
-	content := forwardedConf + spxKeyMap(key)
-	if OnHost() {
-		content += publicPortMap()
-	}
+	// Always there, so a vhost written right after a port change finds the variable.
+	content := forwardedConf + spxKeyMap(key) + publicPortMap()
 	return writeConf(filepath.Join(config.NginxConfD(), "_forwarded.conf"), []byte(content))
 }
 

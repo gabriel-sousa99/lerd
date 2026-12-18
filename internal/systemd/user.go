@@ -8,6 +8,7 @@ import (
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
+	"github.com/gabriel-sousa99/lerd/internal/plugins"
 )
 
 // WriteService writes a systemd user service unit file.
@@ -144,7 +145,8 @@ func scanUndeclaredWorkerUnits(siteName string, known map[string]bool) []WorkerU
 		}
 		workerName := strings.TrimPrefix(name, prefix)
 		workerName = strings.TrimSuffix(workerName, suffix)
-		if workerName == "" {
+		// A plugin's process (lerd-plugin-<plugin>-<process>) is never a site's worker.
+		if workerName == "" || plugins.IsProcessUnit(strings.TrimSuffix(name, ".service")) {
 			continue
 		}
 		if hostProxySite && workerName == config.HostProxyWorkerName {

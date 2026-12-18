@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	nodeDet "github.com/gabriel-sousa99/lerd/internal/node"
+	phpDet "github.com/gabriel-sousa99/lerd/internal/php"
 	"github.com/gabriel-sousa99/lerd/internal/podman"
 )
 
@@ -38,14 +39,14 @@ func TestWithContainerNode_LeadsTheImagePath(t *testing.T) {
 	site, bin := siteWithNode(t, true)
 	in := "/app/vendor/bin:" + podman.ContainerPath + ":/composer/bin"
 	want := "/app/vendor/bin:" + bin + ":" + podman.ContainerPath + ":/composer/bin"
-	if got := withContainerNode(site, in); got != want {
+	if got := phpDet.WithContainerNode(site, in); got != want {
 		t.Errorf("withContainerNode = %q, want %q", got, want)
 	}
 }
 
 func TestWithContainerNode_NoBuildLeavesThePath(t *testing.T) {
 	site, _ := siteWithNode(t, false)
-	if got := withContainerNode(site, podman.ContainerPath); got != podman.ContainerPath {
+	if got := phpDet.WithContainerNode(site, podman.ContainerPath); got != podman.ContainerPath {
 		t.Errorf("withContainerNode = %q; without a build the image's Node stays", got)
 	}
 }
@@ -54,7 +55,7 @@ func TestWithContainerNode_NoBuildLeavesThePath(t *testing.T) {
 // Node while the dashboard reported the site's.
 func TestPhpShellExecArgs_CarriesTheSitesNode(t *testing.T) {
 	site, bin := siteWithNode(t, true)
-	args := phpShellExecArgs("lerd-php85-fpm", site, "s1")
+	args := phpShellExecArgs("lerd-php85-fpm", site, "s1", nil)
 	i := slices.Index(args, "PATH="+bin+":"+podman.ContainerPath)
 	if i < 1 || args[i-1] != "--env" || i > slices.Index(args, "lerd-php85-fpm") {
 		t.Errorf("the shell's PATH must lead with the site's Node: %q", args)
@@ -76,7 +77,7 @@ func TestContainerExecEnvArgs_CarriesTheSitesNode(t *testing.T) {
 func TestContainerNodeBin_IgnoresABuildOutsideHome(t *testing.T) {
 	site, _ := siteWithNode(t, true)
 	t.Setenv("HOME", t.TempDir())
-	if got := containerNodeBin(site); got != "" {
+	if got := phpDet.ContainerNodeBin(site); got != "" {
 		t.Errorf("containerNodeBin = %q for a build outside home, want none", got)
 	}
 }

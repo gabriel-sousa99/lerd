@@ -16,6 +16,7 @@
   import { loadStatus, statusLoaded, allCoreRunning } from '$stores/status';
   import { loadPhpVersions } from '$stores/phpVersions';
   import { watchNodeVersions } from '$stores/nodeVersions';
+  import { watchRuntimes } from '$stores/runtimes';
   import { loadAutostart, startOnDashboardOpen } from '$stores/autostart';
   import { loadPalettes, watchThemeChanges } from '$stores/palettes';
   import { loadIdle } from '$stores/idle';
@@ -61,6 +62,7 @@
   import PluginsDetail from '$tabs/system/PluginsDetail.svelte';
 
   let stopNodeWatch: (() => void) | undefined;
+  let stopRuntimeWatch: (() => void) | undefined;
 
   function handlePageHide() {
     disconnectWs();
@@ -72,6 +74,7 @@
     loadStatus();
     loadPhpVersions();
     stopNodeWatch = watchNodeVersions();
+    stopRuntimeWatch = watchRuntimes();
     loadAutostart();
     loadPalettes();
     watchThemeChanges();
@@ -101,6 +104,7 @@
   onDestroy(() => {
     window.removeEventListener('pagehide', handlePageHide);
     stopNodeWatch?.();
+    stopRuntimeWatch?.();
     disconnectWs();
   });
 

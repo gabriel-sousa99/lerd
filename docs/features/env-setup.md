@@ -1,3 +1,8 @@
+---
+title: "Set up a Laravel or Symfony .env file"
+description: "Run lerd env to fill in a Laravel or Symfony .env file with working database, Redis and mail settings. It backs up your original and creates the database."
+---
+
 # Environment Setup
 
 `lerd env` sets up the `.env` file for a Laravel project in one command:
@@ -89,7 +94,7 @@ A key the backup has goes back to its old value even if you changed it yourself 
 
 ## Personal overrides (`.env.lerd_override`)
 
-`lerd env` writes lerd's own defaults into `.env` (for example `DB_USERNAME=lerd`). When you want different values on your machine without hand-editing `.env` after every run, drop them into a personal `.env.lerd_override` file in the project root. It is plain dotenv syntax, it is never committed (lerd adds it to the repository's `.git/info/exclude`, never to your `.gitignore`), and every `KEY=VALUE` in it is layered on **last** when you run `lerd env`, winning over lerd's defaults and every computed value (`DB_DATABASE`, `APP_URL`, and so on).
+`lerd env` writes lerd's own defaults into `.env` (for example `DB_USERNAME=lerd`). When you want different values on your machine without hand-editing `.env` after every run, drop them into a personal `.env.lerd_override` file in the project root. It is plain dotenv syntax, it is never committed (lerd adds it to the repository's `.git/info/exclude`, never to your `.gitignore`), and every `KEY=VALUE` in it is layered on **last** when you run `lerd env`, winning over lerd's defaults and every computed value (`DB_DATABASE`, `APP_URL`, and so on). Securing or unsecuring the site, or changing its primary domain or TLD, rewrites the URL and `VITE_REVERB_*` keys in `.env` but leaves any of them the file sets.
 
 ```bash
 lerd env:override DB_USERNAME=postgres DB_PASSWORD=secret

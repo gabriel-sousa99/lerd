@@ -4,9 +4,6 @@ package cli
 
 import (
 	"errors"
-	"os"
-	"path/filepath"
-	"slices"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
@@ -15,6 +12,14 @@ import (
 func providedEnvSupported() error {
 	if config.ProvidedEnvDir() == "" {
 		return errors.New("env_provider needs a tmpfs runtime dir (XDG_RUNTIME_DIR)")
+	}
+	return nil
+}
+
+// providedEnvStoreReady reports whether lerd can write an instance's values.
+func providedEnvStoreReady() error {
+	if config.ProvidedEnvDir() == "" {
+		return errors.New("instances need a tmpfs runtime dir (XDG_RUNTIME_DIR) for their values")
 	}
 	return nil
 }
@@ -42,46 +47,14 @@ func RestoreProvidedEnv() {
 		if err := refreshProvidedEnv(s, false); err != nil {
 			feedback.Warn("%s: %v", s.Name, err)
 		}
-		// An unlink during the provider run dropped the file before we wrote
-		// it; teardown updates the registry first, so this catches it. A
-		// registry that cannot be read proves nothing, so the file stays.
-		cur, err := config.LoadSites()
-		if err == nil && !slices.ContainsFunc(cur.Sites, func(c config.Site) bool {
-			return c.Name == s.Name && !c.Ignored
-		}) {
-			dropProvidedEnv(s.Name)
-		}
 	}
 }
 
-func storeProvidedEnv(siteName string, data []byte) error {
-	return writeProvidedEnv(config.ProvidedEnvFile(siteName), data)
-}
+// There is no Podman Machine here, so without a runtime dir there is nothing to
+// write to, and refreshProvidedEnv refuses before it gets this far.
 
-func dropProvidedEnv(siteName string) {
-	if f := config.ProvidedEnvFile(siteName); f != "" {
-		_ = os.Remove(f)
-	}
-}
+func storeProvidedEnvInVM(string, []byte) error { return providedEnvStoreReady() }
 
-// writeProvidedEnv replaces the file atomically with owner-only permissions, so
-// PHP never reads a half-written file and no other user can read it.
-func writeProvidedEnv(file string, data []byte) error {
-	dir := filepath.Dir(file)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".provided-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), file)
-}
+func dropInstanceEnvInVM(string, []string) {}
+
+func dropProvidedEnvInVM(string) {}

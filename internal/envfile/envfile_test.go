@@ -41,6 +41,50 @@ func TestApplyUpdates_replacesExistingKey(t *testing.T) {
 	}
 }
 
+// A password with a '#' or a space reaches the app whole, and a value the user
+// already quoted (an override) is written as it is.
+func TestApplyUpdates_quotesValuesDotenvWouldCut(t *testing.T) {
+	f := writeEnv(t, "REDIS_PASSWORD=null\n#DB_PASSWORD=\n")
+	if err := ApplyUpdates(f, map[string]string{
+		"REDIS_PASSWORD": "p#w",
+		"DB_PASSWORD":    `a b"c\`,
+		"MAIL_FROM_NAME": `"Acme Mail"`,
+		"DB_USERNAME":    "me",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := readEnv(t, f)
+	for _, line := range []string{`REDIS_PASSWORD="p#w"`, `DB_PASSWORD="a b\"c\\"`, `MAIL_FROM_NAME="Acme Mail"`, "DB_USERNAME=me"} {
+		if !strings.Contains(got, line+"\n") {
+			t.Errorf("env lacks %s:\n%s", line, got)
+		}
+	}
+	if v := ReadValues(f)["REDIS_PASSWORD"]; v != "p#w" {
+		t.Errorf("read back %q, want p#w", v)
+	}
+}
+
+// A value carried from one env file to another, as a worktree takes its parent's
+// password, comes out the same: reading undoes the escapes writing added.
+func TestApplyUpdates_roundTripsAQuotedValue(t *testing.T) {
+	want := `p\a "s#s w`
+	parent := writeEnv(t, "DB_PASSWORD=\n")
+	if err := ApplyUpdates(parent, map[string]string{"DB_PASSWORD": want}); err != nil {
+		t.Fatal(err)
+	}
+	carried := ReadValues(parent)["DB_PASSWORD"]
+	if carried != want || ReadKey(parent, "DB_PASSWORD") != want {
+		t.Fatalf("read back %q, want %q", carried, want)
+	}
+	worktree := writeEnv(t, "DB_PASSWORD=\n")
+	if err := ApplyUpdates(worktree, map[string]string{"DB_PASSWORD": carried}); err != nil {
+		t.Fatal(err)
+	}
+	if readEnv(t, worktree) != readEnv(t, parent) {
+		t.Errorf("worktree got:\n%s\nparent has:\n%s", readEnv(t, worktree), readEnv(t, parent))
+	}
+}
+
 func TestApplyUpdates_appendsMissingKey(t *testing.T) {
 	f := writeEnv(t, "APP_NAME=MyApp\n")
 	if err := ApplyUpdates(f, map[string]string{"APP_URL": "http://myapp.test"}); err != nil {
@@ -209,7 +253,7 @@ func TestSyncPrimaryDomain_updatesAllReverbVars(t *testing.T) {
 			"VITE_REVERB_PORT=443\n",
 	), 0644)
 
-	if err := SyncPrimaryDomain(dir, ".env", "APP_URL", "new.test", false); err != nil {
+	if err := SyncPrimaryDomain(dir, ".env", "APP_URL", "new.test", false, 80); err != nil {
 		t.Fatal(err)
 	}
 	got := readEnv(t, filepath.Join(dir, ".env"))
@@ -234,7 +278,7 @@ func TestSyncPrimaryDomain_skipsAbsentKeys(t *testing.T) {
 		"APP_URL=http://old.test\nAPP_NAME=MyApp\n",
 	), 0644)
 
-	if err := SyncPrimaryDomain(dir, ".env", "APP_URL", "new.test", true); err != nil {
+	if err := SyncPrimaryDomain(dir, ".env", "APP_URL", "new.test", true, 443); err != nil {
 		t.Fatal(err)
 	}
 	got := readEnv(t, filepath.Join(dir, ".env"))
@@ -249,7 +293,7 @@ func TestSyncPrimaryDomain_skipsAbsentKeys(t *testing.T) {
 }
 
 func TestSyncPrimaryDomain_noEnvFile_silent(t *testing.T) {
-	err := SyncPrimaryDomain(t.TempDir(), ".env", "APP_URL", "new.test", true)
+	err := SyncPrimaryDomain(t.TempDir(), ".env", "APP_URL", "new.test", true, 443)
 	if err != nil {
 		t.Errorf("expected no error for missing .env, got: %v", err)
 	}
@@ -275,7 +319,7 @@ func TestSyncPrimaryDomain_updatesExtendedDomainKeys(t *testing.T) {
 			"REVERB_PORT=80\n",
 	), 0644)
 
-	if err := SyncPrimaryDomain(dir, ".env", "APP_URL", "new.test", true); err != nil {
+	if err := SyncPrimaryDomain(dir, ".env", "APP_URL", "new.test", true, 443); err != nil {
 		t.Fatal(err)
 	}
 	got := readEnv(t, filepath.Join(dir, ".env"))
@@ -323,7 +367,7 @@ func TestSyncPrimaryDomain_preservesServiceAndCredentialKeys(t *testing.T) {
 		"AWS_SECRET_ACCESS_KEY=fake-secret\n"
 	os.WriteFile(filepath.Join(dir, ".env"), []byte(original), 0644)
 
-	if err := SyncPrimaryDomain(dir, ".env", "APP_URL", "myapp.test", false); err != nil {
+	if err := SyncPrimaryDomain(dir, ".env", "APP_URL", "myapp.test", false, 80); err != nil {
 		t.Fatal(err)
 	}
 	got := readEnv(t, filepath.Join(dir, ".env"))
@@ -574,5 +618,30 @@ func TestReferencesHostWiring_ignoresPortDigitsInsideAValue(t *testing.T) {
 	env := "APP_KEY=base64:Zk6379QpLm\nDB_PASSWORD=s3cret6379\nMAIL_FROM=team6379@example.test\n"
 	if ReferencesHostWiring(env, []string{"6379"}, "") {
 		t.Error("ReferencesHostWiring() = true, want false: no value points at the port")
+	}
+}
+
+// A key the personal .env.lerd_override pins keeps its value when the site is
+// secured or renamed, as it does through lerd env.
+func TestSyncPrimaryDomain_LeavesKeysTheOverrideFileSets(t *testing.T) {
+	dir := t.TempDir()
+	env := "APP_URL=http://localhost:8000\nVITE_REVERB_HOST=acme.test\n"
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(env), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, OverrideFile), []byte("APP_URL=http://localhost:8000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SyncPrimaryDomain(dir, ".env", "APP_URL", "shop.test", true, 443); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ := os.ReadFile(filepath.Join(dir, ".env"))
+	if !strings.Contains(string(got), "APP_URL=http://localhost:8000\n") {
+		t.Errorf("the override file's APP_URL was written over:\n%s", got)
+	}
+	if !strings.Contains(string(got), "VITE_REVERB_HOST=shop.test\n") {
+		t.Errorf("a key the override file leaves alone should still follow the domain:\n%s", got)
 	}
 }

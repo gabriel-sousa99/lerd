@@ -15,10 +15,11 @@ import (
 const (
 	PermissionNotifications = "notifications"
 	PermissionSchedule      = "schedule"
+	PermissionProcess       = "process"
 )
 
 // Permissions lists them in the order every surface asks.
-var Permissions = []string{PermissionNotifications, PermissionSchedule}
+var Permissions = []string{PermissionNotifications, PermissionSchedule, PermissionProcess}
 
 // The states of a permission, as every surface shows them.
 const (
@@ -35,6 +36,8 @@ func (p *Plugin) Asks(perm string) bool {
 		return p.Notifications
 	case PermissionSchedule:
 		return len(p.Schedules) > 0
+	case PermissionProcess:
+		return len(p.Processes) > 0
 	}
 	panic("plugins: unknown permission " + perm)
 }
@@ -93,7 +96,7 @@ func saveAnswer(p *Plugin, perm string, allowed bool, scope string) error {
 	if !p.Asks(perm) {
 		return fmt.Errorf("plugin %s does not ask for %s", p.Name, permissionLabel[perm])
 	}
-	return config.UpdateGlobal(func(c *config.GlobalConfig) {
+	err := config.UpdateGlobal(func(c *config.GlobalConfig) {
 		// Notifications keep the key they were stored under before
 		// permissions were general, so older binaries still read the answer.
 		if perm == PermissionNotifications {
@@ -102,11 +105,22 @@ func saveAnswer(p *Plugin, perm string, allowed bool, scope string) error {
 		}
 		c.SetPluginPermission(p.Name, perm, allowed, scope)
 	})
+	if err == nil && perm == PermissionProcess && !allowed && OnProcessesDenied != nil {
+		if err := OnProcessesDenied(p.Name); err != nil {
+			return fmt.Errorf("not allowed any more, but stopping its processes failed: %w", err)
+		}
+	}
+	return err
 }
+
+// OnProcessesDenied runs when the user takes back a plugin's background
+// processes: lerd wires it to stop and remove what already runs.
+var OnProcessesDenied func(name string) error
 
 var permissionLabel = map[string]string{
 	PermissionNotifications: "notifications",
 	PermissionSchedule:      "running on a schedule",
+	PermissionProcess:       "running in the background",
 }
 
 func answer(cfg *config.GlobalConfig, name, perm string) (allowed bool, scope string, asked bool) {
@@ -117,16 +131,27 @@ func answer(cfg *config.GlobalConfig, name, perm string) (allowed bool, scope st
 	return cfg.PluginPermission(name, perm)
 }
 
-// Scope is what an answer to perm covers, so an update that changes it is
-// asked again: for schedules, a hash of each one's name, interval and
-// executable, a fixed size however many a plugin declares.
+// Scope is what an answer to perm covers, so an update changing it asks again:
+// a fixed-size hash of each schedule's name, interval and executable, or each
+// process's name, executable and whether it runs per site.
 func Scope(p *Plugin, perm string) string {
-	if perm != PermissionSchedule {
+	var parts []string
+	switch perm {
+	case PermissionSchedule:
+		for _, s := range p.Schedules {
+			parts = append(parts, s.Name+" "+s.Every+" "+s.Run)
+		}
+	case PermissionProcess:
+		for _, proc := range p.Processes {
+			part := proc.Name + " " + proc.Run
+			// Only when set, so answers given before the key existed still hold.
+			if proc.Site {
+				part += " site"
+			}
+			parts = append(parts, part)
+		}
+	default:
 		return ""
-	}
-	parts := make([]string, 0, len(p.Schedules))
-	for _, s := range p.Schedules {
-		parts = append(parts, s.Name+" "+s.Every+" "+s.Run)
 	}
 	slices.Sort(parts)
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))

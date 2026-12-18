@@ -1,10 +1,22 @@
 package stats
 
 import (
+	"encoding/json"
+	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// TestMain keeps Read off the developer's own Podman machine, sites and
+// services: a test that cares pins its own with pinVM or pinRowContext.
+func TestMain(m *testing.M) {
+	vmReaderFn = func() *vmReading { return nil }
+	vmTrackedReaderFn = func() *vmReading { return nil }
+	rowContextFn = func() rowContext { return rowContext{} }
+	os.Exit(m.Run())
+}
 
 func mb(n float64) int64 { return int64(n * 1048576) }
 func gb(n float64) int64 { return int64(n * 1073741824) }
@@ -14,11 +26,19 @@ func TestParseSize(t *testing.T) {
 		in   string
 		want int64
 	}{
-		{"45.32MB", mb(45.32)},
-		{"539.3MB", mb(539.3)},
-		{"33.23GB", gb(33.23)},
-		{"7.369MB", mb(7.369)},
-		{"  191.3 MB  ", mb(191.3)},
+		// podman prints decimal units, the way `podman machine inspect`'s
+		// 12288 MiB VM shows as 12.5GB of limit.
+		{"45.32MB", 45_320_000},
+		{"539.3MB", 539_300_000},
+		{"33.23GB", 33_230_000_000},
+		{"7.369MB", 7_369_000},
+		{"  191.3 MB  ", 191_300_000},
+		{"12.5GB", 12_500_000_000},
+		{"2.048kB", 2_048},
+		{"1.5TB", 1_500_000_000_000},
+		{"45.32MiB", 47_521_464},
+		{"33.23GiB", 35_680_440_812},
+		{"2KiB", 2048},
 		{"1024", 1024},
 		{"", 0},
 		{"garbage", 0},
@@ -32,10 +52,10 @@ func TestParseSize(t *testing.T) {
 
 func TestParseMemUsage(t *testing.T) {
 	used, limit := parseMemUsage("45.32MB / 33.23GB")
-	if used != mb(45.32) {
+	if used != 45_320_000 {
 		t.Errorf("used = %d", used)
 	}
-	if limit != gb(33.23) {
+	if limit != 33_230_000_000 {
 		t.Errorf("limit = %d", limit)
 	}
 
@@ -59,7 +79,7 @@ lerd-redis|0.001|5.2MB / 33.23GB|0.02%
 	if rows[0].CPUPercent != 0.115 {
 		t.Errorf("cpu = %v", rows[0].CPUPercent)
 	}
-	if rows[0].MemBytes != mb(75.53) {
+	if rows[0].MemBytes != 75_530_000 {
 		t.Errorf("mem = %d", rows[0].MemBytes)
 	}
 	if rows[0].MemPercent != 0.23 {
@@ -79,10 +99,6 @@ lerd-postgres|0.5|10MB / 33GB|0.03%
 	}
 }
 
-// Read ranks containers by combined CPU+memory load so the dashboard's top-N
-// reflects both headline totals. A CPU-heavy container with little memory (a busy
-// php-fpm) must outrank a memory-heavy idle one; a pure memory sort hid it, which
-// made the CPU total look unexplained against the listed consumers.
 // noHostProcesses stubs the host-process reader so Read tests stay hermetic and
 // fast (no systemctl, no CPU-sample sleep).
 func noHostProcesses(t *testing.T) {
@@ -98,6 +114,8 @@ func pinNumCPU(t *testing.T, n int) {
 	t.Cleanup(func() { numCPU = prev })
 }
 
+// The API ranks rows by combined load, so a CPU-heavy container holding little
+// memory outranks a memory-heavy idle one.
 func TestRead_SortsByCombinedLoad(t *testing.T) {
 	pinNumCPU(t, 1)
 	noHostProcesses(t)
@@ -258,6 +276,73 @@ func TestRead_FallsBackToPodmanWithoutUnits(t *testing.T) {
 	}
 }
 
+// ReadHost runs on a timer with nobody watching, so it must not pay for the
+// podman stats stream or the VM lookup, and it reads its rows the way Read does.
+func TestReadHost_ReadsOnlyTheHostAndLeavesPodmanAndTheVMAlone(t *testing.T) {
+	pinNumCPU(t, 2)
+	pinRowContext(t, rowContext{lerd: map[string]bool{"lerd-ui": true}})
+	t.Cleanup(SetReader(func() ([]ContainerStat, error) {
+		t.Error("ReadHost streamed podman stats")
+		return nil, nil
+	}))
+	t.Cleanup(SetHostReader(func() ([]ContainerStat, error) {
+		t.Error("ReadHost took the host read that also reads the containers")
+		return nil, nil
+	}))
+	prev := vmReaderFn
+	vmReaderFn = func() *vmReading {
+		t.Error("ReadHost looked up the VM")
+		return nil
+	}
+	t.Cleanup(func() { vmReaderFn = prev })
+	prevHost := hostOnlyReaderFn
+	hostOnlyReaderFn = func() ([]ContainerStat, error) {
+		return []ContainerStat{{Name: "lerd-ui", CPUPercent: 4, MemBytes: 66_000_000, MemLimit: 16_000_000_000}}, nil
+	}
+	t.Cleanup(func() { hostOnlyReaderFn = prevHost })
+
+	resp := ReadHost()
+	if !resp.Available || len(resp.Containers) != 1 || resp.UpdatedAt.IsZero() {
+		t.Fatalf("snapshot = %+v", resp)
+	}
+	if c := resp.Containers[0]; c.Kind != KindLerd || c.CPUPercent != 2 || resp.HostMemBytes != 16_000_000_000 {
+		t.Errorf("row = %+v, host %d, want a lerd row at 2%% of two cores against 16GB", c, resp.HostMemBytes)
+	}
+}
+
+// The history ticks on its own clock, so a ReadHost can land mid-refresh, and two
+// host reads at once would each measure CPU against the other's counters.
+func TestReadHost_WaitsForARefreshAlreadyReadingTheHost(t *testing.T) {
+	pinNumCPU(t, 1)
+	inRead, release := make(chan struct{}), make(chan struct{})
+	var readFinished, overlapped atomic.Bool
+	t.Cleanup(SetHostReader(func() ([]ContainerStat, error) {
+		close(inRead)
+		<-release
+		readFinished.Store(true)
+		return []ContainerStat{{Name: "lerd-ui", MemBytes: 1}}, nil
+	}))
+	readDone := make(chan struct{})
+	prev := hostOnlyReaderFn
+	hostOnlyReaderFn = func() ([]ContainerStat, error) {
+		overlapped.Store(!readFinished.Load())
+		return []ContainerStat{{Name: "lerd-ui", MemBytes: 1}}, nil
+	}
+	t.Cleanup(func() { hostOnlyReaderFn = prev })
+
+	go func() { Read(); close(readDone) }()
+	<-inRead
+	hostDone := make(chan struct{})
+	go func() { ReadHost(); close(hostDone) }()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	<-hostDone
+	<-readDone
+	if overlapped.Load() {
+		t.Error("ReadHost read the host while a refresh was still reading it")
+	}
+}
+
 // Both sources report CPU per core, and a row that reads 100% on a 32-thread box
 // is using three percent of the machine, not all of it. Rows and the headline
 // have to say the same thing, so the rows are shares of the host and the headline
@@ -334,4 +419,67 @@ func TestFormatBytes(t *testing.T) {
 			t.Errorf("FormatBytes(%d) = %q, want %q", c.in, got, c.want)
 		}
 	}
+}
+
+// On macOS the containers run in the Podman VM and lerd's own processes on the
+// Mac, so each is measured against its own memory, not the larger of the two.
+func TestRead_MeasuresVMContainersAgainstTheVM(t *testing.T) {
+	pinNumCPU(t, 1)
+	vm, mac := int64(12_000_000_000), int64(48_000_000_000)
+	t.Cleanup(SetHostReader(func() ([]ContainerStat, error) {
+		return []ContainerStat{
+			{Name: "lerd-mysql", MemBytes: 900_000_000, MemLimit: vm, InVM: true},
+			{Name: "lerd-nginx", MemBytes: 100_000_000, MemLimit: vm, InVM: true},
+			{Name: "lerd-native-php84", MemBytes: 300_000_000, MemLimit: mac},
+			{Name: "lerd-ui", MemBytes: 50_000_000, MemLimit: mac},
+		}, nil
+	}))
+
+	resp := Read()
+	if resp.VMMemBytes != vm || resp.VMUsedBytes != 1_000_000_000 {
+		t.Errorf("vm = %d of %d, want 1000000000 of %d", resp.VMUsedBytes, resp.VMMemBytes, vm)
+	}
+	if resp.HostMemBytes != mac {
+		t.Errorf("host mem = %d, want the Mac's %d", resp.HostMemBytes, mac)
+	}
+	if resp.TotalMemBytes != 1_350_000_000 {
+		t.Errorf("total mem = %d, want every row", resp.TotalMemBytes)
+	}
+}
+
+// The dashboard splits each memory bar by what fills it, so it has to know
+// which rows sit in the VM and which on the host.
+func TestContainerStatJSON_SaysWhichRowsRunInTheVM(t *testing.T) {
+	vm, _ := json.Marshal(ContainerStat{Name: "lerd-mysql", InVM: true})
+	host, _ := json.Marshal(ContainerStat{Name: "lerd-ui"})
+	if !strings.Contains(string(vm), `"in_vm":true`) || strings.Contains(string(host), "in_vm") {
+		t.Errorf("vm row = %s, host row = %s", vm, host)
+	}
+}
+
+// Where containers run on the host there is no VM to report.
+func TestRead_NoVMWhereContainersRunOnTheHost(t *testing.T) {
+	pinNumCPU(t, 1)
+	t.Cleanup(SetHostReader(func() ([]ContainerStat, error) {
+		return []ContainerStat{
+			{Name: "lerd-mysql", MemBytes: 900_000_000, MemLimit: 32_000_000_000},
+			{Name: "lerd-ui", MemBytes: 50_000_000, MemLimit: 32_000_000_000},
+		}, nil
+	}))
+
+	resp := Read()
+	if resp.VMMemBytes != 0 || resp.VMUsedBytes != 0 {
+		t.Errorf("vm = %d of %d, want none", resp.VMUsedBytes, resp.VMMemBytes)
+	}
+	if resp.HostMemBytes != 32_000_000_000 || resp.TotalMemBytes != 950_000_000 {
+		t.Errorf("host = %d of %d, want 950000000 of 32000000000", resp.TotalMemBytes, resp.HostMemBytes)
+	}
+}
+
+// pinRowContext stands in for the registry and service lookups Read tags rows with.
+func pinRowContext(t *testing.T, rc rowContext) {
+	t.Helper()
+	prev := rowContextFn
+	rowContextFn = func() rowContext { return rc }
+	t.Cleanup(func() { rowContextFn = prev })
 }

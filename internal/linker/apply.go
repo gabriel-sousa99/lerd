@@ -35,6 +35,9 @@ type Deps struct {
 	EnsureFPMQuadlet func(version string) error
 	// EnsureNode installs the Node version the site needs when it is missing.
 	EnsureNode func(site config.Site, r Reporter) error
+	// EnsureRuntime offers to install the language runtime a dev-server site's
+	// framework needs when the host lacks it. It never fails the link.
+	EnsureRuntime func(site config.Site, prompt Prompter, r Reporter)
 	// ReconcileRuntimeQuadlets clears a per-site FrankenPHP or custom-FPM unit
 	// the site no longer uses.
 	ReconcileRuntimeQuadlets func(site config.Site)
@@ -103,6 +106,9 @@ func Apply(plan *Plan, p Policy, d Deps, r Reporter) (*Result, error) {
 			return res, err
 		}
 	}
+	if plan.Mode == ModeHostProxy && d.EnsureRuntime != nil {
+		d.EnsureRuntime(plan.Site, p.Prompt, r)
+	}
 
 	// Carry a re-link's HTTPS over and drop registrations the rename stranded.
 	// Resolve already read the secured half; this is the removal.
@@ -134,7 +140,7 @@ func Apply(plan *Plan, p Policy, d Deps, r Reporter) (*Result, error) {
 	}
 
 	if plan.Mode == ModeHostProxy && p.RepoCommands && d.StartHostProxyWorker != nil {
-		d.StartHostProxyWorker(site, plan.Project.Proxy)
+		d.StartHostProxyWorker(site, plan.Proxy)
 	}
 	if d.SyncIDEDataSource != nil {
 		res.WroteIDEDataSource = d.SyncIDEDataSource(site.Path)
@@ -265,8 +271,8 @@ func offerBetterPHP(plan *Plan, p Policy, d Deps, r Reporter) error {
 	// A pin that was moved is reported whatever happens next: the file says one
 	// version and the site runs another, and only the link knows why.
 	if plan.PHPPinned != "" {
-		r.Line(fmt.Sprintf("PHP %s is pinned in .lerd.yaml and %s supports %s–%s, so this site runs on %s",
-			plan.PHPPinned, plan.FrameworkLabel, plan.PHPMin, plan.PHPMax, plan.Site.PHPVersion))
+		r.Line(fmt.Sprintf("PHP %s is pinned in %s and %s supports %s–%s, so this site runs on %s",
+			plan.PHPPinned, plan.PHPPinnedIn, plan.FrameworkLabel, plan.PHPMin, plan.PHPMax, plan.Site.PHPVersion))
 	}
 	if plan.PHPSuggestion == "" || p.Prompt == nil || d.EnsureFPMQuadlet == nil {
 		// The pin line above already named the version and the range.

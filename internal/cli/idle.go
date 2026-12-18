@@ -11,6 +11,7 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/activityping"
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
+	"github.com/gabriel-sousa99/lerd/internal/podman"
 )
 
 // NewIdleCmd returns the parent `lerd idle` command: a global on/off toggle, a
@@ -165,9 +166,15 @@ func setIdleTimeout(dur string) error {
 		return err
 	}
 	feedback.Begin()
+	// Ondemand PHP-FPM children follow the same timeout.
+	if err := reloadFPMPools(); err != nil {
+		feedback.Warn("reloading PHP-FPM pools: %v", err)
+	}
 	feedback.Done("idle timeout set to " + compactDuration(d))
 	return nil
 }
+
+var reloadFPMPools = podman.ReloadFPMPools
 
 func newIdleStatusCmd() *cobra.Command {
 	return &cobra.Command{

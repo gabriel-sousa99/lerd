@@ -201,11 +201,11 @@ The server also sends short instructions when a client connects, telling the ass
 
 | Tool | Actions |
 |---|---|
-| `site` | `list` (discover sites, call first), `link`, `unlink`, `domain_add`, `domain_remove`, `group_assign`, `group_unassign`, `group_label`, `group_db`, `group_list`, `tls_enable`, `tls_disable`, `tls_renew`, `php`, `node`, `pause`, `unpause`, `restart`, `rebuild`, `runtime`, `nginx_read`, `nginx_write`, `nginx_reset`, `park`, `unpark` |
-| `service` | `start`, `stop`, `restart`, `pin`, `unpin`, `update`, `rollback`, `migrate`, `remove`, `reinstall`, `add`, `expose`, `port`, `env`, `config_read`, `config_write`, `config_restore`, `config_reset`, `config_list_backups`, `preset_list`, `preset_search`, `preset_install`, `check_updates`, `entities`, `entity_action` |
-| `db` | `list`, `set`, `move`, `create`, `export`, `import`, `snapshot`, `snapshots`, `restore`, `snapshot_delete`, `snapshot_keep`, `auto`, `auto_set`, `extension_list`, `extension_add` |
+| `site` | `list` (discover sites, call first), `link`, `unlink`, `domain_add`, `domain_remove`, `instance_add`, `instance_remove`, `group_assign`, `group_unassign`, `group_label`, `group_db`, `group_list`, `tls_enable`, `tls_disable`, `tls_renew`, `php`, `node`, `pause`, `unpause`, `restart`, `rebuild`, `runtime`, `nginx_read`, `nginx_write`, `nginx_reset`, `park`, `unpark` |
+| `service` | `start`, `stop`, `restart`, `pin`, `unpin`, `update`, `rollback`, `migrate`, `remove`, `reinstall`, `add`, `expose`, `port`, `env`, `config_read`, `config_write`, `config_restore`, `config_reset`, `config_list_backups`, `preset_list`, `preset_search`, `preset_install`, `check_updates`, `entities`, `entity_action`, `use` (point the project at a server added with `lerd service external`) |
+| `db` | `list`, `set`, `move`, `create`, `export`, `import`, `snapshot`, `snapshots`, `restore`, `restore_status`, `snapshot_delete`, `snapshot_keep`, `auto`, `auto_set`, `extension_list`, `extension_add` |
 | `env` | `setup`, `check`, `override` |
-| `runtime` | `versions`, `node_install`, `node_uninstall`, `node_manager`, `php_list`, `ext_list`, `ext_add`, `ext_remove`, `ports_list`, `ports_add`, `ports_remove`, `ini_read`, `ini_write`, `ini_reset` |
+| `runtime` | `versions`, `node_install`, `node_uninstall`, `node_manager`, `php_list`, `ext_list`, `ext_add`, `ext_remove`, `ports_list`, `ports_add`, `ports_remove`, `ini_read`, `ini_write`, `ini_reset`, `lang_list`, `lang_install`, `lang_use`, `updates`, `update`, `trust_host_ca` |
 | `worker` | `list` (call first), `start`, `stop`, `add`, `remove`, `health`, `heal`, `mode_get`, `mode_set`, `queue_start`, `queue_stop`, `horizon_start`, `horizon_stop`, `reverb_start`, `reverb_stop`, `schedule_start`, `schedule_stop`, `stripe_start`, `stripe_stop`, `stripe_config` |
 | `exec` | `artisan`, `console`, `composer`, `vendor_bins`, `vendor_run`, `commands_list`, `commands_run`, `command_add`, `command_remove` |
 | `test` | no action: `file` and `filter` are optional |
@@ -215,11 +215,17 @@ The server also sends short instructions when a client connects, telling the ass
 | `request` | `list` (a site's recent requests and their ids), `lenses` (events per lens for one request, plus the issues they hold: N+1 and slow queries first, then exceptions, error logs, failed HTTP, failed jobs and browser errors), `lens` (one lens's events, paged) |
 | `worktree` | `list`, `add`, `remove`, `wait`, `db_isolate`, `db_share` |
 | `workspace` | `list`, `create`, `rename`, `delete`, `assign`, `move` |
-| `plugin` | `guide` (how to build a plugin, read first), `new`, `list`, `install` (from a local folder) |
+| `plugin` | `guide` (how to build a plugin, read first), `new`, `list`, `install` (from a local folder), `failures` (why a plugin's command, hook or process failed) |
+
+`queue_start`, `horizon_start`, `reverb_start` and `schedule_start`, and their `_stop` pairs, are `start` and `stop` for that worker. They take the same path as `lerd worker start`, so the framework definition decides whether the worker applies, such as Horizon only on a Redis queue, and how it runs, such as the scheduler on its timer.
 
 The injected context files document each action's arguments and the key conventions in full.
 
 Installed [plugins](plugins.md) add tools of their own, named `<plugin>_<tool>`, and `lerd mcp:inject` writes each plugin's skill beside lerd's as `.claude/skills/lerd-<plugin>/SKILL.md`. Run it again after installing a plugin. To have an assistant build one, see [building a plugin with an AI assistant](plugins.md#building-one-with-an-ai-assistant).
+
+### Restoring a large snapshot
+
+A `db restore` runs outside the MCP server, so an assistant that gives up on the call, or closes the server, does not cut the load off halfway. A restore that ends within 45 seconds answers as usual. A longer one answers that it is still running, and `db restore_status` then says whether it is running, done, failed or was interrupted. Asking for the same restore again, from any session, joins the one that is running and waits for it, so a second one is never started. A different restore, a snapshot, an import or an export through MCP on that service is refused until it ends, with what is running and how to check it.
 
 ### Switching branches from an assistant
 
@@ -263,7 +269,7 @@ An assistant is not the one paying for the bandwidth, so the actions that have t
 
 ### Reading logs
 
-The `logs` tool lets an assistant debug a site's logs without opening files by hand. Call `logs` with `action: "sources"` to list every queryable source for a site (`app:<file>` framework logs, `fpm`, `worker:<name>`) plus shared infrastructure (`nginx`, `dns`, `watcher`, `ui`, services, `php<ver>`), then `action: "fetch"` with a `source` and any of `grep` (regex or literal substring), `since`/`until` (relative like `15m`/`2h30m`, or a timestamp), `level` (app logs only), and `lines`. Each `fetch` returns an opaque `cursor`; pass it back as `since` on the next call to receive only the new lines, which is how streaming is modelled over MCP's request/response transport. Passing a worktree's checkout as `path` reads that worktree's own app logs and the logs of the workers started in it. See [the logs feature page](logs.md) for the full source list, filter semantics, and platform notes.
+The `logs` tool lets an assistant debug a site's logs without opening files by hand. Call `logs` with `action: "sources"` to list every queryable source for a site (`app:<file>` framework logs, `fpm`, `build` for a compiled dev server, `worker:<name>`) plus shared infrastructure (`nginx`, `dns`, `watcher`, `ui`, services, `php<ver>`), then `action: "fetch"` with a `source` and any of `grep` (regex or literal substring), `since`/`until` (relative like `15m`/`2h30m`, or a timestamp), `level` (app logs only), and `lines`. Each `fetch` returns an opaque `cursor`; pass it back as `since` on the next call to receive only the new lines, which is how streaming is modelled over MCP's request/response transport. Passing a worktree's checkout as `path` reads that worktree's own app logs and the logs of the workers started in it. See [the logs feature page](logs.md) for the full source list, filter semantics, and platform notes.
 
 > **Grouped surface:** earlier lerd versions exposed ~80 individual MCP tools (`sites`, `artisan`, `db_set`, …). These were consolidated into the grouped tools above to cut the per-session token cost and sharpen the model's tool selection. Old flat tool names no longer exist; call the group with the matching `action` instead (e.g. `artisan` → `exec` with `action: "artisan"`, `db_set` → `db` with `action: "set"`).
 

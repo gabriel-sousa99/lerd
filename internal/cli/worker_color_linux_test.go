@@ -29,7 +29,7 @@ func TestWriteWorkerUnitFileForcesColour(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := writeWorkerUnitFile(
-				tc.unitName, "Queue Worker", "alpha", sitePath, "8.4",
+				tc.unitName, "Queue Worker", "alpha", sitePath, "", "8.4",
 				"php artisan queue:work", "always", tc.schedule, "lerd-php84-fpm", "", false,
 			); err != nil {
 				t.Fatalf("writeWorkerUnitFile: %v", err)
@@ -49,7 +49,7 @@ func TestWriteWorkerUnitFileForcesColour(t *testing.T) {
 	}
 
 	if _, err := writeWorkerUnitFile(
-		"lerd-vite-alpha", "Vite", "alpha", sitePath, "",
+		"lerd-vite-alpha", "Vite", "alpha", sitePath, "", "",
 		"npm run dev", "always", "", "", "", true,
 	); err != nil {
 		t.Fatalf("writeWorkerUnitFile host: %v", err)
@@ -70,7 +70,7 @@ func TestWriteWorkerUnitFileRespectsNoColor(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", tmp)
 
 	if _, err := writeWorkerUnitFile(
-		"lerd-queue-alpha", "Queue Worker", "alpha", t.TempDir(), "8.4",
+		"lerd-queue-alpha", "Queue Worker", "alpha", t.TempDir(), "", "8.4",
 		"php artisan queue:work", "always", "", "lerd-php84-fpm", "", false,
 	); err != nil {
 		t.Fatalf("writeWorkerUnitFile: %v", err)
@@ -83,7 +83,7 @@ func TestWriteWorkerUnitFileRespectsNoColor(t *testing.T) {
 	if strings.Contains(unit, "FORCE_COLOR") {
 		t.Errorf("NO_COLOR should leave the unit unchanged:\n%s", unit)
 	}
-	if !strings.Contains(unit, "--env=LERD_SITE=alpha lerd-php84-fpm php artisan queue:work") {
+	if !strings.Contains(unit, "--env=LERD_WORKER=lerd-queue-alpha lerd-php84-fpm php artisan queue:work") {
 		t.Errorf("empty colour args should not leave a double space:\n%s", unit)
 	}
 }

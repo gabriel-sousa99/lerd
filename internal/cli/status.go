@@ -36,6 +36,20 @@ func paused2(label string) {
 	fmt.Printf("  %s %s %s\n", feedback.Green(feedback.GlyphOK), label, feedback.Dim("(paused, idle)"))
 }
 
+// labeledUnit is a worker unit and the name lerd status shows it under.
+type labeledUnit struct{ label, unit string }
+
+// workerStatusUnits are the units the site runs a worker as, the site's own
+// then each instance's, labeled site/queue and site/queue (eu).
+func workerStatusUnits(s config.Site, w string) []labeledUnit {
+	unit := config.WorkerUnit(w, s.Name, "")
+	out := []labeledUnit{{s.Name + "/" + w, unit}}
+	for _, inst := range runningInstanceWorkers(s.Name, s.Path, w) {
+		out = append(out, labeledUnit{s.Name + "/" + instanceWorkerLabel(w, inst), config.InstanceWorkerUnit(w, s.Name, inst)})
+	}
+	return out
+}
+
 // siteWorkerIdleSuspended reports whether the named worker is currently
 // idle-suspended for the site.
 func siteWorkerIdleSuspended(s config.Site, worker string) bool {
@@ -70,21 +84,23 @@ func NewStatusCmd() *cobra.Command {
 	}
 }
 
-// printNativePHPStatus reports the host pools, which are what serves under the
-// native runtime. Looking for images there failed every version at once while
-// PHP was up, since none of them has an image and the rebuild it pointed at
-// refuses on this runtime.
-func printNativePHPStatus(versions []string, running func(string) bool) {
+// printNativePHPStatus reports the host pools, which serve the native runtime
+// with no image to look for, and reads a pool lerd start does not keep as idle
+// rather than down.
+func printNativePHPStatus(versions []string, running func(string) bool, kept map[string]bool) {
 	if len(versions) == 0 {
 		warn2("PHP versions", "none installed — run: lerd use 8.4")
 		return
 	}
 	for _, v := range versions {
-		if running(v) {
+		switch {
+		case running(v):
 			ok2("PHP " + v)
-			continue
+		case kept[v]:
+			fail2("PHP "+v, "pool not running", "lerd start")
+		default:
+			note2("PHP "+v, "idle — no site uses it")
 		}
-		fail2("PHP "+v, "pool not running", "lerd start")
 	}
 }
 
@@ -211,10 +227,15 @@ func runStatus(_ *cobra.Command, _ []string) error {
 		note2("kept off the host", why)
 	}
 
+	if machineStoppedByChoice() {
+		fmt.Println("\n[Podman Machine]")
+		note2("Podman Machine", "stopped by choice, nothing lerd runs needs it (lerd machine auto-stop)")
+	}
+
 	// PHP
 	if cfg.PHPRuntimeMode() == config.PHPRuntimeNative {
 		fmt.Println("\n[PHP (native)]")
-		printNativePHPStatus(nativephp.ListInstalled(), nativephp.Running)
+		printNativePHPStatus(nativephp.ListInstalled(), nativephp.Running, phpVersionsKept())
 	} else {
 		fmt.Println("\n[PHP FPM]")
 		printContainerPHPStatus()
@@ -349,26 +370,30 @@ func runStatus(_ *cobra.Command, _ []string) error {
 					continue
 				}
 				// Check built-in worker types.
-				for _, w := range []string{"queue", "schedule", "reverb", "horizon"} {
-					unit := "lerd-" + w + "-" + s.Name
+				reportWorker := func(w string) {
 					if siteWorkerIdleSuspended(s, w) {
 						paused2(fmt.Sprintf("%s/%s", s.Name, w))
 						hasWorkers = true
-						continue
+						return
 					}
-					status, _ := podman.UnitStatus(unit)
-					switch status {
-					case "active":
-						ok2(fmt.Sprintf("%s/%s", s.Name, w))
-						hasWorkers = true
-					case "activating":
-						warn2(s.Name+"/"+w, "restarting — check logs: "+unitLogHint(unit))
-						hasWorkers = true
-					case "failed":
-						fail2(s.Name+"/"+w, "failed", unitLogHint(unit))
-						hasWorkers = true
-						failedCount++
+					for _, lu := range workerStatusUnits(s, w) {
+						status, _ := podman.UnitStatus(lu.unit)
+						switch status {
+						case "active":
+							ok2(lu.label)
+							hasWorkers = true
+						case "activating":
+							warn2(lu.label, "restarting — check logs: "+unitLogHint(lu.unit))
+							hasWorkers = true
+						case "failed":
+							fail2(lu.label, "failed", unitLogHint(lu.unit))
+							hasWorkers = true
+							failedCount++
+						}
 					}
+				}
+				for _, w := range []string{"queue", "schedule", "reverb", "horizon"} {
+					reportWorker(w)
 				}
 				// Check custom framework workers.
 				fwName := s.Framework
@@ -381,25 +406,7 @@ func runStatus(_ *cobra.Command, _ []string) error {
 						if wDef.Check != nil && !config.MatchesRule(s.Path, *wDef.Check) {
 							continue
 						}
-						unit := "lerd-" + wName + "-" + s.Name
-						if siteWorkerIdleSuspended(s, wName) {
-							paused2(fmt.Sprintf("%s/%s", s.Name, wName))
-							hasWorkers = true
-							continue
-						}
-						status, _ := podman.UnitStatus(unit)
-						switch status {
-						case "active":
-							ok2(fmt.Sprintf("%s/%s", s.Name, wName))
-							hasWorkers = true
-						case "activating":
-							warn2(s.Name+"/"+wName, "restarting — check logs: "+unitLogHint(unit))
-							hasWorkers = true
-						case "failed":
-							fail2(s.Name+"/"+wName, "failed", unitLogHint(unit))
-							hasWorkers = true
-							failedCount++
-						}
+						reportWorker(wName)
 					}
 				}
 				// Stripe listener.
@@ -432,6 +439,8 @@ func runStatus(_ *cobra.Command, _ []string) error {
 			}
 		}
 	}
+
+	printPluginProcessStatus()
 
 	// Certificate expiry for secured sites
 	fmt.Println("\n[TLS Certificates]")

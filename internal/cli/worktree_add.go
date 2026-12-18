@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	"github.com/gabriel-sousa99/lerd/internal/feedback"
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
+	"github.com/gabriel-sousa99/lerd/internal/siteops"
 	"github.com/gabriel-sousa99/lerd/internal/webserver"
 	"github.com/spf13/cobra"
 )
@@ -68,7 +70,13 @@ func newWorktreeAddCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if path := gitpkg.WorktreeAddPath(args); path != "" {
+				if err := site.WorktreeUnitsFree(path); err != nil {
+					return fmt.Errorf("not adding worktree %s: %w", filepath.Base(path), err)
+				}
+			}
 			gitArgs := append([]string{"worktree", "add"}, args...)
+			before := gitpkg.WorktreePaths(site.Path)
 			feedback.Begin()
 			feedback.Line("git " + strings.Join(gitArgs, " "))
 			if err := gitpkg.RunTTY("", gitArgs...); err != nil {
@@ -78,11 +86,12 @@ func newWorktreeAddCmd() *cobra.Command {
 				feedback.Warn("writing .git/info/exclude: %v", err)
 			}
 
-			worktreePath, branch, err := newestWorktree(cwd)
+			added, err := addedWorktree(site, before)
 			if err != nil {
 				feedback.Warn("could not locate the new worktree on disk: %v", err)
 				return nil
 			}
+			worktreePath, branch := added.Path, added.Branch
 
 			deps := feedback.Start("installing dependencies (composer + JS)")
 			if err := WaitForWorktreeReady(worktreePath, 5*time.Minute); err != nil {
@@ -105,11 +114,11 @@ func newWorktreeAddCmd() *cobra.Command {
 				promptWorktreeSetup(site, worktreePath, branch)
 			}
 
-			scheme := "http"
-			if site.Secured {
-				scheme = "https"
+			domain := siteops.WorktreeDomainOr(site, branch)
+			if note := yieldedDomainNote(site, branch, domain); note != "" {
+				feedback.Note(note)
 			}
-			feedback.Done("worktree ready: " + feedback.Val(scheme+"://"+branch+"."+site.PrimaryDomain()))
+			feedback.Done("worktree ready: " + feedback.Val(config.SiteURL(domain, site.Secured)))
 			return nil
 		},
 	}
@@ -284,46 +293,19 @@ func hasHelpFlag(args []string) bool {
 	return false
 }
 
-// newestWorktree finds the most recently created worktree under sitePath and
-// returns its checkout path and sanitized branch. Used after `git worktree
-// add` returns so the wrapper doesn't need to know which positional arg was
-// the path or the branch.
-func newestWorktree(sitePath string) (string, string, error) {
-	worktreesDir := filepath.Join(sitePath, ".git", "worktrees")
-	entries, err := os.ReadDir(worktreesDir)
+// addedWorktree returns the checkout that appeared since before, so the wrapper
+// doesn't need to know which positional arg was the path or the branch.
+func addedWorktree(site *config.Site, before []string) (gitpkg.Worktree, error) {
+	wts, err := gitpkg.DetectWorktrees(site.Path, site.PrimaryDomain())
 	if err != nil {
-		return "", "", err
+		return gitpkg.Worktree{}, err
 	}
-	var newest os.DirEntry
-	var newestMtime time.Time
-	for _, e := range entries {
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		if newest == nil || info.ModTime().After(newestMtime) {
-			newest = e
-			newestMtime = info.ModTime()
+	for _, wt := range wts {
+		if !slices.Contains(before, wt.Path) {
+			return wt, nil
 		}
 	}
-	if newest == nil {
-		return "", "", fmt.Errorf("no worktrees found")
-	}
-	wtMeta := filepath.Join(worktreesDir, newest.Name())
-	gitdirData, err := os.ReadFile(filepath.Join(wtMeta, "gitdir"))
-	if err != nil {
-		return "", "", err
-	}
-	checkout := filepath.Dir(filepath.Clean(strings.TrimSpace(string(gitdirData))))
-	headData, _ := os.ReadFile(filepath.Join(wtMeta, "HEAD"))
-	line := strings.TrimSpace(string(headData))
-	branch := "detached"
-	if strings.HasPrefix(line, "ref: refs/heads/") {
-		branch = gitpkg.SanitizeBranch(strings.TrimPrefix(line, "ref: refs/heads/"))
-	} else if len(line) >= 7 {
-		branch = "detached-" + line[:7]
-	}
-	return checkout, branch, nil
+	return gitpkg.Worktree{}, fmt.Errorf("no new worktree found")
 }
 
 // WaitForWorktreeReady polls until the worktree's vendor + node_modules +
@@ -381,7 +363,7 @@ func worktreeServed(worktreePath string) bool {
 		return true
 	}
 	abs, _ := filepath.Abs(worktreePath)
-	wts, _ := gitpkg.ServableWorktrees(site.Path, site.PrimaryDomain())
+	wts, _ := gitpkg.DetectWorktrees(site.Path, site.PrimaryDomain())
 	for _, wt := range wts {
 		if config.SamePath(wt.Path, abs) {
 			return fileExistsAt(filepath.Join(config.NginxConfD(), wt.Domain+".conf"))
@@ -658,11 +640,11 @@ func buildReplacersAt(site *config.Site, path string, wanted map[string]bool) []
 // or nil when it opts into none.
 func optedInWorkerNames(site *config.Site) map[string]bool {
 	proj, _ := config.LoadProjectConfig(site.Path)
-	if proj == nil || len(proj.Workers) == 0 {
+	if proj == nil || len(proj.WantedWorkers()) == 0 {
 		return nil
 	}
-	wanted := make(map[string]bool, len(proj.Workers))
-	for _, n := range proj.Workers {
+	wanted := make(map[string]bool)
+	for _, n := range proj.WantedWorkers() {
 		wanted[n] = true
 	}
 	return wanted

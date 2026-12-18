@@ -47,7 +47,10 @@ type ServiceRow struct {
 	Version string
 	State   ServiceState
 	Custom  bool
-	Pinned  bool
+	// HandDefined marks a custom service the user wrote rather than one
+	// installed from a preset, such as a non-default version.
+	HandDefined bool
+	Pinned      bool
 	// KeptAwakeBy names the pinned sites keeping the service from sleeping.
 	KeptAwakeBy []string
 	SiteCount   int
@@ -57,6 +60,8 @@ type ServiceRow struct {
 	WorkerSite string
 	WorkerKind string
 	WorkerPath string
+	// WorkerInstance names the instance whose copy of the worker the row is.
+	WorkerInstance string
 }
 
 // ServiceState is a tri-state the TUI uses to pick a glyph and colour.
@@ -159,7 +164,10 @@ func loadSnapshot() Snapshot {
 // users moving between surfaces see familiar identifiers.
 func workerRows(sites []siteinfo.EnrichedSite) []ServiceRow {
 	var out []ServiceRow
-	add := func(site siteinfo.EnrichedSite, kind string, running, failing bool) {
+	add := func(site siteinfo.EnrichedSite, kind, instance string, running, failing bool) {
+		if instance == "" && site.RunsPerInstance(kind) {
+			return
+		}
 		state := stateStopped
 		switch {
 		case failing:
@@ -171,34 +179,44 @@ func workerRows(sites []siteinfo.EnrichedSite) []ServiceRow {
 			// wakes on the next request, so it must not read as a plain stop.
 			state = stateSuspended
 		}
+		name := kind + "-" + site.Name
+		if instance != "" {
+			name += "-" + instance
+		}
 		out = append(out, ServiceRow{
-			Name:       kind + "-" + site.Name,
-			State:      state,
-			WorkerSite: site.Name,
-			WorkerKind: kind,
-			WorkerPath: site.Path,
-			SiteCount:  1,
+			Name:           name,
+			State:          state,
+			WorkerSite:     site.Name,
+			WorkerKind:     kind,
+			WorkerPath:     site.Path,
+			WorkerInstance: instance,
+			SiteCount:      1,
 		})
 	}
 	for _, s := range sites {
 		if s.HasQueueWorker {
-			add(s, "queue", s.QueueRunning, s.QueueFailing)
+			add(s, "queue", "", s.QueueRunning, s.QueueFailing)
 		}
 		if s.HasScheduleWorker {
-			add(s, "schedule", s.ScheduleRunning, s.ScheduleFailing)
+			add(s, "schedule", "", s.ScheduleRunning, s.ScheduleFailing)
 		}
 		if s.HasHorizon {
-			add(s, "horizon", s.HorizonRunning, s.HorizonFailing)
+			add(s, "horizon", "", s.HorizonRunning, s.HorizonFailing)
 		}
 		if s.HasReverb {
-			add(s, "reverb", s.ReverbRunning, s.ReverbFailing)
+			add(s, "reverb", "", s.ReverbRunning, s.ReverbFailing)
 		}
 		for _, fw := range s.FrameworkWorkers {
 			switch fw.Name {
 			case "queue", "schedule", "horizon", "reverb":
 				continue
 			}
-			add(s, fw.Name, fw.Running, fw.Failing)
+			add(s, fw.Name, "", fw.Running, fw.Failing)
+		}
+		for _, inst := range s.Instances {
+			for _, w := range inst.Workers {
+				add(s, w.Name, inst.Name, w.Running, w.Failing)
+			}
 		}
 	}
 	return out
@@ -212,12 +230,19 @@ func loadServices() []ServiceRow {
 	customs, _ := config.ListCustomServices()
 	for _, svc := range customs {
 		r := buildServiceRow(svc.Name, true)
+		r.HandDefined = handDefined(*svc)
 		r.DependsOn = svc.DependsOn
 		r.Dashboard = svc.Dashboard
 		rows = append(rows, r)
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
 	return rows
+}
+
+// handDefined reads the saved origin, since a hand-written service may share a
+// preset's name.
+func handDefined(svc config.CustomService) bool {
+	return svc.Preset == ""
 }
 
 func buildServiceRow(name string, custom bool) ServiceRow {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Phase 8, site lifecycle and sharing.
 source "$(dirname "$0")/../lib.sh"
-need_demo
+need_demo_mysql
 cd "$DEMO_DIR" || exit 1
 # site_url <dir>: the site's URL on the scheme it is actually served on.
 site_url() {
@@ -44,6 +44,9 @@ check_out "8.1 [partial] lerd pause swaps in the landing page" 'paused' bash -c 
 check "pause stops both workers with one daemon-reload" at_most_one_reload "$t"
 expect_200 "$url"
 check_not "pause stops the site's workers" '^active$' systemctl --user is-active "lerd-queue-$name"
+# The page runs on the site's address, and reloads only when it may read this answer.
+check_out "8.2 [partial] the landing page may read the answer to its Resume" "allow-origin: $url.*\"ok\":true" curl -s -i -X POST -H "Origin: $url" -H 'Sec-Fetch-Site: cross-site' "http://127.0.0.1:7073/api/sites/$(site_host "$DEMO_DIR")/unpause"
+lerd pause "$name" </dev/null >/dev/null 2>&1
 t=$(journal_now)
 check "lerd unpause" lerd unpause "$name"
 check "unpause starts both workers with one daemon-reload" at_most_one_reload "$t"
@@ -108,9 +111,7 @@ fi
 sed -i 's/^DB_CONNECTION=.*/DB_CONNECTION=mysql/' "$DEMO_DIR/.env"
 (cd "$DEMO_DIR" && lerd env </dev/null >/dev/null 2>&1)
 (cd "$grp" && sed -i 's/^DB_CONNECTION=.*/DB_CONNECTION=mysql/' .env && lerd env </dev/null >/dev/null 2>&1)
-# A switch to MySQL needs that database created and migrated, as a user would;
-# phase 5 has done it for demo already, a phase 8 run on its own has not.
-(cd "$DEMO_DIR" && lerd db:create "$(grep '^DB_DATABASE=' .env | cut -d= -f2)" </dev/null >/dev/null 2>&1; lerd artisan migrate --force </dev/null >/dev/null 2>&1)
+# A switch to MySQL needs that database created and migrated, as a user would.
 (cd "$grp" && lerd db:create "$(grep '^DB_DATABASE=' .env | cut -d= -f2)" </dev/null >/dev/null 2>&1 && lerd artisan migrate --force </dev/null >/dev/null 2>&1)
 check "lerd group add $name admin" bash -c "cd $grp && lerd group add '$name' admin"
 expect_200 "$scheme://admin.$(site_host "$DEMO_DIR")"
@@ -170,6 +171,16 @@ rm -f "$jar"
 
 check "lerd lan:expose" lerd lan:expose
 check_out "lan:status reports exposed" 'expos' lerd lan:status
+for addr in 127.0.0.1 "$lan_ip"; do
+	check_out "8.46 nginx answers on IPv4 $addr while exposed" '^[1-5][0-9][0-9]$' \
+		curl -s -o /dev/null -w '%{http_code}' --retry 10 --retry-connrefused "http://$addr/"
+done
+claim_roundtrip() {
+	local back
+	back=$(curl -s -o /dev/null -w '%{redirect_url}' "http://127.0.0.1:7073/_lerd/claim?next=/_svc/x/")
+	curl -s -o /dev/null -w '%{redirect_url}' "$back"
+}
+check_out "8.39 a claim redeemed on lerd.localhost lands back on the vhost" '^http://lerd\.localhost/_svc/x/$' claim_roundtrip
 check "lan:services on" lerd lan:services on
 check "lan:services off" lerd lan:services off
 check "lerd lan:unexpose" lerd lan:unexpose
@@ -215,7 +226,7 @@ check_not "8.18 lerd share uses the recorded tool without asking" '\[y/N\]|\[Y/n
 expect_200 8.19 "${public:-https://no-public-url.invalid}"
 file_url=$(curl -sk --max-time 30 "${public:-https://no-public-url.invalid}/vm-storage" | grep -Eo 'https://[^"]+/vm-share\.txt' | head -1)
 echo "bucket file -> ${file_url:-none}"
-check_out "8.33 a bucket file linked from the page is served through the share" "^https://${public#https://}/__lerd_vite__/[0-9]+/$bucket/vm-share\.txt shared-from-the-bucket$" bash -c "printf '%s ' '$file_url'; curl -sk --max-time 30 '$file_url'"
+check_out "8.34 a bucket file linked from the page is served through the share" "^https://${public#https://}/__lerd_vite__/[0-9]+/$bucket/vm-share\.txt shared-from-the-bucket$" bash -c "printf '%s ' '$file_url'; curl -sk --max-time 30 '$file_url'"
 rm -f /tmp/lerd-vm-share.txt
 pkill -f 'lerd share' 2>/dev/null
 lerd share:tool auto </dev/null >/dev/null 2>&1
@@ -227,6 +238,17 @@ check "lerd stripe:listen starts the listener" lerd stripe:listen
 sleep 5
 check_not "the listener does not fail on a missing flag" 'must specify|--events' bash -c "journalctl --user -u 'lerd-stripe-$name*' --since '-1min'"
 check_out "the unit is the listener, running" '^(active|activating)$' bash -c "systemctl --user is-active \$(systemctl --user list-units 'lerd-stripe-$name*' --no-legend --plain | awk '{print \$1; exit}')"
+check "lerd stripe:listen --thin-events" lerd stripe:listen --thin-events v2.core.account.updated
+check_out "the listener switches to thin events only" '--skip-verify --events v2\.core\.account\.updated ' systemctl --user show "lerd-stripe-$name" -p ExecStart
+check "lerd stripe:listen --thin-path" lerd stripe:listen --thin-path /stripe/thin
+check_out "a thin path forwards both kinds" '--all-snapshot --events v2\.core\.account\.updated --forward-thin-to https?://[^ ]+/stripe/thin ' systemctl --user show "lerd-stripe-$name" -p ExecStart
+# The dummy key is refused only once the CLI has accepted the flags. The
+# listener retries every 5s, so the last 7s hold a run with these flags alone.
+sleep 8
+check_out "the Stripe CLI accepts the two routes" 'Authorization failed' journalctl --user -u "lerd-stripe-$name" --since -7s --no-pager -o cat
+check_out "one route for both kinds is refused" 'same route' bash -c 'lerd stripe:listen --thin-path /stripe/webhook 2>&1 || true'
+check "lerd stripe:config --thin-events '' clears them" lerd stripe:config --thin-events ''
+check_not "no thin settings are left" 'thin_' cat .lerd.yaml
 check "8.20 lerd stripe:listen stop" lerd stripe:listen stop
 skip "stripe webhooks reaching the app" "needs a real Stripe test key"
 
@@ -238,11 +260,11 @@ check "lerd restart" lerd restart "$name"
 check_out "the block survives a restart" 'x-lerd-vm: location' curl -skI "$url"
 check "lerd nginx reset --location" lerd nginx reset --location "$name"
 check "reset puts it back" wait_for 10 bash -c "! curl -skI '$url' | grep -qi x-lerd-vm"
-expect_200 "8.21 [partial]" "$url"
+expect_200 "8.22 [partial]" "$url"
 broken=$(nginx_with "$name" 'bogus_vm_directive on;' 2>&1)
 echo "$broken"
 check_out "the error names the directive and its line" 'bogus_vm_directive.*:[0-9]+' echo "$broken"
-check_out "8.22 a broken directive is rolled back" 'rolled back' echo "$broken"
+check_out "8.23 a broken directive is rolled back" 'rolled back' echo "$broken"
 check_not "the broken override did not stay" 'bogus_vm_directive' lerd nginx show --location "$name"
 expect_200 "$url"
 lerd nginx reset --location "$name" </dev/null >/dev/null 2>&1
@@ -256,7 +278,7 @@ lerd link </dev/null >/dev/null 2>&1
 after=$(site_entry "$name")
 echo "before: $before"
 echo "after:  $after"
-check "8.23 a re-link keeps everything only the registry knew" python3 -c "
+check "8.24 a re-link keeps everything only the registry knew" python3 -c "
 import json, sys
 b, a = json.loads(sys.argv[1]), json.loads(sys.argv[2])
 lost = {k: v for k, v in b.items() if k not in ('framework', 'framework_version') and a.get(k) != v}
@@ -281,20 +303,28 @@ if ! podman compose version >/dev/null 2>&1; then
 	if have dnf; then sudo dnf install -y -q podman-compose >/dev/null 2>&1; elif have apt-get; then sudo apt-get install -y -qq podman-compose >/dev/null 2>&1; fi
 fi
 check "a compose provider is available" podman compose version
-skip "8.24 lerd sail / lerd import sail" "skipped by the maintainer for this release"
+skip "8.25 lerd sail / lerd import sail" "skipped by the maintainer for this release"
 
 # A non-PHP project served from its own Containerfile.
 cc=$PROJECTS/ccapp
-mkdir -p "$cc/site"
-echo 'vm custom container' >"$cc/site/index.html"
-printf 'FROM docker.io/library/busybox:latest\nCOPY site /srv\nCMD ["httpd", "-f", "-p", "8000", "-h", "/srv"]\n' >"$cc/Containerfile.lerd"
-printf 'container:\n  port: 8000\n' >"$cc/.lerd.yaml"
+write_ccapp "$cc"
 check "a Containerfile.lerd project links" bash -c "cd $cc && lerd link"
 expect_200 "$(site_url "$cc")"
 check "lerd rebuild" bash -c "cd $cc && lerd rebuild"
 # The rebuilt container takes a moment to answer.
 wait_for 60 bash -c "[ \"\$(curl -ks -o /dev/null -w '%{http_code}' '$(eval echo "$(site_url "$cc")")')\" = 200 ]"
-expect_200 8.25 "$(site_url "$cc")"
+expect_200 8.26 "$(site_url "$cc")"
+
+# ssl under container: on an app that answers plain HTTP fails nginx's TLS
+# handshake, and lerd names the setting rather than blaming the app.
+printf 'container:\n  port: 8000\n  ssl: true\n' >"$cc/.lerd.yaml"
+check_out "8.37 [partial] lerd link says the app serves HTTPS" 'app serves HTTPS' bash -c "cd $cc && lerd link"
+expect_code "8.37 [partial]" "$(site_url "$cc")" 502
+check_out "8.37 site:doctor names container.ssl on the 502" 'container\.ssl' bash -c "cd $cc && lerd site:doctor"
+printf 'container:\n  port: 8000\n' >"$cc/.lerd.yaml"
+check "the site re-links without ssl" bash -c "cd $cc && lerd link"
+wait_for 60 bash -c "[ \"\$(curl -ks -o /dev/null -w '%{http_code}' '$(eval echo "$(site_url "$cc")")')\" = 200 ]"
+expect_200 "$(site_url "$cc")"
 
 # A build context of its own: podman's cache decides what is out of date, and
 # the container restarts only when the image changed.
@@ -314,25 +344,31 @@ check "the first image is served" wait_for 60 ctx_serves 'first image'
 ctx_id=$(podman inspect -f '{{.Id}}' "$ctx_unit" 2>/dev/null)
 echo 'ignored' >"$ctx/.lerd/notes.txt"
 check "link after an ignored edit" bash -c "cd $ctx && lerd link"
-check "8.26 an ignored edit leaves the container alone" test -n "$ctx_id" -a "$(podman inspect -f '{{.Id}}' "$ctx_unit" 2>/dev/null)" = "$ctx_id"
+check "8.27 an ignored edit leaves the container alone" test -n "$ctx_id" -a "$(podman inspect -f '{{.Id}}' "$ctx_unit" 2>/dev/null)" = "$ctx_id"
 echo 'second image' >"$ctx/.lerd/index.html"
 check "link after a context edit" bash -c "cd $ctx && lerd link"
-check "8.26 a context edit reaches the page" wait_for 60 ctx_serves 'second image'
+check "8.27 a context edit reaches the page" wait_for 60 ctx_serves 'second image'
 
 # The table row starts with the site's name.
 ctx_row() { lerd sites | grep "^$ctx_name "; }
 ctx_failed() { ctx_row | grep -q 'build failed'; }
 ctx_clean() { ctx_row | grep -qv 'build failed'; }
-check "8.27 no failed build is shown before one" ctx_clean
+check "8.28 no failed build is shown before one" ctx_clean
 cp "$ctx/.lerd/Containerfile" "$ctx/Containerfile.good"
 echo 'RUN false' >>"$ctx/.lerd/Containerfile"
-check "8.27 a failing build fails the link" bash -c "cd $ctx && ! lerd link"
-check "8.27 lerd sites shows the failed build" ctx_failed
-check "8.27 the previous image keeps serving" wait_for 60 ctx_serves 'second image'
+check "8.28 a failing build fails the link" bash -c "cd $ctx && ! lerd link"
+check "8.28 lerd sites shows the failed build" ctx_failed
+check "8.28 the previous image keeps serving" wait_for 60 ctx_serves 'second image'
 cp "$ctx/Containerfile.good" "$ctx/.lerd/Containerfile"
 check "link after fixing the build" bash -c "cd $ctx && lerd link"
-check "8.27 a good build clears the mark" ctx_clean
-check "8.27 the fixed site is served" wait_for 60 ctx_serves 'second image'
+check "8.28 a good build clears the mark" ctx_clean
+check "8.28 the fixed site is served" wait_for 60 ctx_serves 'second image'
+
+# Running the wizard again keeps what it does not ask about.
+init_defaults() { (cd "$ctx" && pty_defaults 300 lerd init --fresh); }
+check "lerd init --fresh with every default" init_defaults
+check_out "8.38 [partial] lerd init --fresh keeps containerfile and build_context" 'containerfile: \.lerd/Containerfile.*build_context: \.lerd' cat "$ctx/.lerd.yaml"
+check "8.38 the site still serves after lerd init --fresh" wait_for 60 ctx_serves 'second image'
 check "unlink the build_context site" bash -c "cd $ctx && lerd unlink"
 
 # trust_ca on one image of each family, with the HTTPS client it ships.
@@ -354,13 +390,13 @@ trust_ca_site() {
 	check "$family container runs again" wait_for 60 podman exec "$unit" true
 	id=$(podman inspect -f '{{.Id}}' "$unit" 2>/dev/null)
 	check "$family relink with nothing changed" bash -c "cd $dir && lerd link"
-	check "8.28 $family container is left alone by that" test -n "$id" -a "$(podman inspect -f '{{.Id}}' "$unit" 2>/dev/null)" = "$id"
-	check "8.28 $family reaches a secured site" podman exec "$unit" "$@" "$ca_other"
-	check "8.28 $family reaches a public site" podman exec "$unit" "$@" https://example.com
+	check "8.29 $family container is left alone by that" test -n "$id" -a "$(podman inspect -f '{{.Id}}' "$unit" 2>/dev/null)" = "$id"
+	check "8.29 $family reaches a secured site" podman exec "$unit" "$@" "$ca_other"
+	check "8.29 $family reaches a public site" podman exec "$unit" "$@" https://example.com
 	check "unlink the $family site" bash -c "cd $dir && lerd unlink"
 }
 if [ "$(tld)" = localhost ]; then
-	skip "8.28 trust_ca on a Debian, an Alpine and a Fedora image" "a .localhost install has no HTTPS"
+	skip "8.29 trust_ca on a Debian, an Alpine and a Fedora image" "a .localhost install has no HTTPS"
 else
 	# The other site must be secured, so demo is put on https when it was not.
 	[ "$scheme" = https ] || check "demo is secured for trust_ca" lerd secure "$name"
@@ -386,30 +422,30 @@ if mkdir "$delpark" && made+=("$delpark") && mkdir "$holder" && made+=("$holder"
 	lerd park "$delpark" </dev/null >/dev/null 2>&1
 	check "the parked site to delete is linked" wait_for 90 bash -c "lerd sites | grep -qF '$gone_path'"
 	gone=$(site_name "$delpark/gone")
-	check_out "8.29 unlink --delete-files with no terminal asks for --yes" 'pass --yes' lerd unlink "$gone" --delete-files
-	check "8.29 the site stays linked with its folder on disk" bash -c "lerd sites | grep -qF '$gone_path' && test -d '$delpark/gone'"
-	check "8.30 unlink --delete-files --yes deletes the folder" bash -c "lerd unlink '$gone' --delete-files --yes && test ! -e '$delpark/gone'"
-	check_not "8.30 and drops it from lerd sites" "$gone_path" lerd sites
+	check_out "8.30 unlink --delete-files with no terminal asks for --yes" 'pass --yes' lerd unlink "$gone" --delete-files
+	check "8.30 the site stays linked with its folder on disk" bash -c "lerd sites | grep -qF '$gone_path' && test -d '$delpark/gone'"
+	check "8.31 unlink --delete-files --yes deletes the folder" bash -c "lerd unlink '$gone' --delete-files --yes && test ! -e '$delpark/gone'"
+	check_not "8.31 and drops it from lerd sites" "$gone_path" lerd sites
 
 	mkdeletable "$holder"
 	mkdir "$holder/inner"
 	(cd "$holder" && lerd link </dev/null >/dev/null 2>&1)
 	lerd park "$holder/inner" </dev/null >/dev/null 2>&1
 	held=$(site_name "$holder")
-	check_out "8.31 unlink --delete-files refuses a site holding a parked directory" 'holds a folder lerd mounts' lerd unlink "$held" --delete-files --yes
-	expect_200 8.31 "$(site_url "$holder")"
+	check_out "8.32 unlink --delete-files refuses a site holding a parked directory" 'holds a folder lerd mounts' lerd unlink "$held" --delete-files --yes
+	expect_200 8.32 "$(site_url "$holder")"
 	lerd unpark "$holder/inner" </dev/null >/dev/null 2>&1
 
 	mkdeletable "$holder/admin"
 	(cd "$holder/admin" && lerd link </dev/null >/dev/null 2>&1)
 	admin=$(site_name "$holder/admin")
-	check_out "8.32 unlink --delete-files refuses a site holding another linked site" 'holds the linked site' lerd unlink "$held" --delete-files --yes
-	check "8.32 and leaves both folders in place" test -d "$holder/admin/public"
+	check_out "8.33 unlink --delete-files refuses a site holding another linked site" 'holds the linked site' lerd unlink "$held" --delete-files --yes
+	check "8.33 and leaves both folders in place" test -d "$holder/admin/public"
 	lerd unlink "$admin" </dev/null >/dev/null 2>&1
 	lerd unlink "$held" </dev/null >/dev/null 2>&1
 	lerd unpark "$delpark" </dev/null >/dev/null 2>&1
 else
-	check "8.29 the run's own test folders could be created" false
+	check "8.30 the run's own test folders could be created" false
 fi
 
 # A hand-written .lerd.local.yaml in a monorepo's subfolder has no .git of its
@@ -420,12 +456,12 @@ if mkdir "$mono" && made+=("$mono") && git -C "$mono" init -q; then
 	echo 'db_isolated: false' >"$mono/apps/api/.lerd.local.yaml"
 	# git status is captured first, so a git that fails cannot read as the file being hidden.
 	local_status="out=\$(git -C '$mono/apps/api' status --porcelain --untracked-files=all) || exit 2; grep -q lerd.local.yaml <<<\"\$out\""
-	check "8.35 the local file shows in git status before the link" bash -c "$local_status"
+	check "8.36 the local file shows in git status before the link" bash -c "$local_status"
 	check "lerd link in the subfolder project" bash -c "cd '$mono/apps/api' && lerd link </dev/null"
-	check "8.35 [partial] a subfolder project's .lerd.local.yaml stays out of git status" bash -c "$local_status; test \$? -eq 1"
+	check "8.36 [partial] a subfolder project's .lerd.local.yaml stays out of git status" bash -c "$local_status; test \$? -eq 1"
 	lerd unlink "$(site_name "$mono/apps/api")" </dev/null >/dev/null 2>&1
 else
-	check "8.35 the run's monorepo folder could be created" false
+	check "8.36 the run's monorepo folder could be created" false
 fi
 for dir in ${made[@]+"${made[@]}"}; do rm -rf "$dir"; done
 
@@ -434,5 +470,103 @@ for dir in ${made[@]+"${made[@]}"}; do rm -rf "$dir"; done
 nginx_conf=$HOME/.local/share/lerd/nginx/nginx.conf
 nginx_conf_inode=$(stat -c %i "$nginx_conf")
 check "lerd start" lerd start
-check "8.34 [partial] lerd start rewrites nginx.conf without replacing it" test "$(stat -c %i "$nginx_conf")" = "$nginx_conf_inode"
-check "8.34 [partial] and nginx still reloads" podman exec lerd-nginx nginx -s reload
+check "8.35 [partial] lerd start rewrites nginx.conf without replacing it" test "$(stat -c %i "$nginx_conf")" = "$nginx_conf_inode"
+check "8.35 [partial] and nginx still reloads" podman exec lerd-nginx nginx -s reload
+
+# A public share only binds a port here, so this needs no tunnel and no account.
+# The dashboard holds the listeners, so it shares, pauses and resumes the site.
+cd "$DEMO_DIR" || exit 1
+swt="vms$(date +%s | tail -c 5)"
+swt_dir="$DEMO_DIR/$(basename "$DEMO_DIR")-$swt"
+dash() { curl -s --max-time 120 -X POST -H X-Lerd-CSRF:1 "$api/$1" | grep -q '"ok":true'; }
+share_base() { curl -s -X POST -H X-Lerd-CSRF:1 -H 'Content-Type: application/json' -d "{\"public_base_domain\":\"$1\"}" "$api/share-tools" | grep -q '"ok":true'; }
+swt_port() { site_entry "$(site_name "$DEMO_DIR")" | python3 -c 'import json, sys; print(next(iter((json.load(sys.stdin).get("worktree_public_ports") or {}).values()), ""))'; }
+resumed_share() {
+	local port
+	dash "sites/$host_name/public:share?branch=$swt" || return 1
+	port=$(swt_port)
+	[ -n "$port" ] && curl -s --max-time 30 -o /dev/null "http://127.0.0.1:$port/" || return 1
+	dash "sites/$host_name/pause" || return 1
+	! curl -s --max-time 10 -o /dev/null "http://127.0.0.1:$port/" || return 1
+	dash "sites/$host_name/unpause" || return 1
+	[ "$(swt_port)" = "$port" ] && wait_for 30 curl -s --max-time 10 -o /dev/null "http://127.0.0.1:$port/"
+}
+host_name=$(site_host "$DEMO_DIR")
+lerd worktree add -b "$swt" </dev/null >/dev/null 2>&1
+lerd worktree wait "$swt_dir" --timeout 10m </dev/null >/dev/null 2>&1
+check "a public base domain is set" share_base dev.example.com
+check "8.40 resuming a paused site opens its worktree's public share again on the same port" resumed_share
+dash "sites/$host_name/public:unshare?branch=$swt"
+share_base ""
+lerd worktree remove --force "$swt_dir" </dev/null >/dev/null 2>&1
+git branch -q -D "$swt" 2>/dev/null
+expect_200 "$url"
+
+check_out "lerd domain add refuses a shell character" 'invalid domain' lerd domain add 'x$y'
+odd_yaml=$PROJECTS/vmoddyaml
+mkdir -p "$odd_yaml/public" && echo "<?php echo 'ok';" >"$odd_yaml/public/index.php"
+printf 'domains:\n  - x$y\n' >"$odd_yaml/.lerd.yaml"
+check_out "lerd link refuses one declared in .lerd.yaml" 'invalid domain' bash -c "cd '$odd_yaml' && lerd link"
+check_not "8.41 neither domain is registered" 'x\$y' grep -F 'x$y' "$HOME/.local/share/lerd/sites.yaml"
+rm -rf "${PROJECTS:?}/vmoddyaml"
+
+odd_dir="$PROJECTS/vm odd (copy)"
+mkdir -p "$odd_dir/public" && echo "<?php echo 'ok';" >"$odd_dir/public/index.php"
+check "a folder with parentheses in its name links" bash -c "cd '$odd_dir' && lerd link"
+check_out "and leaves them out of its domain" '^vm-odd-copy\.' site_host "$odd_dir"
+expect_200 8.42 "$(site_url "$odd_dir")"
+(cd "$odd_dir" && lerd unlink </dev/null >/dev/null 2>&1)
+rm -rf "${PROJECTS:?}/vm odd (copy)"
+
+# A site linked before lerd refused such a domain keeps it in the registry.
+old_dir=$PROJECTS/vmolddomain
+old_fw=$HOME/.config/lerd/frameworks/vmolddomain.yaml
+mkdir -p "$old_dir/public" && echo "<?php echo 'ok';" >"$old_dir/public/index.php"
+touch "$old_dir/vmolddomain.txt"
+cat >"$old_fw" <<'EOF'
+name: vmolddomain
+label: Old domain
+public_dir: public
+detect:
+  - file: vmolddomain.txt
+commands:
+  - name: hello
+    label: Hello
+    command: echo ran for {{domain}}
+EOF
+(cd "$old_dir" && lerd link </dev/null >/dev/null 2>&1)
+check_out "a command gets the site's domain" 'ran for vmolddomain\.' bash -c "cd '$old_dir' && lerd run hello"
+sed -i 's/- vmolddomain\.\(test\|localhost\)$/- x$(id>marker).\1/' "$HOME/.local/share/lerd/sites.yaml"
+check_out "an older lerd's domain is in the registry" 'id>marker' grep -F 'x$(id>marker)' "$HOME/.local/share/lerd/sites.yaml"
+check_out "the command still runs" 'ran for' bash -c "cd '$old_dir' && lerd run hello"
+check "8.43 without running what the domain holds" test ! -e "$old_dir/marker"
+sed -i 's/- x$(id>marker)\./- vmolddomain./' "$HOME/.local/share/lerd/sites.yaml"
+(cd "$old_dir" && lerd unlink </dev/null >/dev/null 2>&1)
+rm -f "$old_fw"
+rm -rf "${PROJECTS:?}/vmolddomain"
+
+# A port someone else holds is refused before nginx is touched.
+python3 -m http.server 18443 --bind 127.0.0.1 >/dev/null 2>&1 &
+holder=$!
+wait_for 10 curl -s -o /dev/null http://127.0.0.1:18443/
+check_out "8.44 a taken port is refused and nginx stays on its ports" 'already in use.*HTTPS: 443' bash -c 'lerd nginx:ports 18080 18443 2>&1; lerd nginx:ports'
+kill "$holder"
+wait "$holder" 2>/dev/null
+check "lerd nginx:ports moves nginx to high ports" lerd nginx:ports 18080 18443
+port_suffix=:18443
+[ "${url%%:*}" = http ] && port_suffix=:18080
+expect_200 "8.44" "$url$port_suffix"
+if [ "${url%%:*}" = https ]; then
+	check_out "8.44 plain HTTP redirects to the new HTTPS port" "https://$host_name:18443" curl -s --max-time 10 -o /dev/null -w '%{redirect_url}' "http://$host_name:18080"
+fi
+moved_url=$(sed -n 's/^APP_URL=//p' "$DEMO_DIR/.env" | tr -d '"')
+check "8.44 APP_URL names the new port" test "$moved_url" = "$url$port_suffix"
+check_out "8.44 the site's own PHP reaches it at that address" '^200' lerd php -r 'stream_context_set_default(["ssl" => ["verify_peer" => false, "verify_peer_name" => false]]); echo substr(get_headers($argv[1])[0], 9, 3);' "$url$port_suffix"
+check_out "8.44 the dashboard answers on the new port" '^200$' curl -s --max-time 10 -o /dev/null -w '%{http_code}' http://lerd.localhost:18080/
+check_out "8.44 and gives sites the port to open on" '"url_port":18' curl -s --max-time 10 http://127.0.0.1:7073/api/sites
+check "lerd nginx:ports default brings 80 and 443 back" lerd nginx:ports default
+check "8.44 APP_URL drops the port again" grep -qE "^APP_URL=\"?$url\"?\$" "$DEMO_DIR/.env"
+expect_200 "$url"
+
+check_out "the dashboard refuses a LAN share of a branch without a worktree" 'no worktree for branch' curl -s --max-time 30 -X POST -H X-Lerd-CSRF:1 "$api/sites/$(site_host "$DEMO_DIR")/lan:share?branch=vmnobranch"
+check_not "8.45 and records no port for it" vmnobranch cat "$HOME/.local/share/lerd/worktree-lan-shares.yaml"

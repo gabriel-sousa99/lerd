@@ -1,3 +1,8 @@
+---
+title: "Service presets: MySQL, Redis, MongoDB and more"
+description: "All the services you can add to Lerd with one command, such as MongoDB, Valkey and Typesense and the default logins to use."
+---
+
 # Service presets
 
 Service presets are the YAML-driven definitions for every service lerd manages. There are two kinds:
@@ -69,7 +74,7 @@ Before starting the service, lerd copies the image's `data_dir` into a temporary
 | `mysql` | `docker.io/library/mysql:8.4` (LTS) | `minor` (track_latest) | Multi-version: 8.4 canonical + 9.7 LTS, 5.7 alternates. Every version defaults to the family port `3306`; the guard shifts a later sibling off it when one is already installed. SQL migration supported. |
 | `postgres` | `docker.io/postgis/postgis:16-3.5-alpine` | `minor` (track_latest) | Multi-version: 16 canonical + 17, 18 alternates. Every version defaults to the family port `5432`; the guard shifts a later sibling off it when one is already installed. SQL migration supported. |
 | `redis` | `docker.io/library/redis:7-alpine` | `minor` (track_latest) | Forward-compat across 7.x patches. |
-| `meilisearch` | `docker.io/getmeili/meilisearch:v1.42` | `patch` (track_latest) | Cross-minor upgrades require manual dump/restore, automated migration is **not** offered for Meilisearch (binary dump format is version-specific). |
+| `meilisearch` | `docker.io/getmeili/meilisearch:v1.60` | `patch` (track_latest) | Cross-minor upgrades require manual dump/restore, automated migration is **not** offered for Meilisearch (binary dump format is version-specific). Existing installs stay on their minor. Move one off v1.42, which loses typo matching, as [Service updates](service-updates.md#meilisearch-across-minor-lines) shows. |
 | `rustfs` | `docker.io/rustfs/rustfs:latest` | `rolling` | S3-compatible. |
 | `mailpit` | `docker.io/axllent/mailpit:latest` | `rolling` | SMTP catcher. |
 
@@ -207,7 +212,9 @@ The mysql preset bundles a `my.cnf` (`/etc/mysql/conf.d/lerd.cnf`) that
 enables `innodb_large_prefix`, `Barracuda`, `innodb_default_row_format=DYNAMIC`
 (via `loose-` so MySQL 5.6 ignores it), and `innodb_strict_mode=OFF`. Combined
 this lets stock Laravel migrations run on every supported version without
-needing `Schema::defaultStringLength(191)` in `AppServiceProvider`.
+needing `Schema::defaultStringLength(191)` in `AppServiceProvider`. It also
+turns the binary log off (`skip-log-bin`): see
+[Binary log](database.md#binary-log) for why and how to turn it back on.
 
 ## Discovery metadata
 

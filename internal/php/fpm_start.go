@@ -1,8 +1,10 @@
 package php
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/gabriel-sousa99/lerd/internal/podman"
@@ -56,6 +58,9 @@ func StartFPM(version, container string) error {
 	if !fpmInstalled(version, container) {
 		return fmt.Errorf("PHP %s: %w", version, ErrFPMNotInstalled)
 	}
+	if err := ensureFPMImage(version, container); err != nil {
+		return err
+	}
 	// Pre-flight: a bind mount whose host directory is gone (a removed
 	// worktree, a deleted project) makes podman refuse the start with
 	// "statfs <path>: no such file or directory" and exit 125, which leaves
@@ -80,4 +85,38 @@ func StartFPM(version, container string) error {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+}
+
+// Seams for the image check, so a test needs no podman.
+var (
+	fpmImageExists = func(version string) bool { return podman.ImageExists(podman.FPMImageName(version)) }
+	buildFPMImage  = func(version string) error {
+		var out bytes.Buffer
+		if _, err := podman.BuildFPMImageTo(version, false, &out); err != nil {
+			return fmt.Errorf("%w\n%s", err, lastLines(out.String(), 10))
+		}
+		return nil
+	}
+)
+
+// lastLines keeps the end of a build's output, where its error is.
+func lastLines(s string, n int) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ensureFPMImage builds a version's image when its unit outlived it (install
+// writes the unit before a build that can fail, and podman rmi leaves it), so
+// the start does not die on a missing image. A custom-FPM one has its own.
+func ensureFPMImage(version, container string) error {
+	if container != podman.SharedFPMContainerName(version) || fpmImageExists(version) {
+		return nil
+	}
+	if err := buildFPMImage(version); err != nil {
+		return fmt.Errorf("building the PHP %s image: %w", version, err)
+	}
+	return nil
 }

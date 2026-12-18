@@ -56,6 +56,8 @@ export interface Site {
   php_log_unit?: string;
   runtime_worker?: boolean;
   tls?: boolean;
+  // The port in the site's address, set only when nginx is off 80 and 443.
+  url_port?: number;
   fpm_running?: boolean;
   framework?: string;
   framework_label?: string;
@@ -74,6 +76,8 @@ export interface Site {
   overview_cards?: string[];
   hidden_tabs?: string[];
   has_database?: boolean;
+  // A server holds the main's database, so an instance can start on a copy.
+  has_server_database?: boolean;
   databases?: { service: string; database: string }[];
   declared_services?: string[];
   suggested_services?: ServiceSuggestion[];
@@ -120,7 +124,25 @@ export interface Site {
     tunnel_tool?: string;
     tunnel_external?: boolean;
     framework_workers?: FrameworkWorker[];
+    // Each instance's worktree copy of the workers the worktree runs per instance.
+    instance_workers?: Record<string, FrameworkWorker[]>;
+    // The checkout folder as worker unit names spell it.
+    unit_slug?: string;
+    // The worktree serves none of the site's instances.
+    instances_left_out?: boolean;
     idle_suspended_workers?: string[];
+  }>;
+  // How each instance is shared, by its share key.
+  instance_shares?: Record<string, ShareState>;
+  // The instances the site runs as, each on its own domain with its own
+  // database and its own copies of the site's workers.
+  instances?: Array<{
+    name: string;
+    domain: string;
+    // Every domain it answers on, sent when there is more than one.
+    domains?: string[];
+    database?: string;
+    workers?: FrameworkWorker[];
   }>;
   has_queue_worker?: boolean;
   has_schedule_worker?: boolean;
@@ -141,6 +163,8 @@ export interface Site {
   stripe_webhook_path?: string;
   stripe_secret_env_key?: string;
   stripe_project_name?: string;
+  stripe_thin_events?: string[];
+  stripe_thin_path?: string;
   schedule_running?: boolean;
   schedule_failing?: boolean;
   reverb_running?: boolean;
@@ -153,6 +177,8 @@ export interface Site {
   tunnel_tool?: string;
   tunnel_external?: boolean;
   framework_workers?: FrameworkWorker[];
+  // Plugin processes run for the site, switched on and off like its workers.
+  plugin_processes?: FrameworkWorker[];
   worker_options?: Record<string, WorkerOption[]>;
   last_request_at?: number;
   request_count?: number;
@@ -240,7 +266,8 @@ export function siteWorkerFailing(s: Site): boolean {
       s.horizon_failing ||
       s.schedule_failing ||
       s.reverb_failing ||
-      (s.framework_workers || []).some((w) => w.failing)
+      (s.framework_workers || []).some((w) => w.failing) ||
+      (s.plugin_processes || []).some((w) => w.failing)
   );
 }
 
@@ -262,6 +289,7 @@ export function siteHasLogSources(s: Site): boolean {
       s.schedule_running ||
       s.reverb_running ||
       (s.framework_workers || []).some((w) => w.running) ||
+      (s.plugin_processes || []).some((w) => w.running) ||
       siteWorkerFailing(s)
   );
 }
@@ -319,7 +347,7 @@ function workerColorByName(name: string): WorkerDotColor {
 }
 
 function workerDot(s: Site, name: string): WorkerDot {
-  const fw = (s.framework_workers || []).find((w) => w.name === name);
+  const fw = [...(s.framework_workers || []), ...(s.plugin_processes || [])].find((w) => w.name === name);
   const label = builtinWorkerLabels[name]?.() ?? (fw?.label || name);
   return { color: workerColorByName(name), label };
 }
@@ -334,6 +362,7 @@ export function runningWorkerDots(s: Site): WorkerDot[] {
   if (s.schedule_running) names.push('schedule');
   if (s.reverb_running) names.push('reverb');
   for (const w of s.framework_workers || []) if (w.running) names.push(w.name);
+  for (const w of s.plugin_processes || []) if (w.running) names.push(w.name);
   return names.map((n) => workerDot(s, n));
 }
 
@@ -357,17 +386,23 @@ export function siteHasWorkers(s: Site): boolean {
       s.stripe_running ||
       s.stripe_secret_set ||
       (s.framework_workers && s.framework_workers.length > 0) ||
+      (s.plugin_processes && s.plugin_processes.length > 0) ||
       (s.idle_suspended_workers && s.idle_suspended_workers.length > 0)
   );
 }
 
+// siteURL is the address a domain of the site opens at: its own, or one of its
+// worktrees' or instances'.
+export function siteURL(s: Pick<Site, 'tls' | 'url_port'>, domain: string): string {
+  return `${s.tls ? 'https' : 'http'}://${domain}${s.url_port ? `:${s.url_port}` : ''}`;
+}
+
 export function openSiteInBrowser(s: Site, branch: string = '', urlOverride?: string) {
   const target = activeWorktreeDomain(s, branch);
-  const useTLS = Boolean(s.tls);
   // urlOverride carries the LAN share URL when a remote dashboard viewer opens
   // the site: the .test domain only resolves on the host, so off-host we open
   // http://<lan-ip>:<port> instead.
-  const url = urlOverride || (useTLS ? 'https://' : 'http://') + target;
+  const url = urlOverride || siteURL(s, target);
   // Opening the site loads it, which wakes it via the activity feed. Clear the
   // idle marker optimistically so the sleep indicator drops immediately rather
   // than lingering until the next poll confirms the activity.
@@ -377,10 +412,60 @@ export function openSiteInBrowser(s: Site, branch: string = '', urlOverride?: st
   window.open(url, '_blank', 'noopener');
 }
 
-export function activeWorktreeDomain(s: Site, branch: string): string {
+// siteOfDomain finds the site a link names, by its own domain or a worktree's.
+// A removed worktree's domain still ends in its site's, the longest that fits.
+export function siteOfDomain(all: Site[], domain: string): Site | undefined {
+  return (
+    all.find((s) => s.domain === domain) ??
+    all.find((s) => s.worktrees?.some((w) => w.domain === domain)) ??
+    all.find((s) => checkoutOfDomain(s, domain).instance) ??
+    all.filter((s) => domain.endsWith('.' + s.domain)).sort((a, b) => b.domain.length - a.domain.length)[0]
+  );
+}
+
+// The instances the checkout on branch serves: none in a worktree left out of
+// them, which then reads as a site without instances.
+export function checkoutInstances(s: Site, branch: string): NonNullable<Site['instances']> {
+  if (branch && (s.worktrees || []).find((w) => w.branch === branch)?.instances_left_out) return [];
+  return s.instances ?? [];
+}
+
+// The domain the checkout on branch answers on, as the picked instance when one
+// is named: a worktree serves each instance under its own label.
+export function activeWorktreeDomain(s: Site, branch: string, instance: string = ''): string {
+  const inst = instance ? s.instances?.find((i) => i.name === instance) : undefined;
+  if (inst) return branch ? `${branch}.${inst.domain}` : inst.domain;
   if (!branch) return s.domain;
   const wt = (s.worktrees || []).find((w) => w.branch === branch);
   return wt?.domain || s.domain;
+}
+
+// The checkout and instance one of the site's domains names, the main checkout
+// as no instance when it names neither.
+export function checkoutOfDomain(s: Site, domain: string): { branch: string; instance: string } {
+  for (const branch of ['', ...(s.worktrees ?? []).map((w) => w.branch ?? '')]) {
+    if (branch && activeWorktreeDomain(s, branch) === domain) return { branch, instance: '' };
+    const inst = checkoutInstances(s, branch).find((i) => activeWorktreeDomain(s, branch, i.name) === domain);
+    if (inst) return { branch, instance: inst.name };
+  }
+  return { branch: '', instance: '' };
+}
+
+// The picked instance's copy of worker in a checkout's tab; perInstance says the
+// worker runs once per instance. The main, no instance, shows the checkout's own unit.
+export function instanceWorker(
+  s: Site,
+  branch: string,
+  instance: string,
+  worker: string
+): { perInstance: boolean; copy?: FrameworkWorker } {
+  const byInstance: Record<string, FrameworkWorker[]> = branch
+    ? ((s.worktrees || []).find((w) => w.branch === branch)?.instance_workers ?? {})
+    : Object.fromEntries((s.instances || []).map((i) => [i.name, i.workers || []]));
+  // The main, no instance, runs the checkout's own unit of every worker.
+  if (!instance) return { perInstance: false };
+  const perInstance = Object.values(byInstance).some((ws) => ws.some((w) => w.name === worker));
+  return { perInstance, copy: byInstance[instance]?.find((w) => w.name === worker) };
 }
 
 function site(path: string, action: string): string {
@@ -752,9 +837,26 @@ export function setWorktreeDBIsolated(
 }
 
 export const toggleTLS = (s: Site) => postAction(site(s.domain, s.tls ? 'unsecure' : 'secure'));
+export interface ShareState {
+  lan_port?: number;
+  lan_share_url?: string;
+  public_shared?: boolean;
+  public_share_url?: string;
+  tunnel_url?: string;
+  tunnel_tool?: string;
+  tunnel_external?: boolean;
+}
+// What the share calls take as their branch: a worktree's branch, or with an
+// instance "<branch>:<instance>", as git allows no colon in a branch name.
+export const shareKey = (branch: string, instance: string = '') => (instance ? `${branch}:${instance}` : branch);
+// How the checkout, or the instance, that key names is shared.
+export function shareState(s: Site, key: string): ShareState {
+  if (!key) return s;
+  if (key.includes(':')) return s.instance_shares?.[key] ?? {};
+  return (s.worktrees || []).find((w) => w.branch === key) ?? {};
+}
 export const toggleLANShare = (s: Site, branch: string = '') => {
-  const wt = branch ? (s.worktrees || []).find((w) => w.branch === branch) : undefined;
-  const isOn = branch ? Boolean(wt?.lan_port) : Boolean(s.lan_port);
+  const isOn = Boolean(shareState(s, branch).lan_port);
   const action = isOn ? 'lan:unshare' : 'lan:share';
   const qs = branch ? `?branch=${encodeURIComponent(branch)}` : '';
   return postAction(site(s.domain, action) + qs);
@@ -831,8 +933,7 @@ export const stopTunnel = (s: Site, branch: string = '') =>
   postAction(site(s.domain, 'tunnel:stop') + (branch ? `?branch=${encodeURIComponent(branch)}` : ''));
 // Starts or stops the public (reverse-proxy) share for the site or a worktree.
 export const togglePublicShare = (s: Site, branch: string = '') => {
-  const wt = branch ? (s.worktrees || []).find((w) => w.branch === branch) : undefined;
-  const isOn = branch ? Boolean(wt?.public_shared) : Boolean(s.public_shared);
+  const isOn = Boolean(shareState(s, branch).public_shared);
   const action = isOn ? 'public:unshare' : 'public:share';
   const qs = branch ? `?branch=${encodeURIComponent(branch)}` : '';
   return postAction(site(s.domain, action) + qs);
@@ -859,20 +960,33 @@ export const toggleReverb = (s: Site) =>
   postAction(site(s.domain, s.reverb_running ? 'reverb:stop' : 'reverb:start'));
 export const toggleStripe = (s: Site) =>
   postAction(site(s.domain, s.stripe_running ? 'stripe:stop' : 'stripe:start'));
-export const setStripeConfig = (
-  s: Site,
-  path: string,
-  secretEnvKey: string,
-  projectName: string
-) =>
+// The Stripe listener settings as the dashboard edits them. thinEvents is the
+// comma-separated text of the field; the backend splits it.
+export interface StripeSettings {
+  path: string;
+  secretEnvKey: string;
+  projectName: string;
+  thinEvents: string;
+  thinPath: string;
+}
+export const stripeSettings = (s: Site): StripeSettings => ({
+  path: s.stripe_webhook_path || '/stripe/webhook',
+  secretEnvKey: s.stripe_secret_env_key || 'STRIPE_SECRET',
+  projectName: s.stripe_project_name || '',
+  thinEvents: (s.stripe_thin_events || []).join(', '),
+  thinPath: s.stripe_thin_path || ''
+});
+export const setStripeConfig = (s: Site, v: StripeSettings) =>
   postAction(
     site(s.domain, 'stripe:config') +
-      '?path=' +
-      encodeURIComponent(path) +
-      '&secret_env_key=' +
-      encodeURIComponent(secretEnvKey) +
-      '&project_name=' +
-      encodeURIComponent(projectName)
+      '?' +
+      new URLSearchParams({
+        path: v.path,
+        secret_env_key: v.secretEnvKey,
+        project_name: v.projectName,
+        thin_events: v.thinEvents,
+        thin_path: v.thinPath
+      })
   );
 // Saves the values for a worker's tunable options to the project's .lerd.yaml.
 // The backend drops what matches the framework default and restarts the worker
@@ -885,11 +999,24 @@ export async function saveWorkerOptions(
   return postAction(site(s.domain, `worker:${worker}:options`), { values });
 }
 
-export const toggleWorker = (s: Site, w: FrameworkWorker, branch: string = '') =>
+// An instance names that instance's copy of the worker, as lerd worker -i does;
+// main names the main checkout's own unit alone, on an app with instances.
+export const toggleWorker = (
+  s: Site,
+  w: Pick<FrameworkWorker, 'name' | 'running'>,
+  branch: string = '',
+  instance: string = '',
+  main: boolean = false
+) =>
   postAction(
     site(s.domain, 'worker:' + w.name + (w.running ? ':stop' : ':start')) +
-      (branch ? `?branch=${encodeURIComponent(branch)}` : '')
+      query({ branch, instance, main: main ? '1' : '' })
   );
+
+function query(params: Record<string, string>): string {
+  const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v)).toString();
+  return q ? '?' + q : '';
+}
 
 export type TinkerResponse = {
   ok: boolean;
@@ -909,10 +1036,14 @@ function tinkerURL(domain: string, action: string, branch: string): string {
 export async function runTinker(
   domain: string,
   code: string,
-  branch: string = ''
+  branch: string = '',
+  instance: string = ''
 ): Promise<TinkerResponse> {
+  // On an app with instances the server needs to know which one to run against.
+  const url = tinkerURL(domain, 'tinker', branch);
+  const query = instance ? `${url.includes('?') ? '&' : '?'}instance=${encodeURIComponent(instance)}` : '';
   try {
-    const res = await apiFetch(tinkerURL(domain, 'tinker', branch), {
+    const res = await apiFetch(url + query, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code })

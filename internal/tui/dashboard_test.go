@@ -60,6 +60,64 @@ func TestDashResources_ShowsStatsWhenAvailable(t *testing.T) {
 	}
 }
 
+// On macOS the containers fill the Podman VM and lerd's own processes the Mac,
+// so each gets a bar against its own memory.
+func TestDashResources_SplitsVMAndHostMemory(t *testing.T) {
+	m := NewModel("test")
+	m.stats = stats.Snapshot{
+		Available:     true,
+		TotalMemBytes: 10 << 30,
+		VMUsedBytes:   9 << 30,
+		VMMemBytes:    12 << 30,
+		HostMemBytes:  48 << 30,
+	}
+	joined := stripANSI(strings.Join(m.dashResources(70), "\n"))
+	for _, want := range []string{"vm mem", "9.0GB / 12.0GB", "host mem", "1.0GB / 48.0GB"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected %q:\n%s", want, joined)
+		}
+	}
+}
+
+// With the VM's own footprint known, the host bar is lerd's processes plus the
+// VM, which already holds the containers.
+func TestDashResources_HostBarCountsTheVMOnce(t *testing.T) {
+	m := NewModel("test")
+	m.stats = stats.Snapshot{
+		Available:     true,
+		TotalMemBytes: 5 << 30,
+		HostUsedBytes: 5 << 30,
+		VMUsedBytes:   2 << 30,
+		VMMemBytes:    12 << 30,
+		HostMemBytes:  48 << 30,
+	}
+	joined := stripANSI(strings.Join(m.dashResources(70), "\n"))
+	if !strings.Contains(joined, "5.0GB / 48.0GB") {
+		t.Errorf("expected the host bar at lerd's processes plus the VM:\n%s", joined)
+	}
+}
+
+// The host bar leads, and the VM bar reads against what the machine was given,
+// which stays known with every service asleep and no container reporting it.
+func TestDashResources_HostFirstAndVMAgainstItsAllocation(t *testing.T) {
+	m := NewModel("test")
+	m.stats = stats.Snapshot{
+		Available:     true,
+		TotalMemBytes: 2 << 30,
+		HostUsedBytes: 2 << 30,
+		HostMemBytes:  48 << 30,
+		VM:            &stats.VMInfo{MemoryBytes: 2 << 30},
+	}
+	joined := stripANSI(strings.Join(m.dashResources(70), "\n"))
+	host, vm := strings.Index(joined, "host mem"), strings.Index(joined, "vm mem")
+	if host < 0 || vm < 0 || host > vm {
+		t.Fatalf("expected the host bar before the VM bar:\n%s", joined)
+	}
+	if !strings.Contains(joined, " / 2.0GB") {
+		t.Errorf("expected the VM bar against its allocation:\n%s", joined)
+	}
+}
+
 func TestDashResources_PlaceholderWhenCollecting(t *testing.T) {
 	m := NewModel("test")
 	joined := stripANSI(strings.Join(m.dashResources(60), "\n"))

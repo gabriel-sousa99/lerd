@@ -7,6 +7,7 @@ import (
 
 	"github.com/gabriel-sousa99/lerd/internal/certs"
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
 	"github.com/gabriel-sousa99/lerd/internal/imagepull"
 	nodeDet "github.com/gabriel-sousa99/lerd/internal/node"
 	phpDet "github.com/gabriel-sousa99/lerd/internal/php"
@@ -179,10 +180,33 @@ func FinishSiteOnly(site config.Site, phpVersion string) error {
 			return fmt.Errorf("generating vhost: %w", err)
 		}
 	}
+	if insts, _ := site.Instances(); len(insts) > 0 && !site.Paused {
+		for _, w := range ApplyWorktreeVhosts(site) {
+			fmt.Printf("[WARN] %s\n", w)
+		}
+	}
 
 	_ = podman.EnsureXdebugIni(phpVersion)
 	_ = podman.WriteFPMQuadlet(phpVersion)
 	return nil
+}
+
+// ApplyWorktreeVhosts rewrites each worktree's vhost, which serves the site's
+// instances there, and returns what to warn of: a failed write, and a worktree
+// left out of the instances because its units would be another's.
+func ApplyWorktreeVhosts(site config.Site) []string {
+	var warnings []string
+	wts, _ := gitpkg.DetectWorktrees(site.Path, site.PrimaryDomain())
+	for _, wt := range wts {
+		if c := site.WorktreeInstanceClash(wt.Path); c.Taken() {
+			warnings = append(warnings, fmt.Sprintf("worktree %s is left out of the instances: %s", wt.Branch, c))
+		}
+		php := config.WorktreePHPVersion(wt.Path, site.PHPVersion)
+		if err := webserver.ApplyWorktree(wt.Domain, wt.Path, php, site.PrimaryDomain(), site.Name, wt.Branch, site.Secured); err != nil {
+			warnings = append(warnings, fmt.Sprintf("worktree %s: %v", wt.Branch, err))
+		}
+	}
+	return warnings
 }
 
 // PublishLinks performs the work a batch of links needs exactly once: reload
@@ -221,6 +245,14 @@ func PublishLinks(phpVersions []string, names ...string) error {
 // quadlet that runs the framework's entrypoint, generate an nginx proxy
 // vhost, update container hosts, and reload nginx.
 func FinishFrankenPHPLink(site config.Site) error {
+	// A VM auto-stop left down can neither build nor find the image, so it boots first.
+	if podman.MachineWake != nil {
+		release, err := podman.MachineWake(podman.FrankenPHPContainerName(site.Name))
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	entrypoint, env := site.FrankenPHPQuadletSpec()
 
 	_ = podman.WriteContainerHosts()

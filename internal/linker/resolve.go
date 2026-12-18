@@ -2,7 +2,9 @@ package linker
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
 	gitpkg "github.com/gabriel-sousa99/lerd/internal/git"
@@ -71,7 +73,8 @@ func Resolve(dir string, cfg *config.GlobalConfig, p Policy) (*Plan, error) {
 	// A project in its own container or on a host dev server is proxied: no PHP and
 	// no runtime to pick. Only a framework with a definition counts, as in lerd
 	// start, so an unknown name cannot hide a container's custom_workers.
-	proxied := proj != nil && (proj.Container != nil && proj.Container.Port > 0 || proj.Proxy != nil && proj.Proxy.Port > 0)
+	proxy := config.ProjectProxyForLink(dir, proj)
+	proxied := proj != nil && proj.Container != nil && proj.Container.Port > 0 || proxy != nil && proxy.Port > 0
 	proxiedFramework := ""
 	if proxied {
 		proxiedFramework, _ = config.DetectFrameworkForDir(dir)
@@ -89,18 +92,19 @@ func Resolve(dir string, cfg *config.GlobalConfig, p Policy) (*Plan, error) {
 		})
 		return plan, nil
 	}
-	if proj != nil && proj.Proxy != nil && proj.Proxy.Port > 0 {
+	if proxy != nil && proxy.Port > 0 {
 		plan.Mode = ModeHostProxy
-		plan.ProxyCommand = proj.Proxy.Command
+		plan.ProxyCommand = proxy.Command
+		plan.Proxy = proxy
 		plan.Site = keepRegistryState(dir, config.Site{
 			Name:        name,
 			Domains:     kept,
 			Path:        dir,
 			Secured:     secured,
 			Framework:   proxiedFramework,
-			HostPort:    proj.Proxy.Port,
-			HostSSL:     proj.Proxy.SSL,
-			HostCommand: proj.Proxy.Command,
+			HostPort:    proxy.Port,
+			HostSSL:     proxy.SSL,
+			HostCommand: proxy.Command,
 		})
 		return plan, nil
 	}
@@ -127,8 +131,11 @@ func Resolve(dir string, cfg *config.GlobalConfig, p Policy) (*Plan, error) {
 	if proj != nil && proj.PHPVersion != "" {
 		phpVersion = phpDet.ClampToRange(proj.PHPVersion, versions.PHPMin, versions.PHPMax)
 		if phpVersion != proj.PHPVersion {
-			plan.PHPPinned = proj.PHPVersion
+			plan.PHPPinned, plan.PHPPinnedIn = proj.PHPVersion, ".lerd.yaml"
 		}
+	} else if pinned := phpVersionFilePin(dir); pinned != "" && pinned != phpVersion {
+		// DetectSiteVersions already clamped it; only the report was missing.
+		plan.PHPPinned, plan.PHPPinnedIn = pinned, ".php-version"
 	}
 	// A version the framework's range moved us off is worth reporting, and when
 	// a better one could be installed the caller may offer to build it.
@@ -321,4 +328,13 @@ func OwningWorktree(dir string) (*config.Site, string, bool) {
 		}
 	}
 	return nil, "", false
+}
+
+// phpVersionFilePin is the version dir's .php-version asks for, or "".
+func phpVersionFilePin(dir string) string {
+	data, err := os.ReadFile(filepath.Join(dir, ".php-version"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }

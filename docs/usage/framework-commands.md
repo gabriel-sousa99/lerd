@@ -1,5 +1,5 @@
 ---
-title: "Framework commands"
+title: "Run artisan commands from the dashboard"
 description: "Run one-shot framework actions such as cache clears, migrations and login links from Lerd's dashboard, the command palette or lerd run, and add your own in .lerd.yaml."
 ---
 
@@ -143,6 +143,7 @@ $ lerd run                            # list available commands for the current 
 
 $ lerd run optimize:clear             # execute, stream stdout to your terminal
 $ lerd run migrate:fresh --yes        # bypass the confirm prompt
+$ lerd run -i eu migrate              # run as one instance of the site
 ```
 
 `lerd run` walks up from the current directory to find the nearest `.lerd.yaml`, so it works from any subdirectory of a site (including inside a git worktree). The exit code propagates from the underlying shell.

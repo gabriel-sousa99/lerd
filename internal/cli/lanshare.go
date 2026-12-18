@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,6 +20,8 @@ import (
 	qrcode "github.com/skip2/go-qrcode"
 
 	"github.com/gabriel-sousa99/lerd/internal/config"
+	"github.com/gabriel-sousa99/lerd/internal/feedback"
+	"github.com/gabriel-sousa99/lerd/internal/siteops"
 )
 
 var (
@@ -130,6 +133,33 @@ func LANShareStop(siteName string) error {
 // unpause without invalidating any QR codes the user has shared.
 func LANShareStopServer(siteName string) {
 	closeLANShareServer(siteName)
+	entries, _ := config.WorktreeLANsForSite(siteName)
+	for _, e := range entries {
+		closeLANShareServer(worktreeLANServerKey(e.Site, e.Branch))
+	}
+}
+
+// restoreCheckoutShares re-opens the shares a pause closed on the site's
+// worktrees and instances, as a resume does the site's own.
+func restoreCheckoutShares(site *config.Site) {
+	live := liveWorktreeBranches(site)
+	entries, _ := config.WorktreeLANsForSite(site.Name)
+	for _, e := range entries {
+		if orphanedCheckout(site, e.Branch, live) {
+			continue
+		}
+		if _, err := LANShareStartWorktree(site.Name, e.Branch); err != nil {
+			feedback.Warn("restoring LAN share of %s: %v", e.Branch, err)
+		}
+	}
+	for _, key := range publicWorktreeBranches(site.Name) {
+		if orphanedCheckout(site, key, live) {
+			continue
+		}
+		if _, err := PublicShareStartWorktree(site.Name, key); err != nil {
+			feedback.Warn("restoring public share of %s: %v", key, err)
+		}
+	}
 }
 
 // LANShareStopWorktrees closes the LAN proxy every worktree of the site holds
@@ -187,9 +217,14 @@ func LANShareRefreshIfRunning(siteName string) error {
 		}
 	}
 	entries, err := config.WorktreeLANsForSite(siteName)
-	if err != nil {
+	if err != nil || len(entries) == 0 {
 		return nil
 	}
+	site, err := config.FindSite(siteName)
+	if err != nil {
+		return err
+	}
+	live := liveWorktreeBranches(site)
 	for _, e := range entries {
 		key := worktreeLANServerKey(e.Site, e.Branch)
 		lanShareMu.Lock()
@@ -199,6 +234,10 @@ func LANShareRefreshIfRunning(siteName string) error {
 			continue
 		}
 		closeLANShareServer(key)
+		// The watcher drops a removed worktree's entry; it must not stop the rest.
+		if orphanedCheckout(site, e.Branch, live) {
+			continue
+		}
 		if _, err := LANShareStartWorktree(e.Site, e.Branch); err != nil {
 			return fmt.Errorf("restarting worktree share %s/%s: %w", e.Site, e.Branch, err)
 		}
@@ -250,10 +289,13 @@ func RestoreLANShareProxies() {
 		// Skip orphans: the worktree was removed while lerd-ui was down, so
 		// the listener should not come back. The watcher's startup pass will
 		// drop the registry entry shortly.
-		if !live[e.Branch] {
+		if orphanedCheckout(&s, e.Branch, live) {
 			continue
 		}
-		domain := e.Branch + "." + s.PrimaryDomain()
+		domain, err := shareDomain(&s, e.Branch)
+		if err != nil {
+			continue
+		}
 		srv, err := startLANShareProxy(domain, e.Port, httpPort, httpsPort, s.Secured, reachLAN)
 		if err != nil {
 			continue
@@ -359,8 +401,8 @@ func worktreeLANServerKey(siteName, branch string) string {
 	return siteName + "@" + branch
 }
 
-// LANShareStartWorktree starts the LAN share proxy for a worktree and
-// persists its port. The proxy targets <branch>.<parent_domain> so nginx
+// LANShareStartWorktree starts the LAN share proxy for a worktree, or for the
+// instance a config.CheckoutKey names in branch's place, and persists its port. The proxy targets <branch>.<parent_domain> so nginx
 // routes to the worktree's vhost. Idempotent.
 func LANShareStartWorktree(siteName, branch string) (int, error) {
 	site, err := config.FindSite(siteName)
@@ -374,7 +416,10 @@ func LANShareStartWorktree(siteName, branch string) (int, error) {
 		return 0, errShareBusy
 	}
 
-	worktreeDomain := branch + "." + site.PrimaryDomain()
+	worktreeDomain, err := siteops.CheckoutDomain(site, branch)
+	if err != nil {
+		return 0, err
+	}
 
 	port := 0
 	if entry, found, err := config.FindWorktreeLAN(siteName, branch); err == nil && found {
@@ -437,13 +482,78 @@ func DropOrphanedWorktreeLANShares(site *config.Site, liveBranches map[string]bo
 		return
 	}
 	for _, e := range entries {
-		if liveBranches[e.Branch] {
+		if !orphanedCheckout(site, e.Branch, liveBranches) {
 			continue
 		}
 		action := "lan:unshare?branch=" + url.QueryEscape(e.Branch)
 		if err := notifyDaemon(site.PrimaryDomain(), action); err != nil {
 			closeLANShareServer(worktreeLANServerKey(e.Site, e.Branch))
 			_, _, _ = config.RemoveWorktreeLAN(e.Site, e.Branch)
+		}
+	}
+}
+
+// orphanedCheckout reports whether what key names is gone: its worktree is not
+// live, or the site no longer declares its instance. A .lerd.yaml that does not
+// resolve now, mid-edit, orphans nothing.
+func orphanedCheckout(site *config.Site, key string, liveBranches map[string]bool) bool {
+	branch, instance := config.SplitCheckoutKey(key)
+	if branch != "" && !liveBranches[branch] {
+		return true
+	}
+	if instance == "" {
+		return branch == ""
+	}
+	_, err := site.Instance(instance)
+	var gone *config.UnknownInstanceError
+	return errors.As(err, &gone)
+}
+
+// shareDomain is the domain a share of key fronts: a worktree's, which its
+// callers check is live, or an instance's own.
+func shareDomain(site *config.Site, key string) (string, error) {
+	if branch, instance := config.SplitCheckoutKey(key); instance == "" {
+		return siteops.WorktreeDomainOr(site, branch), nil
+	}
+	return siteops.CheckoutDomain(site, key)
+}
+
+// PruneInstanceShares stops the shares of instances no longer declared and
+// re-binds the site's running ones, whose domain may have changed. Only the
+// daemon holds the listeners, so lerd instance asks it to run this.
+func PruneInstanceShares(siteName string) {
+	site, err := config.FindSite(siteName)
+	if err != nil {
+		return
+	}
+	live := liveWorktreeBranches(site)
+	gone := func(key string) bool {
+		_, instance := config.SplitCheckoutKey(key)
+		return instance != "" && orphanedCheckout(site, key, live)
+	}
+	entries, _ := config.WorktreeLANsForSite(siteName)
+	for _, e := range entries {
+		if gone(e.Branch) {
+			_ = LANShareStopWorktree(siteName, e.Branch)
+		} else if LANShareWorktreeRunning(siteName, e.Branch) {
+			closeLANShareServer(worktreeLANServerKey(siteName, e.Branch))
+			_, _ = LANShareStartWorktree(siteName, e.Branch)
+		}
+	}
+	for _, key := range publicWorktreeBranches(siteName) {
+		if gone(key) {
+			_ = PublicShareStopWorktree(siteName, key)
+		} else if PublicShareWorktreeRunning(siteName, key) {
+			closePublicShareServer(publicWorktreeKey(siteName, key))
+			_, _ = PublicShareStartWorktree(siteName, key)
+		}
+	}
+	for _, key := range siteTunnelKeys(siteName) {
+		_, target, _ := strings.Cut(key, "@")
+		if gone(target) {
+			_ = TunnelStop(siteName, target)
+		} else if domain, err := shareDomain(site, target); target != "" && err == nil {
+			stopMovedTunnels(key, domain)
 		}
 	}
 }
@@ -539,6 +649,7 @@ func startLANShareProxy(domain string, port, httpPort, httpsPort int, secured bo
 		// honored X-Forwarded-Host but forced an https scheme) so the browser
 		// doesn't TLS-handshake the plain-HTTP proxy (ERR_SSL_PROTOCOL_ERROR).
 		if loc := resp.Header.Get("Location"); loc != "" {
+			loc = dropMovedPort(loc, domain)
 			loc = strings.ReplaceAll(loc, "https://"+domain, scheme+"://"+lanHost)
 			loc = strings.ReplaceAll(loc, "http://"+domain, scheme+"://"+lanHost)
 			loc = strings.ReplaceAll(loc, "https://"+lanHost, scheme+"://"+lanHost)
@@ -1005,6 +1116,7 @@ func PrintLANShareQR(rawURL string) {
 // through the share proxy's Vite prefix so LAN devices can reach them.
 func rewriteLANShareBody(body []byte, domain, lanHost string, reach shareReach) ([]byte, []int) {
 	scheme := reach.scheme()
+	body = []byte(dropMovedPort(string(body), domain))
 	// json_encode escapes slashes, so Ziggy routes and Inertia payloads carry
 	// every URL as https:\/\/host and each pass runs on that form too.
 	replace := func(from, to string) {
@@ -1130,25 +1242,6 @@ func rewriteLoopbackViteURLs(body []byte, lanHost string) ([]byte, []int) {
 	return body, ports
 }
 
-// serviceDomainURLRe matches a URL on a service's own domain in both forms,
-// with the terminators of the loopback patterns, so rewriting it to the
-// loopback port the service is published on hands it to rewriteLoopbackURLs.
-func serviceDomainURLRe(domain string) *regexp.Regexp {
-	d := regexp.QuoteMeta(domain)
-	return regexp.MustCompile(`https?:(?:(//)` + d + `([/"'<>?#;)\s])|(\\/\\/)` + d + `(\\/|["'<>&]))`)
-}
-
-func LANShareURL(lanPort int) string {
-	if lanPort == 0 {
-		return ""
-	}
-	ip, err := detectPrimaryLANIP()
-	if err != nil {
-		return ""
-	}
-	return fmt.Sprintf("http://%s:%d", ip, lanPort)
-}
-
 // rewriteLoopbackURLs points the loopback URLs whose port the share forwards
 // at origin's vitePrefix, in the plain form and in the JSON-escaped `http:\/\/`
 // one that Inertia.js data-page payloads carry.
@@ -1170,4 +1263,24 @@ func rewriteLoopbackURLs(body []byte, origin string, forwards func(port string) 
 		})
 	}
 	return body
+}
+
+// serviceDomainURLRe matches a URL on a service's own domain in both forms,
+// with the terminators of the loopback patterns, so rewriting it to the
+// loopback port the service is published on hands it to rewriteLoopbackURLs.
+func serviceDomainURLRe(domain string) *regexp.Regexp {
+	// With nginx off 443 the address names its port.
+	d := regexp.QuoteMeta(domain) + "(?:" + regexp.QuoteMeta(strings.TrimPrefix(config.SiteURL(domain, true), "https://"+domain)) + ")?"
+	return regexp.MustCompile(`https?:(?:(//)` + d + `([/"'<>?#;)\s])|(\\/\\/)` + d + `(\\/|["'<>&]))`)
+}
+
+func LANShareURL(lanPort int) string {
+	if lanPort == 0 {
+		return ""
+	}
+	ip, err := detectPrimaryLANIP()
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("http://%s:%d", ip, lanPort)
 }

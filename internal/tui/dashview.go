@@ -21,10 +21,12 @@ const cpuHistoryLen = 60
 
 // dashAlert is one Needs-attention card. site is empty for a core service.
 type dashAlert struct {
-	site   string
-	title  string
-	detail []seg
-	worker string // crashed worker kind, restarted by r
+	site     string
+	title    string
+	detail   []seg
+	worker   string // crashed worker kind, restarted by r
+	instance string // the instance whose copy of worker crashed
+	advice   string // a fix left to the user, shown in place of r
 }
 
 func (m *Model) dashAlerts() []dashAlert {
@@ -44,28 +46,36 @@ func (m *Model) dashAlerts() []dashAlert {
 	}
 	core(st.NginxRunning, "nginx", "sites refuse connections until it runs")
 	core(st.WatcherRunning, "The watcher", "workers and config changes are not being tracked")
+	if vm := m.vmMemory; vm.summary != "" {
+		out = append(out, dashAlert{title: "Podman Machine", detail: []seg{sp(vm.summary, colDim)}, advice: vm.fix})
+	}
 
 	for _, s := range m.snap.Sites {
 		name := s.PrimaryDomain()
 		if name == "" {
 			name = s.Name
 		}
-		crashed := func(kind, where string, failing bool) {
-			if failing {
+		crashed := func(kind, where, instance string, failing bool) {
+			if failing && (where != "" || !s.RunsPerInstance(kind)) {
 				d := []seg{sp("worker ", colDim), sp(kind, nil), sp(" crashed"+where, colDim)}
-				out = append(out, dashAlert{site: s.Name, title: name, detail: d, worker: kind})
+				out = append(out, dashAlert{site: s.Name, title: name, detail: d, worker: kind, instance: instance})
 			}
 		}
-		crashed("queue", "", s.QueueFailing)
-		crashed("schedule", "", s.ScheduleFailing)
-		crashed("horizon", "", s.HorizonFailing)
-		crashed("reverb", "", s.ReverbFailing)
+		crashed("queue", "", "", s.QueueFailing)
+		crashed("schedule", "", "", s.ScheduleFailing)
+		crashed("horizon", "", "", s.HorizonFailing)
+		crashed("reverb", "", "", s.ReverbFailing)
 		for _, fw := range s.FrameworkWorkers {
-			crashed(fw.Name, "", fw.Failing)
+			crashed(fw.Name, "", "", fw.Failing)
 		}
 		for _, wt := range s.Worktrees {
 			for _, fw := range wt.FrameworkWorkers {
-				crashed(fw.Name, " on "+wt.Branch, fw.Failing)
+				crashed(fw.Name, " on "+wt.Branch, "", fw.Failing)
+			}
+		}
+		for _, inst := range s.Instances {
+			for _, w := range inst.Workers {
+				crashed(w.Name, " on "+inst.Name, inst.Name, w.Failing)
 			}
 		}
 	}
@@ -86,13 +96,16 @@ func (m *Model) dashOpen(a dashAlert) tea.Cmd {
 // dashFix is r on a card: the one reversible fix it offers. A crashed worker
 // restarts on its own unit; a stopped core service comes back with lerd start.
 func (m *Model) dashFix(a dashAlert) tea.Cmd {
+	if a.advice != "" {
+		return nil
+	}
 	if a.site == "" {
 		m.setStatus("starting lerd…", 10*time.Second)
 		return tea.Sequence(runLerd("", "start"), loadCmd())
 	}
 	for i := range m.snap.Services {
 		svc := &m.snap.Services[i]
-		if svc.WorkerSite == a.site && svc.WorkerKind == a.worker {
+		if svc.WorkerSite == a.site && svc.WorkerKind == a.worker && svc.WorkerInstance == a.instance {
 			return tea.Sequence(m.workerActionCmd(svc, "restart"), loadCmd())
 		}
 	}
@@ -242,7 +255,7 @@ func (m *Model) renderDashboard(w, h int) string {
 
 // dashCard is a tinted block with a padding row above and below, dropped on
 // short terminals, and an accent bar down its left edge when selected.
-func (m *Model) dashCard(cw int, sel bool, title, detail []seg, hint ...seg) []string {
+func (m *Model) dashCard(cw int, sel bool, title []seg, details [][]seg, hint ...seg) []string {
 	bg, bar := surf.s2, sp("  ", nil)
 	if sel {
 		bg, bar = surf.s3, bd("▌ ", colAccent)
@@ -255,8 +268,10 @@ func (m *Model) dashCard(cw int, sel bool, title, detail []seg, hint ...seg) []s
 	}
 	padRow()
 	out = append(out, rowLR(bg, cw, append([]seg{bar}, title...), append(hint, sp("  ", nil))))
-	if detail != nil {
-		out = append(out, row(bg, cw, append([]seg{bar, sp("   ", nil)}, detail...)...))
+	for _, d := range details {
+		for _, ln := range wrapSegs(d, cw-5) {
+			out = append(out, row(bg, cw, append([]seg{bar, sp("   ", nil)}, ln...)...))
+		}
 	}
 	padRow()
 	return out
@@ -312,8 +327,12 @@ func (m *Model) dashPanel(title string, w, h int, content []string) []string {
 
 func (m *Model) alertCard(cw, i int, a dashAlert, sel bool) []string {
 	glyph := bd(glyphFailing+"  ", colFailing)
+	details := [][]seg{a.detail}
+	if a.advice != "" {
+		details = append(details, []seg{sp("fix  ", colDim), sp(a.advice, nil)})
+	}
 	var hint []seg
-	if sel {
+	if sel && a.advice == "" {
 		if a.site != "" {
 			hint = append(hint, sp("enter ", nil), sp("open    ", colDim))
 		}
@@ -323,7 +342,7 @@ func (m *Model) alertCard(cw, i int, a dashAlert, sel bool) []string {
 		}
 		hint = append(hint, sp("r ", nil), sp(fix, colDim))
 	}
-	return m.dashCard(cw, sel, []seg{glyph, bd(a.title, nil)}, a.detail, hint...)
+	return m.dashCard(cw, sel, []seg{glyph, bd(a.title, nil)}, details, hint...)
 }
 
 func (m *Model) dashResources(w int) []string {
@@ -335,9 +354,11 @@ func (m *Model) dashResources(w int) []string {
 	barW := clamp(w-9-18, 10, 40)
 	out := []string{
 		row(bg, w, sp(padRight("cpu", 9), colDim), sp(sparkline(m.cpuHist, barW), colRunning), sp(fmt.Sprintf("  %.2f%%", m.stats.TotalCPUPercent), nil)),
-		row(bg, w, append([]seg{sp(padRight("memory", 9), colDim)}, memBar(m.stats, barW)...)...),
-		row(bg, w),
 	}
+	for _, r := range memRows(m.stats, barW) {
+		out = append(out, row(bg, w, r...))
+	}
+	out = append(out, row(bg, w))
 	top := append([]stats.ContainerStat(nil), m.stats.Containers...)
 	sort.SliceStable(top, func(i, j int) bool { return top[i].MemBytes > top[j].MemBytes })
 	for _, c := range top {
@@ -367,14 +388,38 @@ func sparkline(samples []float64, w int) string {
 	return b.String()
 }
 
-func memBar(s stats.Snapshot, w int) []seg {
-	used := stats.FormatBytes(s.TotalMemBytes)
-	if s.HostMemBytes <= 0 {
-		return []seg{sp(used, nil)}
+// memRows draws a bar per pool of memory lerd draws on: on macOS the containers
+// fill the Podman VM and lerd's own processes the Mac, so each has its own.
+func memRows(s stats.Snapshot, w int) [][]seg {
+	label := func(l string) []seg { return []seg{sp(padRight(l, 9), colDim)} }
+	// The VM's allocation is what its settings show, and it stays known with
+	// every service asleep, when no container is left to report the VM's size.
+	vmMem := s.VMMemBytes
+	if s.VM != nil && s.VM.MemoryBytes > 0 {
+		vmMem = s.VM.MemoryBytes
 	}
-	fill := clamp(int(float64(w)*float64(s.TotalMemBytes)/float64(s.HostMemBytes)+0.5), 1, w)
+	if vmMem <= 0 {
+		return [][]seg{append(label("memory"), memBar(s.TotalMemBytes, s.HostMemBytes, w)...)}
+	}
+	vmRow := append(label("vm mem"), memBar(s.VMUsedBytes, vmMem, w)...)
+	if s.HostMemBytes <= 0 {
+		return [][]seg{vmRow}
+	}
+	// The VM's own footprint, once known, already holds the containers.
+	hostUsed := s.TotalMemBytes - s.VMUsedBytes
+	if s.HostUsedBytes > 0 {
+		hostUsed = s.HostUsedBytes
+	}
+	return [][]seg{append(label("host mem"), memBar(hostUsed, s.HostMemBytes, w)...), vmRow}
+}
+
+func memBar(used, total int64, w int) []seg {
+	if total <= 0 {
+		return []seg{sp(stats.FormatBytes(used), nil)}
+	}
+	fill := clamp(int(float64(w)*float64(used)/float64(total)+0.5), 1, w)
 	return []seg{sp(strings.Repeat("━", fill), colRunning), sp(strings.Repeat("━", w-fill), colDivider),
-		sp("  "+used, nil), sp(" / "+stats.FormatBytes(s.HostMemBytes), colDim)}
+		sp("  "+stats.FormatBytes(used), nil), sp(" / "+stats.FormatBytes(total), colDim)}
 }
 
 func (m *Model) dashSystem(w int) []string {

@@ -42,7 +42,7 @@ func SecureSite(site config.Site) error {
 	}
 
 	// Regenerate SSL vhosts and sync APP_URL + VITE_REVERB_* for worktrees.
-	if worktrees, err := gitpkg.ServableWorktrees(site.Path, site.PrimaryDomain()); err == nil {
+	if worktrees, err := gitpkg.DetectWorktrees(site.Path, site.PrimaryDomain()); err == nil {
 		for _, wt := range worktrees {
 			if site.IsHostProxy() {
 				// Host-proxy worktrees have no PHP/FPM; render the proxy vhost
@@ -50,14 +50,15 @@ func SecureSite(site config.Site) error {
 				if RegenerateHostProxyWorktreeVhost != nil {
 					_ = RegenerateHostProxyWorktreeVhost(site, wt.Path, wt.Domain, true)
 				}
-				config.SyncSiteURL(wt.Path, wt.Domain, true) //nolint:errcheck
+				gitpkg.SyncWorktreeURL(site.Path, wt.Path, wt.Domain, true) //nolint:errcheck
 				continue
 			}
 			effectivePHP := config.WorktreePHPVersion(wt.Path, site.PHPVersion)
 			_ = webserver.ApplyWorktree(wt.Domain, wt.Path, effectivePHP, site.PrimaryDomain(), site.Name, wt.Branch, true)
-			config.SyncSiteURL(wt.Path, wt.Domain, true) //nolint:errcheck
+			gitpkg.SyncWorktreeURL(site.Path, wt.Path, wt.Domain, true) //nolint:errcheck
 		}
 	}
+	config.RefreshInstanceValues(&https)
 
 	return nil
 }
@@ -81,17 +82,17 @@ func EnsureCert(site config.Site) error {
 }
 
 // siteCertDomains assembles the cert output directory and the full SAN list (the
-// site's own domains plus every current worktree domain) shared by the reuse and
-// force reissue paths so they cannot drift.
+// site's own domains plus every instance and current worktree domain) shared by
+// the reuse and force reissue paths so they cannot drift.
 func siteCertDomains(site config.Site) (certsDir string, domains []string) {
 	certsDir = filepath.Join(config.CertsDir(), "sites")
-	var wtDomains []string
-	if worktrees, err := gitpkg.ServableWorktrees(site.Path, site.PrimaryDomain()); err == nil {
+	extra := site.InstanceDomains()
+	if worktrees, err := gitpkg.DetectWorktrees(site.Path, site.PrimaryDomain()); err == nil {
 		for _, wt := range worktrees {
-			wtDomains = append(wtDomains, wt.Domain)
+			extra = append(extra, wt.Domain)
 		}
 	}
-	return certsDir, WorktreeCertDomains(site.Domains, wtDomains)
+	return certsDir, WorktreeCertDomains(site.Domains, extra)
 }
 
 // issueCertWithWorktrees detects all worktrees for the site and issues a
@@ -148,20 +149,21 @@ func UnsecureSite(site config.Site) error {
 	}
 
 	// Switch any worktree SSL vhosts back to plain HTTP and sync env.
-	if worktrees, err := gitpkg.ServableWorktrees(site.Path, site.PrimaryDomain()); err == nil {
+	if worktrees, err := gitpkg.DetectWorktrees(site.Path, site.PrimaryDomain()); err == nil {
 		for _, wt := range worktrees {
 			if site.IsHostProxy() {
 				if RegenerateHostProxyWorktreeVhost != nil {
 					_ = RegenerateHostProxyWorktreeVhost(site, wt.Path, wt.Domain, false)
 				}
-				config.SyncSiteURL(wt.Path, wt.Domain, false) //nolint:errcheck
+				gitpkg.SyncWorktreeURL(site.Path, wt.Path, wt.Domain, false) //nolint:errcheck
 				continue
 			}
 			effectivePHP := config.WorktreePHPVersion(wt.Path, site.PHPVersion)
 			_ = webserver.ApplyWorktree(wt.Domain, wt.Path, effectivePHP, "", site.Name, wt.Branch, false)
-			config.SyncSiteURL(wt.Path, wt.Domain, false) //nolint:errcheck
+			gitpkg.SyncWorktreeURL(site.Path, wt.Path, wt.Domain, false) //nolint:errcheck
 		}
 	}
+	config.RefreshInstanceValues(&plain)
 
 	RemoveSiteCerts(site.PrimaryDomain())
 

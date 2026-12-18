@@ -1,3 +1,8 @@
+---
+title: "Community plugins and how to write your own"
+description: "Write your own Lerd plugin in shell, Python, Node or anything else that runs on your machine, or install one from the community catalog."
+---
+
 # Community plugins
 
 A plugin adds behaviour to lerd without touching lerd itself: CLI commands, tools and a skill for AI assistants, a page on the dashboard's rail, a tab on every site, commands in a site's Commands menu, API endpoints, and hooks that run when something happens. A plugin is a folder holding a `plugin.yaml` and the files it names, and every one of those surfaces is served by running one of its executables, so a plugin can be written in anything that runs on the machine: a shell script, Python, Node, a compiled binary. PHP is the one exception, since lerd runs it in containers.
@@ -28,16 +33,18 @@ lerd hello:greet shop       # run one of its commands
 | `lerd plugin page <name> on\|off` | Switch a plugin's page script on or off for the site in this directory |
 | `lerd plugin card <name> on\|off` | Switch a plugin's Overview card on or off for the site in this directory |
 | `lerd plugin tab <name> on\|off` | Show or hide a plugin's tab on the site in this directory |
+| `lerd plugin process start\|stop <name> <process> [--site <site>]` | Start or stop one of a plugin's [long-lived processes](#long-lived-processes), for a site when it [runs per site](#processes-that-run-for-a-site) |
+| `lerd plugin process status <name>` | Show whether each of a plugin's processes runs |
 
 The dashboard does the same on its **Plugins** page, which the puzzle-piece button at the end of the rail's plugin group opens, as do the command palette's **Plugins** and **Browse plugins** and, on a phone, the **Apps** page. **Installed** shows each plugin as a card with whether it loaded; opening one shows what it adds, what it requires, where it came from and its last failure, with **Update** and **Remove**, broken plugins included. The **Add a plugin** card that ends the list opens **Browse**, and **Install from a folder or git** above it opens a dialog that takes a folder path or a git URL. Because installing puts code on the machine, a remote dashboard only shows it once `lerd remote-control full-access on` is set.
 
 A plugin that fails to load is skipped and listed with its error; it never stops lerd or the other plugins.
 
-An installed plugin's card opens with its icon, name, version and author over four tabs. **Overview** shows its screenshots, where it came from and what it requires. **Features** names everything it adds: each command with its usage, each site command, AI tool, page, tab and hook. **Documentation**, when the plugin has docs, shows its own instructions. **Logs** lists its recent failures in full, newest first, each with a **Report to the author** link when it came from the catalog. lerd keeps the last 50 in a log file per plugin, `plugin-failures/<name>.log` in its data folder.
+An installed plugin's card opens with its icon, name, version and author over four tabs. **Overview** shows its screenshots, where it came from and what it requires. **Features** names everything it adds: each command with its usage, each site command, AI tool, page, tab and hook, and each long-lived process with whether it runs. **Documentation**, when the plugin has docs, shows its own instructions. **Logs** lists its recent failures in full, newest first, each with a **Report to the author** link when it came from the catalog. lerd keeps the last 50 in a log file per plugin, `plugin-failures/<name>.log` in its data folder.
 
 ### Building one with an AI assistant
 
-Ask your assistant for the plugin you want. lerd's MCP server has a `plugin` tool whose `guide` teaches it how a plugin is written, the rules it follows and how to check each surface works; `new` scaffolds the boilerplate and `list` shows what loaded and why anything did not. Claude Code also gets the guide as `plugins.md` beside lerd's skill when you run `lerd mcp:inject`. The assistant can install a plugin from a folder; installing from a git URL or the catalog stays a command you run.
+Ask your assistant for the plugin you want. lerd's MCP server has a `plugin` tool whose `guide` teaches it how a plugin is written, the rules it follows and how to check each surface works; `new` scaffolds the boilerplate and `list` shows what loaded and why anything did not, and `failures` reads the same failures as the plugin's Logs tab. Claude Code also gets the guide as `plugins.md` beside lerd's skill when you run `lerd mcp:inject`. The assistant can install a plugin from a folder; installing from a git URL or the catalog stays a command you run.
 
 ### The catalog
 
@@ -65,7 +72,7 @@ Any one match is enough. A package match ranks first, then the catalog's star co
 
 #### When a plugin is pulled
 
-A plugin removed from the catalog is simply no longer offered: what you installed keeps running, and gets no more updates. A plugin pulled for a security problem is **revoked** instead, with a reason. On its next catalog check, lerd stops a revoked plugin you have installed: its commands, hooks, pages, tabs, tools and endpoints stop running, it shows as broken on the Plugins page with the reason, and the dashboard shows a banner on every page until you answer, plus one notification. **Remove** uninstalls it; **Keep using it**, or `lerd plugin keep <name>`, runs it again if you trust it, until a later revocation asks again. A revocation can name the commits it covers, so once a fixed commit is approved, an install at an older one is stopped and offered the update.
+A plugin removed from the catalog is simply no longer offered: what you installed keeps running, and gets no more updates. A plugin pulled for a security problem is **revoked** instead, with a reason. On its next catalog check, lerd stops a revoked plugin you have installed: its commands, hooks, pages, tabs, tools and endpoints stop running, its long-lived processes are stopped, it shows as broken on the Plugins page with the reason, and the dashboard shows a banner on every page until you answer, plus one notification. **Remove** uninstalls it; **Keep using it**, or `lerd plugin keep <name>`, runs it again if you trust it, until a later revocation asks again. A revocation can name the commits it covers, so once a fixed commit is approved, an install at an older one is stopped and offered the update.
 
 A listing means a maintainer read the plugin's code at one commit. It is not a warranty or a security audit: a plugin is its author's work, it runs as you, and lerd and its maintainers are not responsible for what an installed plugin does.
 
@@ -139,6 +146,13 @@ schedules:                  # run on their own, once the user allows it; see Sch
     every: 1h               # a duration of at least 1m, like 15m, 6h or 24h
     run: bin/sweep
     timeout: 10m            # longer than the 5 minute default, up to 10m
+
+processes:                  # kept running by lerd once the user allows it and the plugin starts them; see below
+  - name: server            # lowercase letters and digits
+    run: bin/server
+  - name: tunnel
+    run: bin/tunnel
+    site: true              # a worker per site: a switch on each site's Workers card, sleeping and pausing with that site
 
 requires: [jq]              # commands its scripts call, beyond the interpreters lerd reads itself
 
@@ -237,15 +251,29 @@ The executable runs as `bin/db create` or `bin/db drop`, with the request as JSO
 
 When `create` fails, the worktree keeps sharing the parent's database and the error carries what the plugin wrote to stderr. Lerd never falls back to a full copy on its own. When `drop` fails, the worktree stays on its own database and lerd keeps the record of it, so nothing is left behind unaccounted for. A database kept from a removed worktree is reconnected to only through the plugin that made it: with that plugin removed or no longer in charge, reusing it is refused and the record stays, rather than an empty database taking its place. Lerd's database tools, such as snapshots and the database shell, still work only on databases a lerd service holds.
 
+### mail_notification
+
+When Mailpit catches a mail, lerd runs the plugin's executable instead of sending its own `mail` [notification](notifications.md), so each mail is announced once. It is meant for a plugin that can say more than lerd does, such as which site sent the mail. The job needs lerd 2.1 and `notifications: true`, and lerd keeps announcing mail itself until the user allows the plugin's notifications, and again once they are switched off or the plugin is removed.
+
+The executable runs as `bin/mail send`, with the request as JSON on stdin and each field also as `LERD_<FIELD>`:
+
+| Field | send |
+|---|---|
+| `mail` | the mail's id, which `/api/v1/message/<id>` on Mailpit's web port answers for |
+
+That port is the one published for container port 8025 under `mailpit`'s `secondary_ports` in `/api/services`. The plugin sends the notification itself, through `/api/notifications/plugin`, and lerd reads no answer. Mailpit reports at most one mail a second and skips the rest, so a plugin that must not miss one looks in Mailpit's list for newer mails once that second is over. Up to four runs go on at once; a mail that waits 30 seconds for one of them to end is not handed over. That, like a run that fails, is recorded as the plugin failing, and lerd does not announce that mail in its place.
+
 ## Adding a share tool
 
 A plugin can add public tunnel services to `lerd share` and the dashboard's share menu, next to ngrok, Cloudflare Tunnel and the others lerd ships. Each tool is listed as `<plugin>:<name>`, so it never clashes with a built-in tool or another plugin's. It is used only when picked: from the menu, with `lerd share --tool relay:tunnel`, or as the default set with `lerd share:tool relay:tunnel`. Auto-detection never picks a plugin's tool.
 
 ```yaml
-lerd: ">=1.41"
+lerd: ">=2.0"
 share_tools:
   - {name: tunnel, label: Relay, run: bin/share}
 ```
+
+If the tool wraps a CLI users install separately, put `binary: relay-cli` on the share tool and optionally add `install_url: https://relay.example/download`. Lerd checks for the binary on the plugin's `PATH`. If it is missing, the Share menu keeps the tool visible but disabled and shows the install site's hostname when supplied. The CLI reports what to install. Use this instead of putting the binary in the plugin-wide `requires`, which would prevent the plugin from loading at all.
 
 Lerd starts a local proxy in front of the site, as it does for its own tunnels, and runs the executable with `LERD_PORT` (the proxy's port on 127.0.0.1), `LERD_SITE` and `LERD_DOMAIN`. The executable stays in the foreground for as long as the tunnel lives and prints one line announcing the public URL:
 
@@ -265,7 +293,7 @@ share_tools:
       - {key: token, label: Auth token, type: secret}
 ```
 
-Every other line is the tool's own output. The key is `lerd_url` rather than `url` so a JSON log line from the tool is never taken for the announcement. A field beside `lerd_url` that lerd does not know is ignored, so the line can grow without an older lerd missing the URL. Lerd waits 45 seconds for it; if the executable exits first, the share fails with the last lines it printed. Stopping the share sends SIGTERM to the executable's whole process group, so a tool it started as a child stops with it. A tool that keeps its tunnels in a background service of its own should trap SIGTERM and remove the tunnel there. A lerd older than 1.41 ignores `share_tools`, so declare the release in `lerd:`.
+Every other line is the tool's own output. The key is `lerd_url` rather than `url` so a JSON log line from the tool is never taken for the announcement. A field beside `lerd_url` that lerd does not know is ignored, so the line can grow without an older lerd missing the URL. Lerd waits 45 seconds for it; if the executable exits first, the share fails with the last lines it printed. Stopping the share sends SIGTERM to the executable's whole process group, so a tool it started as a child stops with it. A tool that keeps its tunnels in a background service of its own should trap SIGTERM and remove the tunnel there. A lerd older than 2.0 ignores `share_tools`, so declare the release in `lerd:`.
 
 ---
 
@@ -278,7 +306,7 @@ Every surface runs the file the same way. Context arrives in environment variabl
 | `LERD_PLUGIN_NAME` | The plugin's name |
 | `LERD_PLUGIN_DIR` | The plugin's folder |
 | `LERD_PLUGIN_DATA` | A writable folder of its own, kept when the plugin is removed or reinstalled |
-| `LERD_SURFACE` | Who ran it: `cli`, `site_command`, `hook`, `mcp`, `api`, `schedule` or `share` |
+| `LERD_SURFACE` | Who ran it: `cli`, `site_command`, `hook`, `mcp`, `api`, `schedule`, `share` or `process` |
 | `LERD_BIN` | The lerd binary, for calling lerd commands |
 | `LERD_API_URL`, `LERD_API_TOKEN` | Access to lerd's API, see below |
 | `LERD_SITE`, `LERD_SITE_PATH`, `LERD_DOMAIN` | The site, when the surface has one |
@@ -286,12 +314,13 @@ Every surface runs the file the same way. Context arrives in environment variabl
 Per surface:
 
 - **CLI commands** get their arguments on argv and the terminal's stdin, stdout and exit code. Run inside a linked project, they also get the site.
-- **Site commands** run in the site's directory with `LERD_BRANCH` set when a worktree is selected, and stream their output to the dashboard's run modal like any other command.
+- **Site commands** run in the site's directory with `LERD_BRANCH` set when a worktree is selected and `LERD_INSTANCE` when an [instance](../usage/instances.md) is, and stream their output to the dashboard's run modal like any other command.
 - **MCP tools** get the tool's arguments as JSON on stdin; stdout is the result, and a non-zero exit is reported to the assistant as an error. A `site` argument hands over the site.
-- **API endpoints** get the request body on stdin and `LERD_METHOD` and `LERD_QUERY`; a `site` query parameter hands over the site, and a `branch` beside it runs the call in that worktree's checkout with `LERD_BRANCH` set, answering 404 for a branch the site has no worktree of. `LERD_SITE_PATH` stays the main folder. lerd before 1.40 ignores `branch` and runs in the main folder. A zero exit answers 200 with stdout, served as JSON when it parses as JSON, and any other exit answers 500 with stderr.
+- **API endpoints** get the request body on stdin and `LERD_METHOD` and `LERD_QUERY`; a `site` query parameter hands over the site, and a `branch` beside it runs the call in that worktree's checkout with `LERD_BRANCH` set, answering 404 for a branch the site has no worktree of. An `instance` beside it sets `LERD_INSTANCE`, answering 404 for one the site does not declare. Every lerd command the plugin runs then follows that instance: `lerd db:shell` opens its database unless `--database` names another, and `lerd php`, `lerd shell` and the console boot the app as it. `LERD_SITE_PATH` stays the main folder and `LERD_DOMAIN` the site's own domain. lerd before 1.40 ignores `branch` and runs in the main folder, and lerd before 2.1 ignores `instance` and runs as the main. A zero exit answers 200 with stdout, served as JSON when it parses as JSON, and any other exit answers 500 with stderr.
 - **Terminals**, endpoints with `pty: true`, run on a pseudo terminal with `TERM=xterm-256color`, in the same folder and with the same variables as any endpoint. What they print goes to the page and what the page types reaches their stdin. One the page has typed into keeps running when the page goes away, so leaving the tab or reloading the dashboard comes back to it; it ends when it exits, when the page closes it, or ten seconds after the last dashboard window closes. Ending hangs up on it and everything it started, as closing a terminal window does.
 - **Hooks** get `LERD_EVENT` and the event's payload, both as JSON on stdin and as `LERD_<KEY>` variables.
 - **Schedules** get `LERD_SCHEDULE`, the schedule's name, and nothing on stdin. Their output goes to `schedule.log` in the plugin's data folder.
+- **Processes** get `LERD_PROCESS`, the process's name, run in the plugin's folder with nothing on stdin, and log where lerd's own units do.
 
 ### How long it may run
 
@@ -306,7 +335,7 @@ Every surface but the CLI stops an executable that runs past its limit, together
 | Jobs under `provides` | 5m | fixed |
 | Schedules | 5m | 10m |
 
-A terminal has no limit either, since it runs until you close it, and a `timeout` on one refuses the plugin.
+A terminal has no limit either, since it runs until you close it, and a `timeout` on one refuses the plugin. Neither does a long-lived process, which runs until it is stopped.
 
 `timeout` takes a duration like `90s` or `10m` on a single site command, MCP tool, API endpoint or schedule. A value past the ceiling refuses the plugin with a message naming it.
 
@@ -346,6 +375,41 @@ Nothing runs until the user allows it. Installing or updating a plugin that decl
 Lerd checks once a minute. A schedule that never ran goes at the next check after it is allowed, then again once `every` has passed since it last started, and lerd remembers when that was across restarts, so restarting the dashboard does not run it again early. After a laptop sleeps through its time it runs once on waking, not once per missed interval. A run still going when the next one is due is left to finish rather than started twice. A failing run is recorded like any other plugin failure and shown with its error.
 
 A plugin that wants the user to pick how often it runs declares the shortest interval it offers and skips the runs it does not need, reading its own setting from its data folder. Lerd ignores `schedules` before the release that added it, so a plugin that relies on them declares that release in `lerd:`.
+
+## Long-lived processes
+
+A plugin that needs something kept running, such as a server on the host, declares it under `processes` instead of installing a launchd agent, a systemd unit or a `brew services` entry of its own:
+
+```yaml
+lerd: ">=2.1"
+processes:
+  - {name: server, run: bin/server}
+```
+
+Nothing runs in the background until the user allows it. Installing or updating a plugin that declares processes asks once, naming each process and its executable, exactly like schedules: in the terminal for `lerd plugin install` and `lerd plugin update`, and on the dashboard's Plugins page otherwise. The answer covers the processes it was given for, so an update that adds one or changes one's name or executable is asked again, and removing the plugin forgets it. The plugin's card has a **Background processes** switch, and `lerd plugin process on <plugin>` or `off` changes the answer from the terminal; turning it off stops and removes every one of the plugin's processes, and reports any that would not stop. The answer is kept in lerd's own config, and a request carrying the plugin's token cannot give it.
+
+Declaring one, or allowing it, starts nothing. The plugin starts and stops it through lerd, with `$LERD_BIN plugin process start <plugin> <process>` and `stop`, or with its token:
+
+```bash
+curl -fsS -X POST -H "X-Lerd-Plugin-Token: $LERD_API_TOKEN" "$LERD_API_URL/api/plugin-processes/server/start"
+curl -fsS -H "X-Lerd-Plugin-Token: $LERD_API_TOKEN" "$LERD_API_URL/api/plugin-processes"
+```
+
+`POST /api/plugin-processes/<process>/start` and `/stop` answer `204`, and `GET /api/plugin-processes` answers `[{"name": "server", "state": "active"}]`, each process with `active`, `inactive` or `failed`. The plugin is always the one the token belongs to, so a plugin can only start its own processes; a start the user has not allowed answers `403` with how to allow it, a process it does not declare answers `404`, a call without a valid token `401`, and the API only answers on the lerd host.
+
+Lerd runs each one as a unit named `lerd-plugin-<plugin>-<process>`: under `lerd-supervisor` on macOS, logging to `~/Library/Logs/lerd/`, and as a systemd user unit on Linux, logging to the journal. It is restarted when it fails, and an exit with 0 is taken as the process ending on purpose, so it stays down. It stops with `lerd stop` and comes back with `lerd start`, and at login while autostart is on, until the plugin stops it. The unit runs the plugin's executable through lerd, which reads the manifest again on every start, so the next start after an update runs the new code, and a plugin that no longer declares the process, was removed, was revoked or is no longer allowed starts nothing. Removing the plugin, or a catalog fetch that revokes it, stops and removes all of its processes; a process that fails to stop keeps its unit, and the removal reports the error, so nothing keeps running out of sight. After `lerd quit` a removal needs no running lerd, while one caught by a restart of `lerd-supervisor` asks to be tried again a moment later. `lerd status` lists the started ones with their state under **Plugin processes**, `lerd plugin process status <plugin>` shows each one's state, the dashboard's **Workers** card lists the started ones under **Plugins** as `<plugin>/<process>`, a failed one marked down, and the plugin's card lists them on its **Features** tab.
+
+### Processes that run for a site
+
+A process that serves one site at a time, such as a tunnel or a watcher for a project, declares `site: true` and becomes a worker the plugin brings to every site. Each site's **Workers** card lists it beside the site's own workers as `<plugin>/<process>`, with a switch to start and stop it and a shortcut to its log, while the plugin is allowed to run in the background. The plugin can start and stop it per site too, `$LERD_BIN plugin process start <plugin> <process> --site <site>` or `POST /api/plugin-processes/<process>/start?site=<site>`, and lerd runs one unit per site, named `lerd-plugin-<plugin>-<process>_<site>`. The process gets the site the way a site command does, in `LERD_SITE`, `LERD_SITE_PATH` and `LERD_DOMAIN`. A site process started without a site, a process that belongs to no site given one, an unknown or paused site, or a site whose name holds anything but letters, digits, `-` and `_` is refused, `400` on the API, and `GET /api/plugin-processes` lists a site process once per site it runs for, with `site` beside its name.
+
+The unit follows its site the way the site's workers do. When idle suspend puts the site to sleep, it stops with the workers and comes back on the site's next request; pausing the site stops it and unpausing brings it back; unlinking the site stops and removes it. While the site sleeps or is paused its unit is gone, so neither `lerd start` nor login starts it. The same allowance covers every site the plugin runs it for, and turning it off, removing the plugin or a revocation stops them all. Turning a process into a site process, or back, is asked again, and an update doing it stops the units started the other way. A stop, from the card, the CLI or the API, holds while the site sleeps or is paused, so the wake or the unpause leaves it stopped. The dashboard's **Workers** card and `lerd status` show a running one as `<plugin>/<process>@<site>`. A site process runs for the site's main folder, not for its worktrees. A lerd older than 2.1 ignores `site` and would run the process once for no site, so declare `lerd: ">=2.1"`.
+
+### Sleeping with the sites
+
+A process that belongs to no site sleeps the way a service nobody uses does. With idle suspend on and **Services** turned on with it (`lerd idle services on`), it stops once every site and worktree has been idle past the timeout, its unit gone so neither `lerd start` nor login brings it back, and it starts again on the next request to any site. A pinned site keeps it awake, and turning idle suspend off wakes it. A stop while it sleeps holds, and one the plugin no longer declares, or the user no longer allows, stays down.
+
+A process gets its context in the same variables as every other surface, never from the manifest: settings belong in the plugin's data folder, and a site's environment stays in the site's `.env`. Process names are lowercase letters and digits, so every unit name maps back to one plugin; anything else refuses the plugin with a message naming it. A lerd that does not know `processes` ignores the key and answers `404` on the API, so declare the release that added it in `lerd:`.
 
 ## Calling lerd from a plugin
 
@@ -392,7 +456,7 @@ It is delivered like every other notification, to the dashboard, Web Push or the
 
 ## Dashboard pages and tabs
 
-A rail page opens in the dashboard's panel, the same place service dashboards open, under its own rule on the rail below lerd's launchers; a site tab sits beside Overview, Logs and the rest, and receives `site`, `domain` and `branch` as query parameters. A tab shows on every site until hidden for one from the plugin icon in the site's header or with `lerd plugin tab <name> off` in the project. An Overview card is a section of its own on a site's Overview, below the services, and receives the same parameters. It is off on every site until switched on from the plugin icon in the site's header or with `lerd plugin card <name> on` in the project, and it grows to the height of its page, which the boilerplate's `ui/lerd.js` reports for it.
+A rail page opens in the dashboard's panel, the same place service dashboards open, under its own rule on the rail below lerd's launchers; a site tab sits beside Overview, Logs and the rest, and receives `site`, `domain`, `branch` and `instance` as query parameters, `domain` being the one the picked worktree and instance answer on. The last two are empty on the main checkout and the main, and a page hands them on with every call, or it shows the main's data while an instance is picked. A tab shows on every site until hidden for one from the plugin icon in the site's header or with `lerd plugin tab <name> off` in the project. An Overview card is a section of its own on a site's Overview, below the services, and receives the same parameters. It is off on every site until switched on from the plugin icon in the site's header or with `lerd plugin card <name> on` in the project, and it grows to the height of its page, which the boilerplate's `ui/lerd.js` reports for it.
 
 Plugin pages run in a sandboxed frame with no access to the dashboard, so a plugin page can never act with the dashboard's standing. It reaches its own API endpoints through the bridge in the boilerplate's `ui/lerd.js`:
 
@@ -446,6 +510,10 @@ A terminal runs anything as you, so lerd treats it as `loopback_only` whatever t
 
 A page that wants more room, such as a terminal, can cover the whole dashboard with `await lerd.maximize(true)` and go back to its place with `lerd.maximize(false)`; each resolves with whether the page is now maximized. The dashboard puts the page back whenever it is replaced, and leaves Escape to the page, so the page draws its own button to restore it. The call rejects after a moment on an older lerd, so a page can hide that button there.
 
+### Linking to a site tab
+
+A link can open a site tab, and one thing inside it: `#sites/<domain>/plugin:<name>/<id>` shows the tab on that site, or on a worktree or an instance when the domain is its own, and hands the page `<id>` as `open`, `lerd.context.open` in the boilerplate's `ui/lerd.js`. Escape an id that is not plain letters and digits with `encodeURIComponent`; the page gets it unescaped. Use it as the `url` of a notification about one item, and let the page open that item when it loads. Lerd before 2.1 opens the tab and drops the id.
+
 ### Speaking the user's language
 
 A page also receives the dashboard's language as `lang`, like `en`, `ro` or `zh-TW`: `lerd.context.lang` in the boilerplate's `ui/lerd.js`, and the page's `<html lang>` when it sets none of its own. A plugin that ships translations picks its strings by it, falling back to English. Switching the dashboard's language reloads the dashboard, and the page with it.
@@ -483,7 +551,7 @@ The script runs in the site's origin, so it reaches its plugin's endpoints with 
 const res = await fetch('/_lerd/plugins/hello/api/greet');
 ```
 
-Those calls hand the endpoint the site, and when the page is a worktree's they run in that worktree's checkout with `LERD_BRANCH` set. They are only answered for a site the plugin is switched on for, only from that site's own pages, and never for a `loopback_only` endpoint, since a phone on the LAN may be the one showing the page. The script shares the page with the app, so draw inside a shadow root as the boilerplate's `ui/page.js` does.
+Those calls hand the endpoint the site, and when the page is a worktree's they run in that worktree's checkout with `LERD_BRANCH` set, and an instance's page sets `LERD_INSTANCE`. They are only answered for a site the plugin is switched on for, only from that site's own pages, and never for a `loopback_only` endpoint, since a phone on the LAN may be the one showing the page. The script shares the page with the app, so draw inside a shadow root as the boilerplate's `ui/page.js` does.
 
 ---
 

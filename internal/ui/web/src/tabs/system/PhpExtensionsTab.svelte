@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SettingsPage from '$components/SettingsPage.svelte';
   import Badge from '$components/Badge.svelte';
   import DetailButton from '$components/DetailButton.svelte';
   import EmptyState from '$components/EmptyState.svelte';
@@ -141,7 +142,7 @@
 </script>
 
 <div class="flex flex-col h-full">
-  <div class="flex-1 overflow-y-auto p-3 sm:p-5 space-y-5">
+  <SettingsPage>
     {#if loading}
       <p class="text-sm text-gray-400">…</p>
     {:else if !report?.built}
@@ -305,5 +306,5 @@
         </div>
       {/if}
     </div>
-  </div>
+  </SettingsPage>
 </div>

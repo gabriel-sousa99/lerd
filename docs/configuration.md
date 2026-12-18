@@ -1,3 +1,8 @@
+---
+title: "Configuration files: config.yaml and .lerd.yaml"
+description: "Reference for Lerd's two config files, the global config.yaml and the .lerd.yaml you commit with a project, with every field and an example of each."
+---
+
 # Configuration
 
 ## Global config: `~/.config/lerd/config.yaml`
@@ -57,8 +62,12 @@ nginx:
   https_port: 443      # service already owns 80/443; nginx still listens on
                        # 80/443 inside its container, so only the host side
                        # moves and sites are then reached at
-                       # https://myapp.test:10443. Applied on the next
-                       # `lerd start` or `lerd install`.
+                       # https://myapp.test:10443. Change them with
+                       # `lerd nginx:ports`, which applies them at once and
+                       # moves each site's APP_URL along. An
+                       # edit here is applied by the next `lerd start`, or
+                       # by `lerd install` when going back below 1024 on
+                       # Linux, which can need sudo.
   request_timeout: 60   # optional, default 60. Seconds nginx waits on a slow
                         # request before returning 504. Maps to
                         # fastcgi_read_timeout/fastcgi_send_timeout for PHP-FPM
@@ -103,6 +112,13 @@ ui:
                           # the dashboard shows the same lerd. Empty means the
                           # default theme. Set from the dashboard's System page.
                           # See features/dashboard-themes.md.
+  trusted_origins:        # optional. Extra addresses the dashboard is opened on,
+    - https://lerd.dev.example.com # such as a reverse proxy on a hostname of
+                          # your own. Without it the page loads there but its live
+                          # updates are refused. Exact scheme://host[:port], no
+                          # wildcards; lerd doctor reports an entry it cannot use.
+                          # The proxy has to pass the Host header through.
+                          # Applied at once. See usage/remote-development.md.
 tray:
   disabled: false         # optional. Set true (or run lerd tray off) to keep the
                           # system tray applet out of lerd start and lerd install,
@@ -133,7 +149,7 @@ services:
   mysql:       { enabled: true,  image: "docker.io/library/mysql:8.4",             port: 3306 }
   redis:       { enabled: true,  image: "docker.io/library/redis:7-alpine",        port: 6379 }
   postgres:    { enabled: false, image: "docker.io/postgis/postgis:16-3.5-alpine", port: 5432 }
-  meilisearch: { enabled: false, image: "docker.io/getmeili/meilisearch:v1.7",     port: 7700 }
+  meilisearch: { enabled: false, image: "docker.io/getmeili/meilisearch:v1.60",    port: 7700 }
   rustfs:      { enabled: false, image: "docker.io/rustfs/rustfs:latest",          port: 9000 }
   mailpit:     { enabled: false, image: "docker.io/axllent/mailpit:latest",        port: 1025 }
 dumps:
@@ -167,6 +183,9 @@ php:
                         # mounts it into every PHP container, so one registration
                         # covers every version and every site. The driver file
                         # itself stays where the vendor's installer put it.
+  fpm_ondemand: false   # run every FPM container's pool as pm = ondemand, so a
+                        # child exits after idle_suspend.timeout without a request
+                        # (`lerd php:ondemand`).
   trust_host_ca: false  # trust the root CAs this machine added (a company CA)
                         # in every PHP image (`lerd php:trust-host-ca`).
   ext_apk_deps:         # extra Alpine packages required at build time by
@@ -202,20 +221,22 @@ A portable, self-contained description of a project's local environment. Created
 | `request_timeout` | nginx request timeout in seconds for this site. Maps to `fastcgi_read_timeout`/`fastcgi_send_timeout` for PHP-FPM sites and `proxy_read_timeout`/`proxy_send_timeout` for proxy and custom-container sites. Overrides the global `nginx.request_timeout`. Omit (or `0`) to inherit the global default of 60s. Raise it for apps with deliberately long-running requests |
 | `front_controller` | When `true`, nginx runs only `index.php` and rewrites every other `.php` URL onto it, for apps whose router owns those paths (GLPI 11). See [A single front controller](./usage/nginx-overrides.md#a-single-front-controller) |
 | `secured` | When `true`, HTTPS is enabled on apply |
-| `domains` | Site hostnames, with or without the TLD (e.g. `[myapp, api]` or `[myapp.test, api.test]`, both register the same pair). The first entry is the primary; additional entries become aliases. Conflict-filtered domains stay in this list on disk but are not registered. A hostname may not contain whitespace, a slash, or nginx punctuation (`{`, `}`, `;`, `#`), since it is written into the generated vhost's `server_name` |
+| `domains` | Site hostnames, with or without the TLD (e.g. `[myapp, api]` or `[myapp.test, api.test]`, both register the same pair). The first entry is the primary; additional entries become aliases. Conflict-filtered domains stay in this list on disk but are not registered. A hostname may not contain whitespace, a slash, a quote, nginx punctuation (`{`, `}`, `;`, `#`) or a shell character (`$`, `` ` ``, `(`, `)`, `&`, `<`, `>`, a pipe), since it is written into the generated vhost's `server_name` and into framework commands. A site named after its folder leaves those characters out |
 | `app_name` | Name the dashboard tile and the TUI title the site by, for a project whose framework gives lerd no name to read (a plain PHP site, for example). Wins over a Laravel `APP_NAME`. Display only, nothing is written to `.env` |
 | `app_url` | Override for `APP_URL` (or the framework's URL key) written to `.env`. Highest priority, it beats the per-machine `sites.yaml` override and the default `<scheme>://<primary-domain>` generator. Use for custom path prefixes, ports, or unrelated hostnames you want shared across machines |
-| `env_overrides` | Map of env var names to templated or static values applied to `.env` on `lerd setup` and to per-worktree `.env` files when worktrees are created. Values may use <code v-pre>{{domain}}</code>, <code v-pre>{{scheme}}</code>, <code v-pre>{{site}}</code>, <code v-pre>{{branch}}</code>, and <code v-pre>{{parent}}</code> placeholders, or be plain strings. When `APP_URL` is in `env_overrides` it takes precedence over the default rewrite; declared keys override defaults, undeclared defaults still apply. The one exception is `DB_DATABASE` on a worktree whose `db_isolated` is true: the isolation flow owns that key and the watcher won't re-render it from the parent's template until isolation is turned back off. See [Env overrides](./features/git-worktrees.md#env-overrides) |
+| `env_overrides` | Map of env var names to templated or static values, written into the main checkout's `.env` by `lerd env` and `lerd setup`, rewritten there when the site is secured or unsecured or its primary domain or TLD changes, and written into each worktree's `.env` when it is created, by `lerd env` run inside it, in the same pass that secures, unsecures or renames the site, and on every watcher pass after. Values may use <code v-pre>{{domain}}</code>, <code v-pre>{{scheme}}</code>, <code v-pre>{{site}}</code>, <code v-pre>{{branch}}</code>, and <code v-pre>{{parent}}</code> placeholders, or be plain strings. The main checkout skips a value naming <code v-pre>{{branch}}</code> or <code v-pre>{{site}}</code>, since both name a worktree, and every database connection key lerd writes for the framework (driver, host, port, name, user, password or URL): its database is chosen by `services`, `lerd db:use` or `.env.lerd_override`. A URL key the framework reads but lerd does not write, such as Laravel's `DB_URL`, is written as declared, and lerd does not create the database it names. When `APP_URL` is in `env_overrides` it takes precedence over the default rewrite and `app_url`; declared keys override defaults, undeclared defaults still apply, and a personal `.env.lerd_override` still wins in the main checkout. An application key the map declares is not generated over. Only a dotenv env file takes the map. The one exception is `DB_DATABASE` on a worktree whose `db_isolated` is true: the isolation flow owns that key and the watcher won't re-render it from the parent's template until isolation is turned back off. See [Env overrides](./features/git-worktrees.md#env-overrides) |
 | `worktree_include` | Paths, relative to the project root, copied from the main repo into every new worktree, for gitignored files the app needs to run (`auth.json`, a `storage/oauth-private.key`, a local config folder). Files and directories both work; a path the worktree already has is left alone, and a path that escapes the project root is ignored. See [Extra files in a worktree](./features/git-worktrees.md#extra-files-in-a-worktree) |
 | `env_passthrough` | Host environment variable names, glob patterns allowed, forwarded from lerd's own process into the one-shot commands it runs in the container (`lerd php`, console commands, composer, tests, tinker, `lerd shell`, MCP). Names only, never values. For an environment exported into the shell by a provider like direnv or sops; a provider that wraps the command sets `LERD_PASSTHROUGH_ENV` instead. See [External environment providers](./usage/php.md#external-environment-providers) |
 | `env_provider` | Host command whose stdout is dotenv lines, for example `infisical export --env=dev --format=dotenv`. lerd runs it on `lerd env`, `lerd start` and, on Linux, the watcher's start on boot, after a one-time approval, and keeps the output in a tmpfs file that PHP loads before the framework boots, for web requests, workers and CLI alike. Provided secrets never land in `.env` or anywhere else on disk. Linux, and macOS on the container runtime. See [External environment providers](./usage/php.md#keeping-secrets-off-disk-env_provider) |
 | `services` | Services to start on apply. Accepts built-in names, custom service names, or full inline definitions |
-| `workers` | Active worker names for the site (e.g. `queue`, `horizon`, `schedule`, `reverb`, `stripe`). Automatically kept in sync by start/stop commands. Used by `lerd start` to restore workers after reinstall |
+| `workers` | The workers `lerd start` brings back for everyone who clones the project (e.g. `queue`, `horizon`, `schedule`, `reverb`, `stripe`). The team's default: once `.lerd.yaml` is committed, lerd never rewrites it when a worker is started or stopped, those choices go to `worker_overrides` in `.lerd.local.yaml`. Before the first commit, a new project's setup and worker starts write this list, creating `.lerd.yaml` if nothing has yet, since nobody else has the file. Edit it on purpose to change the default |
+| `worker_overrides` | One developer's exceptions to `workers`, written to `.lerd.local.yaml` by starting or stopping a worker: `true` starts a worker the list leaves out, `false` skips one it names. A worker without an entry follows `workers`, so one the team adds later still starts. `lerd worker start` or `stop` with `-i` writes the instance's own `instances.<name>.worker_overrides`, which wins for that instance. See [Local overrides](#local-overrides-lerdlocalyaml) and [Instances](usage/instances.md#workers-of-an-instance) |
 | `worker_options` | Values for a worker's tunable options, keyed by worker name then option (e.g. `queue: {queue: high,default,low}`). Written by `lerd queue:start --queue …` and by the dashboard's worker gear; read by every later start, so the project's own queues and limits survive a restart, a reinstall and a fresh clone. See [Worker options](./usage/queue-workers.md#worker-options) |
 | `container` | Custom container config for non-PHP sites. When present, lerd builds a dedicated container from the project's Containerfile and nginx reverse-proxies to it. See below and [Custom Containers](./usage/custom-containers.md) |
 | `custom_workers` | Custom worker definitions (name to config map). Works for both PHP and custom container sites. See below |
 | `db` | Database targeting for non-PHP projects: `service` (e.g. `mysql`, `postgres`) and `database` name |
-| `stripe` | Optional Stripe webhook listener config: `path` (forward route, defaults to `/stripe/webhook`), `secret_env_key` (which `.env` key holds the secret, defaults to auto-detection) and `project_name` (a `stripe login --project-name` login used instead of the `.env` secret, written to `.lerd.local.yaml`). See [Stripe](./usage/stripe.md) |
+| `stripe` | Optional Stripe webhook listener config: `path` (forward route, defaults to `/stripe/webhook`), `secret_env_key` (which `.env` key holds the secret, defaults to auto-detection), `project_name` (a `stripe login --project-name` login used instead of the `.env` secret, written to `.lerd.local.yaml`), plus `thin_events` and `thin_path` to forward thin events. See [Stripe](./usage/stripe.md) |
+| `instances` | Runs the checkout as several sites. Each key is an instance name, a DNS label such as `eu`, and each instance may set `domains` (default `<name>.<site domain>`), `db` (`service` and `database`), `workers` (replaces the top-level list for that instance) and `env_overrides`. An instance shares the checkout, PHP and Node versions, framework, `vendor/` and `node_modules/`. Instances need the shared PHP-FPM runtime, so FrankenPHP, custom container and host-proxy sites are refused, and on SQLite each instance must name its own database file under its `env_overrides`. `.lerd.local.yaml` can change single fields of an instance. See [Instances](./usage/instances.md) |
 | `mcp_inject` | Set `false` to opt the project out of automatic AI/MCP config refresh. `lerd update`/`install` then never rewrites this project's committed MCP config or skill files. An explicit `lerd mcp:inject` still writes. See [MCP](./features/mcp.md#project-scoped-registration) |
 
 ### Basic example
@@ -419,7 +440,18 @@ db_isolated: true
 
 The file takes the same fields as `.lerd.yaml`, in the same shapes. Merging is per top-level key: a list replaces the committed list entirely, a map or section (`env_overrides`, `worker_options`, `stripe`) merges key by key, and everything the local file does not mention keeps the committed value. When lerd saves `.lerd.yaml`, a section the local file only partly sets still gets its other keys written. The file is optional and may exist on its own, without a `.lerd.yaml` next to it.
 
-You do not have to gitignore it: whenever the file exists, `lerd link` adds it to the repository's `info/exclude`, the one git reads for that checkout, so it never shows up in `git status`. That holds for a project in a subfolder of a repository and for a worktree checkout as well as for one at the root of a clone. Lerd writes it in one case only: isolating or sharing a worktree's database records `db_isolated` in that worktree's `.lerd.local.yaml`, keeping every other key in the file as it was, and excludes it the same way. Lerd never removes it.
+You do not have to gitignore it: whenever the file exists, `lerd link` adds it to the repository's `info/exclude`, the one git reads for that checkout, so it never shows up in `git status`. That holds for a project in a subfolder of a repository and for a worktree checkout as well as for one at the root of a clone. Lerd writes three things there, keeping every other key in the file as it was and excluding it the same way: isolating or sharing a worktree's database records `db_isolated`, a Stripe CLI login records `stripe.project_name`, and starting or stopping a worker records it under `worker_overrides`. Lerd never removes the file.
+
+Worker choices are recorded as exceptions rather than as a copy of the list, so the team's `workers:` keeps reaching you:
+
+```yaml
+# .lerd.local.yaml
+worker_overrides:
+  horizon: false   # the team list has it, don't start it for me
+  schedule: true   # the team list doesn't, start it for me
+```
+
+Starting or stopping a worker sets its entry, and putting it back to match `.lerd.yaml` removes the entry. In a project with no `.lerd.yaml` yet, starting a worker creates the file with that worker in its list, and stopping one records nothing.
 
 Because the committed file stays the source of truth for everything else, commands that persist a setting still write `.lerd.yaml`, and a save never leaks a locally overridden value into it. Changing a setting the local file owns, say running `lerd runtime frankenphp` while the local file pins `runtime`, is refused before anything is written: the local file has to change for that value to change. That includes the pins that also have a dotfile of their own, so `lerd isolate` and `lerd isolate:node` refuse rather than writing a `.php-version` or `.node-version` the next link would undo.
 
