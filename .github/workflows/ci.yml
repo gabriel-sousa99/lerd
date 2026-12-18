@@ -156,28 +156,7 @@ jobs:
           key: ${{ steps.go.outputs.cache-key }}
 
   test-macos:
-    name: Test (macOS)
-    needs: ui
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - id: go
-        uses: ./.github/actions/go-job
-
-      - name: Test
-        run: CGO_ENABLED=0 go test -tags nogui ./...
-
-      - if: ${{ !cancelled() && github.event_name == 'push' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ env.GOCACHE }}
-            ${{ env.GOMODCACHE }}
-          key: ${{ steps.go.outputs.cache-key }}
-
-  lint-macos:
-    name: Build & Vet (macOS)
+    name: Go checks (macOS)
     needs: ui
     runs-on: macos-latest
     steps:
@@ -191,6 +170,9 @@ jobs:
 
       - name: Vet
         run: CGO_ENABLED=0 go vet -tags nogui ./...
+
+      - name: Test
+        run: CGO_ENABLED=0 go test -tags nogui ./...
 
       - if: ${{ !cancelled() && github.event_name == 'push' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -254,7 +236,7 @@ jobs:
 
   gate-macos:
     name: Build & Test (macOS)
-    needs: [ui, test-macos, lint-macos]
+    needs: [ui, test-macos]
     if: always()
     runs-on: ubuntu-latest
     steps:
