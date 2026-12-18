@@ -50,11 +50,13 @@ func gracefulStopSnippet(unitName string) string {
 		`handles() { grep -qsE "^SigCgt:.*[4-7c-f][0-9a-f]{3}$" /proc/$1/status; }; ` +
 		// The worker is the topmost tagged process below any shell its command is
 		// wrapped in. One whose parent is pid 1 outlived the job that started it.
-		`for p in $t; do handles "$p" || continue; q=$p; while :; do ` +
+		`targets=""; for p in $t; do handles "$p" || continue; q=$p; while :; do ` +
 		`q=$(awk "/^PPid:/{print \$2}" /proc/$q/status 2>/dev/null); [ -n "$q" ] && [ "$q" != 1 ] || continue 2; ` +
 		`case "$t" in *" $q "*) ;; *) break;; esac; handles "$q" && continue 2; ` +
 		`case "$(cat /proc/$q/comm 2>/dev/null)" in sh|ash|dash|bash) ;; *) continue 2;; esac; done; ` +
-		`kill -TERM "$p" 2>/dev/null && echo "$p"; done; :`
+		// Check ancestry before signalling: a worker can exit on TERM and
+		// reparent a tagged child before its turn in the scan.
+		`targets="$targets $p"; done; for p in $targets; do kill -TERM "$p" 2>/dev/null && echo "$p"; done; :`
 }
 
 // longestWord is the most telling word of a command that a process running it

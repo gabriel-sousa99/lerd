@@ -72,7 +72,7 @@ func TestGracefulStopSnippet_signalsOnlyAWorkerThatHandlesIt(t *testing.T) {
 		t.Skip("reads /proc, as it does in the container")
 	}
 	dir := t.TempDir()
-	const unit = "lerd-queue-graceful-test"
+	unit := "lerd-queue-graceful-test-" + filepath.Base(dir)
 	const loop = "touch $0.ready; while :; do sleep 0.05; done\n"
 	const handles = "trap 'touch $0.got; exit 0' TERM\n"
 	// A worker is told from a shell around it by its name, so one needs its own.
