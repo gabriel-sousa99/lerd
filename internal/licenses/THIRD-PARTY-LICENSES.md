@@ -7139,6 +7139,7 @@ SOFTWARE.
 | @types/chai | 5.2.3 | MIT |
 | @types/deep-eql | 4.0.2 | MIT |
 | @types/estree | 1.0.10 | MIT |
+| @types/node | 24.19.4 | MIT |
 | @types/trusted-types | 2.0.7 | MIT |
 | @vitest/mocker | 5.1.2 | MIT |
 | @vitest/spy | 5.1.2 | MIT |
@@ -7241,6 +7242,7 @@ SOFTWARE.
 | tslib | 2.9.1 | 0BSD |
 | typescript | 6.0.3 | Apache-2.0 |
 | undici | 8.14.1 | MIT |
+| undici-types | 7.24.6 | MIT |
 | unplugin | 2.3.11 | MIT |
 | urlpattern-polyfill | 10.1.0 | MIT |
 | uuid | 14.0.3 | MIT |
@@ -8012,7 +8014,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE
 ```
 
-### @types/aria-query 5.0.4, @types/chai 5.2.3, @types/deep-eql 4.0.2, @types/estree 1.0.10, @types/trusted-types 2.0.7, @vscode/diff 0.0.2-145
+### @types/aria-query 5.0.4, @types/chai 5.2.3, @types/deep-eql 4.0.2, @types/estree 1.0.10, @types/node 24.19.4, @types/trusted-types 2.0.7, @vscode/diff 0.0.2-145
 
 MIT
 
@@ -11476,7 +11478,7 @@ If the Work includes a "NOTICE" text file as part of its distribution, then any 
 END OF TERMS AND CONDITIONS
 ```
 
-### undici 8.14.1
+### undici 8.14.1, undici-types 7.24.6
 
 MIT
 
