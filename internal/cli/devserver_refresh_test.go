@@ -21,6 +21,7 @@ func devServerSite(t *testing.T, secured bool) string {
 	xdg := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", xdg)
 	t.Setenv("XDG_DATA_HOME", xdg)
+	setCLITestDNSMode(t)
 	if err := os.MkdirAll(filepath.Join(xdg, "lerd", "frameworks"), 0o755); err != nil {
 		t.Fatal(err)
 	}

@@ -7139,7 +7139,6 @@ SOFTWARE.
 | @types/chai | 5.2.3 | MIT |
 | @types/deep-eql | 4.0.2 | MIT |
 | @types/estree | 1.0.10 | MIT |
-| @types/node | 24.19.4 | MIT |
 | @types/trusted-types | 2.0.7 | MIT |
 | @vitest/mocker | 5.1.2 | MIT |
 | @vitest/spy | 5.1.2 | MIT |

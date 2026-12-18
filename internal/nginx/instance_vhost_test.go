@@ -14,6 +14,14 @@ import (
 // instanceSite is a Laravel site whose .lerd.yaml carries yaml under it.
 func instanceSite(t *testing.T, yaml string) config.Site {
 	t.Helper()
+	cfg, err := config.LoadGlobal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DNS.Enabled, cfg.DNS.TLD = true, "test"
+	if err := config.SaveGlobal(cfg); err != nil {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, ".lerd.yaml"), []byte("framework: laravel\n"+yaml), 0644); err != nil {
 		t.Fatal(err)

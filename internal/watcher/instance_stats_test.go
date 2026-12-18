@@ -12,6 +12,14 @@ import (
 // A request on an instance's domain is timed under the instance, not the main.
 func TestResolveHost_InstanceHasItsOwnStatsKey(t *testing.T) {
 	seedSiteWithWorktree(t, nil, nil)
+	cfg, err := config.LoadGlobal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DNS.Enabled, cfg.DNS.TLD = true, "test"
+	if err := config.SaveGlobal(cfg); err != nil {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, ".lerd.yaml"), []byte("instances:\n  eu: {domains: [eu.acme, europe]}\n"), 0o644); err != nil {
 		t.Fatal(err)

@@ -313,6 +313,7 @@ func TestSettledRegistration_otherVhostDriftStaysSettled(t *testing.T) {
 func TestWorktreeAddressFree(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	setCLITestDNSMode(t)
 	sitePath, _ := makeFakeWorktree(t, "feature")
 	site := &config.Site{Name: "acme", Path: sitePath, Domains: []string{"acme.test"}}
 	if _, err := AddInstance(site, "feature", config.InstanceConfig{}, "", io.Discard); err == nil || !strings.Contains(err.Error(), "worktree feature already answers on feature.acme.test") {
@@ -361,5 +362,19 @@ func TestAddInstance_warnsWhenLerdCannotGiveItADatabase(t *testing.T) {
 				t.Errorf("warnings = %q, want one about the main's database: %v", warnings, c.warns)
 			}
 		})
+	}
+}
+
+// The Oracle fork defaults to DNS-free .localhost domains. Fixtures that
+// exercise managed .test names opt in before resolving the site's domains.
+func setCLITestDNSMode(t *testing.T) {
+	t.Helper()
+	cfg, err := config.LoadGlobal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DNS.Enabled, cfg.DNS.TLD = true, "test"
+	if err := config.SaveGlobal(cfg); err != nil {
+		t.Fatal(err)
 	}
 }

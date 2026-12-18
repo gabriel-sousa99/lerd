@@ -15,6 +15,14 @@ import (
 // instances is an instance's domain, its own or one under the app's.
 func TestHandleSiteAction_unpauseFromAnInstanceDomain(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	cfg, err := config.LoadGlobal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DNS.Enabled, cfg.DNS.TLD = true, "test"
+	if err := config.SaveGlobal(cfg); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, ".lerd.yaml"), []byte("instances:\n  us: {}\n  eu:\n    domains: [europe]\n"), 0644); err != nil {

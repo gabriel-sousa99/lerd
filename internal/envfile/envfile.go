@@ -415,7 +415,10 @@ var DomainScopedKeys = []string{
 // SyncPrimaryDomain rewrites the app's URL and Vite/Reverb keys for its domain and
 // TLS state, with nginx's port for that scheme. Only keys already in the file are
 // touched, less any .env.lerd_override sets; a missing file is a no-op.
-func SyncPrimaryDomain(projectPath, envFile, urlKey, domain string, secured bool, port int) error {
+func SyncPrimaryDomain(projectPath, envFile, urlKey, domain string, secured bool, port int, managedKeys ...map[string]string) error {
+	if urlKey == "" {
+		return nil
+	}
 	if envFile == "" {
 		envFile = ".env"
 	}
@@ -462,12 +465,17 @@ func SyncPrimaryDomain(projectPath, envFile, urlKey, domain string, secured bool
 	}
 
 	updates := map[string]string{}
-	if urlKey != "" && present[urlKey] {
+	if present[urlKey] {
 		updates[urlKey] = url
 	}
 	for _, k := range DomainScopedKeys {
-		if present[k] && (urlKey != "" || k != "APP_URL") {
+		if present[k] {
 			updates[k] = derived[k]
+		}
+	}
+	for _, managed := range managedKeys {
+		for key := range managed {
+			delete(updates, key)
 		}
 	}
 	// The checkout's personal override file wins here as it does in lerd env.

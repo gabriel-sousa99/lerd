@@ -132,8 +132,8 @@ func TestSaveInstallChoices_KeepsTheDNSAnswerOfAFirstInstall(t *testing.T) {
 		{"first install without DNS", high, true, false, true, false, "localhost"},
 		{"first install with DNS", high, true, true, true, true, "test"},
 		{"first install on the usual ports", nil, true, false, true, false, "localhost"},
-		{"a later run leaves DNS to the steps below it", high, false, false, true, true, "test"},
-		{"a later run with nothing chosen writes nothing", nil, false, false, false, true, "test"},
+		{"a later run leaves DNS to the steps below it", high, false, false, true, false, "localhost"},
+		{"a later run with nothing chosen writes nothing", nil, false, false, false, false, "localhost"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("XDG_CONFIG_HOME", t.TempDir())

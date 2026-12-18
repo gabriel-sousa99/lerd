@@ -21,6 +21,7 @@ import (
 func sharedInstanceSite(t *testing.T) *config.Site {
 	t.Helper()
 	site := isolateInstanceSite(t)
+	setCLITestDNSMode(t)
 	nginx := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, r.Host) }))
 	t.Cleanup(nginx.Close)
 	u, _ := url.Parse(nginx.URL)
@@ -329,6 +330,9 @@ func TestLANShareRefresh_skipsARemovedWorktree(t *testing.T) {
 	site := sharedInstanceSite(t)
 	for _, branch := range []string{"it", "later"} {
 		worktreeOf(t, site.Path, branch)
+		if err := config.AddWorktreeLAN(config.WorktreeLANEntry{Site: site.Name, Branch: branch, Port: unusedPort(t)}); err != nil {
+			t.Fatal(err)
+		}
 		t.Cleanup(func() { closeLANShareServer(worktreeLANServerKey(site.Name, branch)) })
 	}
 	removed, err := LANShareStartWorktree(site.Name, "it")
